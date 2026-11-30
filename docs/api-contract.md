@@ -374,3 +374,51 @@ Device list chỉ dùng `user_agent`, `created_at`, `last_seen_at`, `expires_at`
 `current`, `revoked`; `token_hash`, IP hash và cookie không bao giờ xuất hiện
 trong response. Khi chưa đăng nhập, UI phải hiển thị trạng thái yêu cầu đăng
 nhập thay vì danh sách giả.
+
+## 16. Presigned PDF upload (migration 0015)
+
+Các endpoint này có hiệu lực chỉ khi `DIRECT_UPLOAD_ENABLED=true`, persistence
+là PostgreSQL, storage là R2 và worker heartbeat quảng bá
+`validate_uploaded_object`. Khi capability chưa sẵn sàng, trình duyệt dùng
+endpoint multipart hiện có; không được fallback sang multipart sau khi intent
+đã tạo hoặc PUT/copy có thể đã thành công.
+
+| Method | Endpoint | HTTP | Ý nghĩa |
+|---|---|---:|---|
+| GET | `/api/v1/uploads/capability` | 200 | Trả `enabled`, `status`, `max_bytes`; `Cache-Control: no-store, private`. Không yêu cầu signed-in owner vì chỉ công bố capability môi trường. |
+| POST | `/api/v1/projects/{project_id}/uploads` | 201 | Tạo intent trong project; body có `file_name`, `byte_size`, `content_type`, `client_sha256?`, `target_chat_id?`, `folder_id?`. Header `Idempotency-Key` bắt buộc. |
+| POST | `/api/v1/sessions/{session_id}/uploads` | 201 | Tạo intent vào phiên hiện có; project được resolve từ session; body có `file_name`, `byte_size`, `content_type`, `client_sha256?`, `folder_id?`; header idempotency bắt buộc. |
+| POST | `/api/v1/uploads/{upload_id}/renew` | 200 | Cấp attempt/key PUT mới nếu intent còn `created` và chưa hết TTL; URL cũ không được xem là đã thu hồi. |
+| POST | `/api/v1/uploads/{upload_id}/complete` | 202 | Body `{"attempt_no":1}`. API tự HEAD staging, freeze ETag/size, conditional-copy sang final và enqueue validator; không chờ extraction. |
+| GET | `/api/v1/uploads/{upload_id}` | 200 | Trạng thái owner-scoped; không trả URL hoặc object key. Khi hoàn tất, có thể trả document projection và `session_id`. |
+| GET | `/api/v1/uploads` | 200 | Danh sách intent active của owner để phục hồi trạng thái upload. Hiện tại web chưa tự phục hồi danh sách này sau refresh. |
+| DELETE | `/api/v1/uploads/{upload_id}` | 204 | Hủy intent trước publication; lệnh lặp idempotent. Intent completed trả conflict để xóa document qua API document. |
+
+Payload create mẫu:
+
+```json
+{
+  "file_name": "Bao-cao-Q1.pdf",
+  "byte_size": 4821931,
+  "content_type": "application/pdf",
+  "target_chat_id": "00000000-0000-4000-8000-000000000001",
+  "folder_id": null
+}
+```
+
+Create response trả `upload_id`, UUID document dành trước, `status`,
+`attempt_no`, expiry và signed URL PUT có hạn trong object `upload`. Signed URL
+chỉ có ở response create/renew; không ghi log, localStorage, query cache hoặc
+GET status. Trình duyệt gửi file bytes trực tiếp tới URL đó với header
+`Content-Type: application/pdf` và không gửi cookie API. Sau PUT, client gọi
+complete rồi poll GET status. `completed` chỉ xảy ra sau khi worker xác minh
+final object và transactionally công bố document/version + extraction job.
+
+Lỗi được trả theo FastAPI envelope hiện hành `detail:{code,message}`. Các mã
+ổn định gồm `DIRECT_UPLOAD_UNAVAILABLE`, `UPLOAD_WORKER_UNAVAILABLE`,
+`IDEMPOTENCY_CONFLICT`, `UPLOAD_QUOTA_EXCEEDED`, `UPLOAD_TARGET_CHANGED`,
+`UPLOAD_SIZE_MISMATCH`, `UPLOAD_SOURCE_CHANGED`, `INVALID_PDF`,
+`PDF_ENCRYPTED`, `PDF_TOO_MANY_PAGES` và
+`OBJECT_STORAGE_UNAVAILABLE`. Owner không sở hữu upload nhận 404 để không tiết
+lộ sự tồn tại của resource. Signed URL hết hạn có thể yêu cầu renew nếu intent
+còn trạng thái `created`; complete replay không được tạo document/job trùng.

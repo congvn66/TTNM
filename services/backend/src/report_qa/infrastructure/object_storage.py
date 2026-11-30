@@ -31,6 +31,11 @@ class ObjectStorage(Protocol):
 
     def upload_file(self, key: str, source: Path, *, content_type: str) -> None: ...
     def download_file(self, key: str, destination: Path) -> None: ...
+    def delete_file(self, key: str) -> None: ...
+    def list_keys(self, prefix: str) -> list[str]: ...
+    def presign_put(self, key: str, *, content_type: str, expires_seconds: int = 300) -> str: ...
+    def head_object(self, key: str) -> dict[str, object]: ...
+    def copy_object(self, source_key: str, target_key: str, *, source_etag: str) -> None: ...
     def health(self) -> dict[str, object]: ...
 
 
@@ -45,6 +50,25 @@ class LocalObjectStorage:
 
     def download_file(self, key: str, destination: Path) -> None:
         del key, destination
+
+    def delete_file(self, key: str) -> None:
+        del key  # local files belong to the application's runtime folder (guest_cleanup.LocalCopies deletes them)
+
+    def list_keys(self, prefix: str) -> list[str]:
+        del prefix
+        return []
+
+    def presign_put(self, key: str, *, content_type: str, expires_seconds: int = 300) -> str:
+        del key, content_type, expires_seconds
+        raise ObjectStorageError("direct upload is unavailable for local storage")
+
+    def head_object(self, key: str) -> dict[str, object]:
+        del key
+        raise ObjectStorageError("object metadata is unavailable for local storage")
+
+    def copy_object(self, source_key: str, target_key: str, *, source_etag: str) -> None:
+        del source_key, target_key, source_etag
+        raise ObjectStorageError("object copy is unavailable for local storage")
 
     def health(self) -> dict[str, object]:
         return {"backend": self.backend, "configured": True, "status": "ok", "durability": "local_disk"}
@@ -97,6 +121,58 @@ class CloudflareR2ObjectStorage:
         except Exception as exc:
             temporary.unlink(missing_ok=True)
             raise ObjectStorageError("Cloudflare R2 download failed") from exc
+
+    def delete_file(self, key: str) -> None:
+        key = validate_object_key(key)
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=key)  # no error when the key is already gone
+        except Exception as exc:
+            raise ObjectStorageError("Cloudflare R2 delete failed") from exc
+
+    def list_keys(self, prefix: str) -> list[str]:
+        validate_object_key(prefix)
+        try:
+            pages = self._client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+            return [item["Key"] for page in pages for item in page.get("Contents", [])]
+        except Exception as exc:
+            raise ObjectStorageError("Cloudflare R2 list failed") from exc
+
+    def presign_put(self, key: str, *, content_type: str, expires_seconds: int = 300) -> str:
+        key = validate_object_key(key)
+        try:
+            return self._client.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": self.bucket, "Key": key, "ContentType": content_type},
+                ExpiresIn=max(60, min(int(expires_seconds), 900)),
+                HttpMethod="PUT",
+            )
+        except Exception as exc:
+            raise ObjectStorageError("Cloudflare R2 could not sign the upload") from exc
+
+    def head_object(self, key: str) -> dict[str, object]:
+        key = validate_object_key(key)
+        try:
+            result = self._client.head_object(Bucket=self.bucket, Key=key)
+            return {
+                "size": int(result["ContentLength"]),
+                "content_type": str(result.get("ContentType") or ""),
+                "etag": str(result.get("ETag") or "").strip('"'),
+            }
+        except Exception as exc:
+            raise ObjectStorageError("Cloudflare R2 object metadata lookup failed") from exc
+
+    def copy_object(self, source_key: str, target_key: str, *, source_etag: str) -> None:
+        source_key, target_key = validate_object_key(source_key), validate_object_key(target_key)
+        try:
+            self._client.copy_object(
+                Bucket=self.bucket,
+                Key=target_key,
+                CopySource={"Bucket": self.bucket, "Key": source_key},
+                CopySourceIfMatch=f'"{source_etag.strip(chr(34))}"',
+                MetadataDirective="COPY",
+            )
+        except Exception as exc:
+            raise ObjectStorageError("Cloudflare R2 object finalization failed") from exc
 
     def health(self) -> dict[str, object]:
         try:

@@ -20,7 +20,7 @@ FIXTURES = Path(__file__).parents[1] / "fixtures/extraction"
 
 
 def artifact(data=None):
-    data = data or json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = data or json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     converter = Mock()
     converter.convert.return_value = SimpleNamespace(
         status="ConversionStatus.SUCCESS",
@@ -69,7 +69,7 @@ def test_ambiguous_number_needs_locale():
 
 
 def test_missing_and_ambiguous_cells_do_not_become_zero():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     cells[5]["text"] = "—"
     cells[6]["text"] = "2024 1,200"
@@ -85,7 +85,7 @@ def test_missing_and_ambiguous_cells_do_not_become_zero():
 
 
 def test_missing_cell_bbox_is_warned_and_not_published():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     data["tables"][0]["data"]["table_cells"][5]["bbox"] = None
     batch = artifact(data)["evidence_batch"]
     assert len([e for e in batch["evidences"] if e["source_type"] == "table"]) == 11
@@ -254,7 +254,7 @@ def test_packaged_schema_matches_team_contract():
 
 
 def test_merged_header_paths_and_repeated_cells_are_not_duplicated():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     cells.append(
         {
@@ -492,7 +492,7 @@ def test_axis_metadata_without_confirmation_of_absent_labels_is_not_enough():
 
 
 def test_docling_cell_semantics_come_from_its_own_header_path():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     by_text = {c["text"]: c for c in cells}
     by_text["Q1"]["text"] = "Q1/25"
@@ -533,3 +533,46 @@ def test_a_page_without_text_is_reported_in_readable_vietnamese(tmp_path):
     warnings = extract_docling_artifact(path, "version", locale="vi", converter=converter, ocr_engine=ocr)["evidence_batch"]["warnings"]
     # The message was stored double-encoded ("khÃ´ng cÃ³ lá»›p chá»¯").
     assert warnings[0]["message"] == "Trang 1 không có lớp chữ; chưa trích xuất số từ trang này."
+
+
+def _text_reading(tmp_path, items):
+    """The whole artifact of _text_artifact's PDF: its paragraphs and its numbers."""
+    import pymupdf
+
+    path = tmp_path / "prose-full.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=400)
+        for i, (_, line) in enumerate(items):
+            page.insert_text((20, 40 + 30 * i), line, fontname="helv", fontsize=9)
+        pdf.save(path)
+    data = {"tables": [], "pictures": [], "texts": [
+        {"label": label, "text": line,
+         "prov": [{"page_no": 1, "bbox": {"l": 15, "t": 28 + 30 * i, "r": 590, "b": 45 + 30 * i, "coord_origin": "TOPLEFT"}}]}
+        for i, (label, line) in enumerate(items)
+    ]}
+    converter = Mock()
+    converter.convert.return_value = SimpleNamespace(status="ConversionStatus.SUCCESS",
+                                                     document=SimpleNamespace(export_to_dict=lambda: data))
+    return extract_docling_artifact(path, "version", locale="vi", converter=converter)
+
+
+def test_phone_numbers_list_markers_and_paper_codes_are_not_values(tmp_path):
+    # R2 gave "(+84)", "24", "7303", "5333" from a phone line, "1", "2", "3" from "1) ... 2) ..." and "68" from "68-NQ/TW".
+    reading = _text_reading(tmp_path, [
+        ("text", "Lien he (+84) 24-7303-5333 de biet them."),
+        ("text", "1) BHX mo moi 1000 cua hang. 2) ICT tang +12% YoY."),
+        ("text", "Nghi quyet 68-NQ/TW ho tro, bien LNG giam 1.4ppts YoY."),
+    ])
+    assert [e["raw_text"] for e in reading["evidence_batch"]["evidences"]] == ["1000", "+12%"]
+
+
+def test_each_text_number_points_at_its_place_in_a_saved_paragraph(tmp_path):
+    reading = _text_reading(tmp_path, [("text", "Muc tieu doanh thu nam 2026 la 220 ty dong, tang 6,5%.")])
+    paragraphs = {p["paragraph_key"]: p for p in reading["paragraphs"]}
+    numbers = reading["evidence_batch"]["evidences"]
+    assert [e["raw_text"] for e in numbers] == ["220", "6,5%"]
+    for number in numbers:
+        where = number["paragraph_locator"]
+        assert paragraphs[where["paragraph_key"]]["text"][where["start"]:where["end"]] == number["raw_text"]
+    assert paragraphs[numbers[0]["paragraph_locator"]["paragraph_key"]]["page_number"] == 1
+    validate_extraction_batch(reading["evidence_batch"])

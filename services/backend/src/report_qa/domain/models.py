@@ -346,7 +346,7 @@ class Job:
     max_attempts: int = 3
 
     def __post_init__(self) -> None:
-        if self.job_type not in {"extract_document", "answer_question", "recalculate_answer", "purge_resource"}:
+        if self.job_type not in {"extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object"}:
             raise InvariantError("invalid job type")
         if self.input_data_revision < 0:
             raise InvariantError("job input_data_revision cannot be negative")

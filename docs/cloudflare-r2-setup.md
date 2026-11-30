@@ -46,6 +46,45 @@ R2_REGION=auto
 Use the jurisdiction-specific endpoint supplied by Cloudflare if the bucket was
 created with a jurisdiction.
 
+Direct browser upload is an opt-in capability. Keep
+`DIRECT_UPLOAD_ENABLED=false` until the upload-intent migration is applied,
+the separate worker advertises `validate_uploaded_object`, and the browser CORS
+rule below is configured. The API otherwise reports the capability as disabled
+and the web app uses its existing authenticated upload endpoint.
+
+## 3.1 Allow the browser to PUT to R2
+
+In the bucket's **Settings > CORS Policy**, add a rule for the exact web origin
+used by the browser (for local development, for example,
+`http://127.0.0.1:4173`; add the deployed origin separately):
+
+```json
+[
+  {
+    "AllowedOrigins": ["http://127.0.0.1:4173"],
+    "AllowedMethods": ["PUT"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+The upload uses one short-lived presigned `PUT`; the browser does not send API
+cookies to R2. `ETag` is exposed for diagnostics, but the API verifies object
+metadata and the worker computes the authoritative SHA-256. Do not make the
+bucket public to enable browser uploads.
+
+After migration, R2 `HeadBucket`, worker startup and the CORS preflight/PUT have
+all been verified against the intended bucket, set:
+
+```env
+DIRECT_UPLOAD_ENABLED=true
+```
+
+Restart both API and worker. The capability endpoint remains disabled until a
+fresh worker heartbeat confirms support for the validator job kind.
+
 The runtime config reads process environment variables. Load `.env` into the
 PowerShell session before starting Python:
 

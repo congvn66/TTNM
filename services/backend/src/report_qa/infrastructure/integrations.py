@@ -86,11 +86,12 @@ def _ai_provider() -> dict[str, Any]:
 
 
 def worker_status() -> dict[str, Any]:
-    durable = settings.persistence_backend == "postgres" and settings.async_answer_jobs
+    # With PostgreSQL every upload is a queued job (and answers too when ASYNC_ANSWER_JOBS is on).
+    durable = settings.persistence_backend == "postgres"
     return {
         "mode": "durable_postgres" if durable else "compatibility_background_task",
         "status": "requires_external_worker" if durable else "available",
-        "command": "scripts/start_worker.ps1" if durable else None,
+        "command": "scripts/start_worker.ps1 or scripts/start_worker.sh" if durable else None,
     }
 
 
@@ -105,6 +106,15 @@ def reextraction_status() -> dict[str, Any]:
 def runtime_capabilities(*, database: dict[str, Any] | None = None, storage: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a redacted capability document suitable for health/diagnostics."""
 
+    direct_upload_configured = settings.direct_upload_enabled and settings.persistence_backend == "postgres" and settings.storage_backend == "r2"
+    upload_worker_ready = False
+    if direct_upload_configured:
+        try:
+            from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
+
+            upload_worker_ready = PostgresJobQueue(settings.database_url).worker_supports(kind="validate_uploaded_object")
+        except Exception:
+            upload_worker_ready = False
     return {
         "ai": _ai_provider(),
         "pdf_extraction": _pdf_extraction(),
@@ -113,6 +123,11 @@ def runtime_capabilities(*, database: dict[str, Any] | None = None, storage: dic
         "reextraction": reextraction_status(),
         "database": database or {"status": "not_probed"},
         "storage": storage or {"status": "not_probed"},
+        "direct_upload": {
+            "enabled": direct_upload_configured and upload_worker_ready,
+            "status": "available" if direct_upload_configured and upload_worker_ready else "waiting_for_validation_worker" if direct_upload_configured else "disabled",
+            "requires": ["PERSISTENCE_BACKEND=postgres", "STORAGE_BACKEND=r2", "DIRECT_UPLOAD_ENABLED=true", "upload-validation worker"],
+        },
     }
 
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from report_qa.infrastructure.object_storage import LocalObjectStorage, ObjectStorageError, validate_object_key
+from report_qa.infrastructure.object_storage import CloudflareR2ObjectStorage, LocalObjectStorage, ObjectStorageError, validate_object_key
 
 
 @pytest.mark.parametrize("key", ["documents/abc.pdf", "extractions/abc.json", "owners/a/versions/b.pdf"])
@@ -23,3 +23,55 @@ def test_local_storage_is_explicit_offline_adapter() -> None:
         "durability": "local_disk",
         "status": "ok",
     }
+
+
+class FakeS3Client:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def generate_presigned_url(self, operation, **kwargs):
+        self.calls.append(("presign", operation, kwargs))
+        return "https://r2.invalid/signed"
+
+    def head_object(self, **kwargs):
+        self.calls.append(("head", kwargs))
+        return {"ContentLength": 12, "ContentType": "application/pdf", "ETag": '"etag-1"'}
+
+    def copy_object(self, **kwargs):
+        self.calls.append(("copy", kwargs))
+
+
+def r2_with_fake_client() -> tuple[CloudflareR2ObjectStorage, FakeS3Client]:
+    storage = object.__new__(CloudflareR2ObjectStorage)
+    storage.bucket = "private-documents"
+    client = FakeS3Client()
+    storage._client = client
+    return storage, client
+
+
+def test_r2_presigns_only_the_named_pdf_put_and_bounds_url_lifetime() -> None:
+    storage, client = r2_with_fake_client()
+
+    assert storage.presign_put("staging/user/upload/1.pdf", content_type="application/pdf", expires_seconds=9999) == "https://r2.invalid/signed"
+
+    _, operation, call = client.calls[0]
+    assert operation == "put_object"
+    assert call["Params"] == {"Bucket": "private-documents", "Key": "staging/user/upload/1.pdf", "ContentType": "application/pdf"}
+    assert call["ExpiresIn"] == 900
+    assert call["HttpMethod"] == "PUT"
+
+
+def test_r2_head_normalizes_etag_and_copy_is_fenced_to_source_etag() -> None:
+    storage, client = r2_with_fake_client()
+
+    assert storage.head_object("staging/user/upload/1.pdf") == {
+        "size": 12,
+        "content_type": "application/pdf",
+        "etag": "etag-1",
+    }
+    storage.copy_object("staging/user/upload/1.pdf", "verified/user/doc/version.pdf", source_etag='"etag-1"')
+
+    _, args = client.calls[1]
+    assert args["Key"] == "verified/user/doc/version.pdf"
+    assert args["CopySourceIfMatch"] == '"etag-1"'
+    assert args["MetadataDirective"] == "COPY"

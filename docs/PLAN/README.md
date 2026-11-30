@@ -85,3 +85,8 @@ P0 decisions
 - Thay đổi contract/schema cần cập nhật data plan, migration, fixture và test trong cùng change.
 - Quyết định làm đổi meaning dữ liệu, privacy hoặc topology phải có ADR.
 - Không dùng in-memory test pass để thay thế PostgreSQL integration/race test.
+
+## Design follow-ups
+
+- [prio-improvement.md](prio-improvement.md) — presigned upload, finalize/job transaction and browser/client cache; multipart/resumable upload is deferred.
+- [secondary.md](secondary.md) — remaining P0/P1 reliability, data integrity, AI, worker, auth and handoff backlog; on-demand extraction is pending.
