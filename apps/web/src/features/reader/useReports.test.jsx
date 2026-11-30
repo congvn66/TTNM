@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../shared/api/client.js", () => ({ request: vi.fn() }));
 import { request } from "../../shared/api/client.js";
 import { useReports } from "./useReports.js";
+import { clearQueryCache } from "../../shared/api/queryCache.js";
 
 const SESSIONS = { sessions: [{ id: "s1", title: "Báo cáo của tôi", documents: [{ id: "d1", file_name: "a.pdf", extraction_status: "ready", created_at: "2026-11-28" }] }] };
 
-afterEach(() => { localStorage.clear(); window.history.replaceState({}, "", "/"); vi.clearAllMocks(); });
+afterEach(() => { clearQueryCache(); localStorage.clear(); window.history.replaceState({}, "", "/"); vi.clearAllMocks(); });
 
 describe("useReports remembered report", () => {
   it("drops a remembered report this account does not have, without a message", async () => {

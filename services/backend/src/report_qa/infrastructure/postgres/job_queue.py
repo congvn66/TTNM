@@ -59,6 +59,23 @@ class PostgresJobQueue:
     def _connect(self):
         return psycopg.connect(self.database_url, row_factory=dict_row)
 
+    def heartbeat_worker(self, *, worker_id: str, kinds: list[str]) -> None:
+        """Publish the live worker's supported job kinds for API readiness gates."""
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO worker_capabilities(worker_id,supported_kinds,last_seen,updated_at)
+                   VALUES(%s,%s,now(),now())
+                   ON CONFLICT(worker_id) DO UPDATE SET supported_kinds=EXCLUDED.supported_kinds,last_seen=now(),updated_at=now()""",
+                (worker_id[:128], kinds),
+            )
+
+    def worker_supports(self, *, kind: str, max_age_seconds: int = 45) -> bool:
+        with self._connect() as connection:
+            return bool(connection.execute(
+                """SELECT 1 FROM worker_capabilities WHERE last_seen>now()-(%s || ' seconds')::interval AND %s=ANY(supported_kinds) LIMIT 1""",
+                (max(5, min(max_age_seconds, 300)), kind),
+            ).fetchone())
+
     @staticmethod
     def _public(row: dict[str, Any] | None) -> dict[str, Any] | None:
         if row is None:
@@ -223,8 +240,8 @@ class PostgresJobQueue:
                     return False
             return True
 
-    def succeed(self, *, job_id: UUID, lease_token: UUID, result: dict[str, Any] | None = None) -> bool:
-        return self._finish(job_id=job_id, lease_token=lease_token, status="succeeded", result=result or {}, error_code=None)
+    def succeed(self, *, job_id: UUID, lease_token: UUID, result: dict[str, Any] | None = None, connection: Any = None) -> bool:
+        return self._finish(job_id=job_id, lease_token=lease_token, status="succeeded", result=result or {}, error_code=None, connection=connection)
 
     def fail(self, *, job_id: UUID, lease_token: UUID, error_code: str, retry_at: datetime | None = None) -> bool:
         status = "queued" if retry_at else "failed"
@@ -284,8 +301,8 @@ class PostgresJobQueue:
             connection.execute("INSERT INTO job_events (job_id,event_no,event_type,payload) VALUES (%s,%s,'retry_requested','{}'::jsonb)", (job_id, event_no))
             return self._public(row)
 
-    def _finish(self, *, job_id: UUID, lease_token: UUID, status: str, result: dict[str, Any], error_code: str | None) -> bool:
-        with self._connect() as connection:
+    def _finish(self, *, job_id: UUID, lease_token: UUID, status: str, result: dict[str, Any], error_code: str | None, connection: Any = None) -> bool:
+        with nullcontext(connection) if connection is not None else self._connect() as connection:
             updated = connection.execute("UPDATE jobs SET status=%s,result=%s::jsonb,error_code=%s,finished_at=now(),lease_token=NULL,lease_expires_at=NULL WHERE id=%s AND status='running' AND lease_token=%s", (status, Jsonb(result), error_code, job_id, lease_token))
             if updated.rowcount != 1:
                 return False

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
+import { clearQueryCache } from "../../shared/api/queryCache.js";
 import { useConversation } from "./useConversation.js";
 import { friendlyError } from "./Notes.jsx";
 
@@ -29,7 +30,7 @@ function server({ messages = [], post, getDelay = null } = {}) {
 }
 
 beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
-afterEach(() => { requestMock.mockReset(); vi.restoreAllMocks(); });
+afterEach(() => { clearQueryCache(); requestMock.mockReset(); vi.restoreAllMocks(); });
 
 it("sends a question asked before the conversation loaded once, not twice (G2-4)", async () => {
   let loadNow;

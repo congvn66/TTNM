@@ -379,7 +379,7 @@ def test_chart_batch_is_persisted_and_current_revision_is_exposed(tmp_path, monk
     from report_qa.api import document_assistant_flow as flow
     from report_qa.api.main import snapshot_answer_revision
 
-    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text())
+    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text(encoding="utf-8"))
     path = tmp_path / "base.json"
     path.write_text(json.dumps(base))
     monkeypatch.setattr(flow, "extraction_path", lambda name: path)
@@ -437,7 +437,7 @@ def test_chart_read_with_a_failed_visual_check_is_retried_on_the_next_question(t
     from report_qa.api import document_assistant_flow as flow
     from report_qa.api.main import snapshot_answer_revision
 
-    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text())
+    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text(encoding="utf-8"))
     path = tmp_path / "base.json"
     path.write_text(json.dumps(base))
     monkeypatch.setattr(flow, "extraction_path", lambda name: path)
@@ -473,7 +473,7 @@ def test_value_withheld_by_a_failed_check_is_filled_in_when_the_chart_is_read_ag
     from report_qa.api import document_assistant_flow as flow
     from report_qa.api.main import snapshot_answer_revision
 
-    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text())
+    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text(encoding="utf-8"))
     path = tmp_path / "base.json"
     path.write_text(json.dumps(base))
     monkeypatch.setattr(flow, "extraction_path", lambda name: path)

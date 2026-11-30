@@ -7,6 +7,8 @@ vi.mock("../../shared/api/client.js", () => ({ request: requestMock }));
 vi.mock("../reader/useReports.js", () => ({ useReports: () => ({ reports: reportsState.reports, select: vi.fn(), reload: vi.fn(() => Promise.resolve()) }) }));
 
 import LibraryScreen from "./LibraryScreenV2.jsx";
+import { clearQueryCache } from "../../shared/api/queryCache.js";
+import { clearDirectUploadCapability } from "../../shared/api/uploads.js";
 import { ThemeProvider } from "../theme/ThemeProvider.jsx";
 
 const doc = (id, name, extra = {}) => ({ document_id: id, display_name: name, file_name: name, byte_size: 2048, page_count: 3, version: 1, folder_id: null, extraction_status: "completed", session_id: "s1", ...extra });
@@ -21,6 +23,7 @@ function fakeServer() {
   };
   requestMock.mockImplementation(async (path, options = {}) => {
     const method = options.method ?? "GET";
+    if (path === "/api/v1/uploads/capability") return { enabled: false, status: "disabled" };
     if (path === "/api/v1/projects" && method === "GET") return { projects: db.projects };
     if (path === "/api/v1/projects" && method === "POST") {
       const project = { id: "p3", name: JSON.parse(options.body).name, document_count: 0 };
@@ -39,8 +42,8 @@ function fakeServer() {
 const renderLibrary = () => render(<ThemeProvider><LibraryScreen user={{ id: "u", display_name: "A", email: "a@b.vn" }} onNavigate={vi.fn()} /></ThemeProvider>);
 
 describe("Library", () => {
-  beforeEach(() => { localStorage.clear(); reportsState.reports = []; });
-  afterEach(() => { cleanup(); requestMock.mockReset(); });
+  beforeEach(() => { clearQueryCache(); clearDirectUploadCapability(); localStorage.clear(); reportsState.reports = []; });
+  afterEach(() => { cleanup(); requestMock.mockReset(); clearDirectUploadCapability(); });
 
   it("selects a new project after creating it, and remembers it", async () => {
     fakeServer();
@@ -88,6 +91,22 @@ describe("Library", () => {
     renderLibrary();
     expect(await screen.findByText("doi-ten.pdf")).toBeTruthy();
     expect(screen.getByText("Đang đọc")).toBeTruthy();
+  });
+
+  it("never renders the previous account's library while the next account is loading", async () => {
+    fakeServer();
+    const view = renderLibrary();
+    await screen.findByText("bctc-q3-2025.pdf");
+    let resolveProjects;
+    requestMock.mockImplementation((path, options = {}) => {
+      if (path === "/api/v1/projects" && (options.method ?? "GET") === "GET") return new Promise((resolve) => { resolveProjects = resolve; });
+      if (path === "/api/v1/projects/pb/library") return Promise.resolve({ folders: [], sessions: [], documents: [doc("db", "private-b.pdf")] });
+      throw new Error(`unexpected ${options.method ?? "GET"} ${path}`);
+    });
+    view.rerender(<ThemeProvider><LibraryScreen user={{ id: "u-b", display_name: "B", email: "b@b.vn" }} /></ThemeProvider>);
+    expect(screen.queryByText("bctc-q3-2025.pdf")).toBeNull();
+    resolveProjects({ projects: [{ id: "pb", name: "Dự án B", document_count: 1 }] });
+    expect(await screen.findByText("private-b.pdf")).toBeTruthy();
   });
 
   it("offers Thử lại on a failed reading the server can retry", async () => {

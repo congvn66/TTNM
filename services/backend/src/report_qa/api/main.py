@@ -44,6 +44,7 @@ from .jobs import router as jobs_router
 from .library import router as library_router
 from .auth import DEMO_OWNER_ID, guest_upload_slot, owner_id_for_request, router as auth_router, settings_router as auth_settings_router, web_origins
 from .devices import router as auth_sessions_router
+from .uploads import router as uploads_router
 from .extraction_slots import ExtractionSlots
 from .user_messages import MESSAGES, error_detail, user_error
 from .number_input import AmbiguousNumberError, TypedNumberError, decimal_separator, display_number, document_number_locale, exact_number, read_typed_number
@@ -201,6 +202,7 @@ app.include_router(library_router)
 app.include_router(auth_router)
 app.include_router(auth_settings_router)
 app.include_router(auth_sessions_router)
+app.include_router(uploads_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=web_origins(),
@@ -765,7 +767,7 @@ def persist_pdf(file: UploadFile, session: dict[str, Any], trace_id: str | None 
     return public_document(record)
 
 
-def complete_document_extraction(session_id: str, document_id: str, trace_id: str | None = None, owner_id: str | UUID | None = None) -> None:
+def complete_document_extraction(session_id: str, document_id: str, trace_id: str | None = None, owner_id: str | UUID | None = None, *, publish_guard=None) -> None:
     # A durable worker runs in a different process from uvicorn. Hydrate the
     # requested chat from PostgreSQL before touching the extraction artifact;
     # relying only on the API process cache would silently acknowledge a job
@@ -783,6 +785,8 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     if document is None:
         flow_log("EXTRACTION_SKIPPED", trace_id=trace_id, session_id=session_id, document_id=document_id, reason="document_not_found")
         raise RuntimeError("EXTRACTION_DOCUMENT_NOT_FOUND")
+    if publish_guard is not None and not publish_guard():
+        raise RuntimeError("STALE_OR_CANCELLED_JOB")
     flow_log("EXTRACTION_STARTED", trace_id=trace_id, session_id=session_id, document_id=document_id)
     owner = session.get("owner_id", LOCAL_OWNER_ID)
     with catalog_lock:
@@ -790,6 +794,8 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     save_session(session, owner)
     extraction = extract_pdf_pages(cache_pdf(document["storage_name"]), document_id, document_id)
     artifact = _load_extraction_artifact(extraction["extraction_name"]) if extraction["status"] == "ready" else None
+    if publish_guard is not None and not publish_guard():
+        raise RuntimeError("STALE_OR_CANCELLED_JOB")
     with catalog_lock:
         document.update({"extraction_status": extraction["status"], "page_count": extraction["page_count"], "numeric_evidence_count": extraction["numeric_evidence_count"], "extraction_error": extraction["error"]})
         if artifact is not None:

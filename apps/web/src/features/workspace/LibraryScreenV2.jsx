@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
+import { queryCache, invalidateQueries } from "../../shared/api/queryCache.js";
+import { directUploadCapability, directUploadPdf } from "../../shared/api/uploads.js";
 import { DropOverlay, Toasts } from "../reader/Chrome.jsx";
 import { Icon } from "../reader/Icon.jsx";
 import { useReports } from "../reader/useReports.js";
@@ -33,9 +35,11 @@ function NavGroup({ title, addLabel, onAdd, children }) {
 /** Projects and folders of the account, with their reports as cards. Uploads here go into the selected project. */
 export default function LibraryScreen({ user = null, onSignOut = null, onNavigate }) {
   const reports = useReports({ user, syncUrl: false });
+  const accountScope = user?.id ?? "public";
   const [projects, setProjects] = useState(null);
+  const [projectsOwner, setProjectsOwner] = useState(accountScope);
   const [projectId, setProjectId] = useState(null);
-  const [library, setLibrary] = useState({ projectId: null, data: null });
+  const [library, setLibrary] = useState({ owner: null, projectId: null, data: null });
   const [query, setQuery] = useState("");
   const [folderId, setFolderId] = useState("all");
   const [error, setError] = useState(null);
@@ -51,20 +55,21 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     window.setTimeout(() => setToasts((list) => list.filter((entry) => entry.id !== id)), item.kind === "error" ? 9000 : 5000);
   }, []);
 
-  const loadProjects = useCallback(async () => {
-    const body = await request("/api/v1/projects");
-    const list = body.projects ?? [];
-    setProjects(list);
+  const activeAccount = useRef(accountScope);
+  activeAccount.current = accountScope;
+  const loadProjects = useCallback(async ({ force = false } = {}) => {
+    const list = await queryCache(["account", accountScope, "projects"], async (signal) => (await request("/api/v1/projects", { signal })).projects ?? [], { staleTime: 30000, gcTime: 600000, force });
+    if (activeAccount.current === accountScope) { setProjects(list); setProjectsOwner(accountScope); }
     return list;
-  }, []);
+  }, [accountScope]);
 
   // Only the newest request may fill the page, so a slow answer for an earlier project never shows under a later one.
-  const loadLibrary = useCallback(async (id) => {
+  const loadLibrary = useCallback(async (id, { force = false } = {}) => {
     const seq = ++librarySeq.current;
-    const data = await request(`/api/v1/projects/${id}/library`);
-    if (seq === librarySeq.current) setLibrary({ projectId: id, data });
+    const data = await queryCache(["account", accountScope, "library", id], (signal) => request(`/api/v1/projects/${id}/library`, { signal }), { staleTime: 30000, gcTime: 600000, force });
+    if (seq === librarySeq.current && activeAccount.current === accountScope) setLibrary({ owner: accountScope, projectId: id, data });
     return data;
-  }, []);
+  }, [accountScope]);
 
   const selectProject = useCallback((id) => {
     setProjectId(id); writeStored(PROJECT_KEY, id); setFolderId("all");
@@ -90,12 +95,14 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
 
   const refresh = useCallback(async () => {
     setError(null);
-    try { await Promise.all([loadProjects(), projectId ? loadLibrary(projectId) : null]); }
+    try { await Promise.all([loadProjects({ force: true }), projectId ? loadLibrary(projectId, { force: true }) : null]); }
     catch (reason) { setError({ message: reason.message, retry: refresh }); }
   }, [loadLibrary, loadProjects, projectId]);
 
-  const project = projects?.find((item) => item.id === projectId) ?? null;
-  const current = library.projectId === projectId ? library.data : null;
+  // Hide the previous account's lists synchronously on the first render after an account switch.
+  const visibleProjects = projectsOwner === accountScope ? projects : null;
+  const project = visibleProjects?.find((item) => item.id === projectId) ?? null;
+  const current = library.owner === accountScope && library.projectId === projectId ? library.data : null;
   const switching = Boolean(projectId) && !current;
   const folders = current?.folders ?? [];
   const folder = folders.find((item) => item.id === folderId) ?? null;
@@ -128,7 +135,8 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     setError(null);
     try {
       await request(`/api/v1/projects/${projectId}/documents/${document.document_id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ folder_id: nextFolderId || null, expected_version: document.version }) });
-      await loadLibrary(projectId);
+      invalidateQueries(["account", accountScope, "library", projectId]);
+      await loadLibrary(projectId, { force: true });
     } catch (reason) { setError({ message: reason.message, retry: refresh }); }
   }
 
@@ -140,12 +148,23 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     setUploading({ name: file.name, projectId: id, documentId: null });
     try {
       // The server files the report in this project (its newest chat, or a new one).
-      const form = new FormData();
-      form.append("file", file);
-      const result = await request(`/api/v1/projects/${id}/documents`, { method: "POST", body: form });
+      const capability = await directUploadCapability();
+      let result;
+      if (capability?.enabled) {
+        result = await directUploadPdf(file, {
+          createPath: `/api/v1/projects/${id}/uploads`,
+          target: { folder_id: folderId !== "all" && folderId !== "unfiled" ? folderId : null },
+          onProgress: (progress) => setUploading((current) => current && ({ ...current, ...progress })),
+        });
+      } else {
+        const form = new FormData();
+        form.append("file", file);
+        result = await request(`/api/v1/projects/${id}/documents`, { method: "POST", body: form });
+      }
       setUploading((current) => current && { ...current, documentId: result.document?.id ?? null });
       toast({ text: `Đang đọc ${result.document?.file_name ?? file.name}…` });
-      await Promise.all([loadLibrary(id), loadProjects(), reports.reload()]);
+      invalidateQueries(["account", accountScope]);
+      await Promise.all([loadLibrary(id, { force: true }), loadProjects({ force: true }), reports.reload()]);
     } catch (reason) {
       toast({ kind: "error", text: reason.message, action: { label: "Thử lại", onClick: () => uploadFile(file) } });
     } finally { setUploading(null); }
@@ -154,12 +173,14 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
 
   const createProject = () => setDialog({ title: "Tạo dự án", value: "", confirmLabel: "Tạo", busyLabel: "Đang tạo…", onConfirm: async (name) => {
     const body = await request("/api/v1/projects", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name }) });
-    await loadProjects();
+    invalidateQueries(["account", accountScope]);
+    await loadProjects({ force: true });
     await selectProject(body.project.id);
   } });
   const renameProject = () => project && setDialog({ title: "Đổi tên dự án", value: project.name, confirmLabel: "Lưu", onConfirm: async (name) => {
     await request(`/api/v1/projects/${project.id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ name }) });
-    await loadProjects();
+    invalidateQueries(["account", accountScope, "projects"]);
+    await loadProjects({ force: true });
   } });
   const deleteProject = () => {
     if (!project) return;
@@ -167,32 +188,37 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     if (count) { setDialog({ title: `Chưa xóa được “${project.name}”`, text: `Dự án còn ${count} báo cáo. Chỉ xóa được dự án trống.` }); return; }
     setDialog({ title: `Xóa dự án “${project.name}”?`, text: "Dự án trống này sẽ bị xóa.", confirmLabel: "Xóa", busyLabel: "Đang xóa…", danger: true, onConfirm: async () => {
       await request(`/api/v1/projects/${project.id}`, { method: "DELETE" });
-      const list = await loadProjects();
+      invalidateQueries(["account", accountScope]);
+      const list = await loadProjects({ force: true });
       await selectProject(list[0]?.id ?? null);
     } });
   };
   const createFolder = () => project && setDialog({ title: "Tạo thư mục", value: "", confirmLabel: "Tạo", busyLabel: "Đang tạo…", onConfirm: async (name) => {
     const body = await request(`/api/v1/projects/${project.id}/folders`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name }) });
-    await loadLibrary(project.id);
+    invalidateQueries(["account", accountScope, "library", project.id]);
+    await loadLibrary(project.id, { force: true });
     if (body.folder?.id) setFolderId(body.folder.id);
   } });
   const renameFolder = () => folder && setDialog({ title: "Đổi tên thư mục", value: folder.name, confirmLabel: "Lưu", onConfirm: async (name) => {
     await request(`/api/v1/folders/${folder.id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ name, expected_version: folder.version }) });
-    await loadLibrary(projectId);
+    invalidateQueries(["account", accountScope, "library", projectId]);
+    await loadLibrary(projectId, { force: true });
   } });
   const deleteFolder = () => folder && setDialog({ title: `Xóa thư mục “${folder.name}”?`, text: "Báo cáo trong thư mục sẽ chuyển về Chưa phân loại.", confirmLabel: "Xóa", busyLabel: "Đang xóa…", danger: true, onConfirm: async () => {
     await request(`/api/v1/folders/${folder.id}`, { method: "DELETE" });
     setFolderId("all");
-    await loadLibrary(projectId);
+    invalidateQueries(["account", accountScope, "library", projectId]);
+    await loadLibrary(projectId, { force: true });
   } });
 
-  const loadingAll = projects === null && !error;
+  const loadingAll = visibleProjects === null && !error;
   // The upload card gives way to the report's own card as soon as the list has it.
   const uploadingHere = uploading && uploading.projectId === projectId && !documents.some((document) => document.document_id === uploading.documentId);
 
   async function retryReading(document) {
     try {
       await request(`/api/v1/sessions/${document.report.sessionId}/documents/${document.document_id}/extraction`, { method: "POST" });
+      invalidateQueries(["account", accountScope]);
       toast({ text: `Đang đọc lại ${document.name}…` });
       await reports.reload();
     } catch (reason) { toast({ kind: "error", text: reason.message }); }
@@ -202,10 +228,10 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { uploadFile(event.target.files?.[0]); event.target.value = ""; }} />
     <div className="ws-page ws-library">
       {error && <div className="ws-notice" role="alert"><span>{error.message}</span><button type="button" className="rd-button" onClick={() => error.retry()}>Thử lại</button></div>}
-      {loadingAll ? <div className="ws-state" role="status"><span className="rd-spinner" aria-hidden="true" />Đang tải thư viện…</div> : projects && <div className="ws-lib">
+      {loadingAll ? <div className="ws-state" role="status"><span className="rd-spinner" aria-hidden="true" />Đang tải thư viện…</div> : visibleProjects && <div className="ws-lib">
         <aside className="ws-lib-nav" aria-label="Dự án và thư mục">
           <NavGroup title="Dự án" addLabel="Tạo dự án" onAdd={createProject}>
-            {projects.map((item) => <NavItem key={item.id} selected={item.id === projectId} label={item.name} count={item.document_count} onClick={() => { if (item.id !== projectId) selectProject(item.id).catch((reason) => setError({ message: reason.message, retry: refresh })); }} />)}
+            {visibleProjects.map((item) => <NavItem key={item.id} selected={item.id === projectId} label={item.name} count={item.document_count} onClick={() => { if (item.id !== projectId) selectProject(item.id).catch((reason) => setError({ message: reason.message, retry: refresh })); }} />)}
           </NavGroup>
           {current && <NavGroup title="Thư mục" addLabel="Tạo thư mục" onAdd={createFolder}>
             <NavItem selected={folderId === "all"} label="Tất cả" count={documents.length} onClick={() => setFolderId("all")} />

@@ -46,7 +46,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const isGuest = Boolean(user?.is_guest);
   const account = user && !isGuest ? user : null;
   const { selected } = reports;
-  const conversation = useConversation(selected);
+  const conversation = useConversation(selected, user?.id ?? "anonymous");
   const [focus, setFocus] = useState(null);
   const [openCell, setOpenCell] = useState(null);
   const [selection, setSelection] = useState([]);
@@ -146,17 +146,20 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
       .catch(() => { if (live) setEvidence({ key: evidenceKey, data: null, loading: false }); });
     return () => { live = false; };
   }, [evidenceKey]);
-  // The AI overview: made once per reading of the report and stored by the server.
+  // Load a saved AI overview when opening a report; generation is user-triggered.
   const [brief, setBrief] = useState({ key: null, status: "idle" });
   const briefKey = ready ? `${selected.id}:${selected.extraction_history?.length ?? 0}` : null;
-  const loadBrief = useCallback(async (key, report) => {
+  const loadBrief = useCallback(async (key, report, generate = false) => {
     setBrief({ key, status: "loading" });
     try {
       const base = `/api/v1/sessions/${report.sessionId}/documents/${report.id}/brief`;
       let result = await request(base);
-      if (result?.status !== "ready") result = await request(base, { method: "POST" });
+      if (result?.status !== "ready" && generate) result = await request(base, { method: "POST" });
       const answer = result?.brief?.structured_answer;
-      if (!answer) throw new Error("Không tải được bản tóm tắt.");
+      if (!answer) {
+        setBrief((current) => current.key === key ? { key, status: result?.status === "unavailable" ? "unavailable" : "idle" } : current);
+        return;
+      }
       setBrief((current) => current.key === key ? { key, status: "ready", answer } : current);
     } catch (error) {
       setBrief((current) => current.key === key ? { key, status: error.code === "BRIEF_UNAVAILABLE" ? "unavailable" : "error", error: { message: error.message, code: error.code, status: error.status, detail: error.detail } } : current);
@@ -418,7 +421,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
           <div className="rd-notes-scroll" ref={notesRef}>
             {processing && <ReadingCard report={selected} />}
             {selected.extraction_status === "failed" && <FailedCard report={selected} onRetry={canReread || selected.can_retry ? (report) => reports.reextract(report).catch((error) => toast({ kind: "error", text: error.message })) : null} />}
-            {ready && <BriefCard brief={brief.key === briefKey ? brief : { status: "loading" }} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => loadBrief(briefKey, selected)} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
+            {ready && <BriefCard brief={brief.key === briefKey ? brief : { status: "idle" }} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => loadBrief(briefKey, selected, true)} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
             {conversation.notes.map((note) => <AnswerCard key={note.id} note={note} evidences={evidences} activeKey={focus?.key} onFocus={focusOn} onPeek={setPeekKey} onPick={swaps.start} pickBusy={Boolean(swaps.busy)} swap={swaps.swaps[note.id]}
               onUndoSwap={(id) => { swaps.undo(id); window.requestAnimationFrame(() => document.querySelector(`#note-${CSS.escape(id)} .rd-headline-value`)?.focus({ preventScroll: true })); }} onAsk={ask} onOpenData={() => setDataOpen(true)} onStop={stopAnswer} scanned={briefing?.scanned} onEdit={(text) => { setQuestion(text); askRef.current?.focus(); }} />)}
             {ready && charts.map((chart) => <ChartCard key={chart.id} chart={chart} evidences={evidences} loading={evidence.loading || !evidence.data} activeKey={openCell ?? focus?.key} onPeek={setPeekKey}

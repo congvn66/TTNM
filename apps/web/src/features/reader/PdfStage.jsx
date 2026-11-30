@@ -265,6 +265,7 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
   const scrollRef = useRef(null);
   const canvasRef = useRef(null);
   const renderRef = useRef(null);
+  const activePdfRef = useRef(null);
   const autoFit = useRef(true);
   const [pdf, setPdf] = useState(null);
   const [page, setPage] = useState(1);
@@ -306,6 +307,7 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
   useEffect(() => {
     let disposed = false;
     let task;
+    activePdfRef.current = null;
     setPdf(null); setPage(1); setError(""); setItems([]); setSize(null); setScale(null); autoFit.current = true;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
     if (!report) return undefined;
@@ -315,17 +317,35 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
       pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
       task = pdfjs.getDocument({ url, withCredentials: true });
       return task.promise;
-    }).then((loaded) => { if (loaded && !disposed) setPdf(loaded); })
+    }).then((loaded) => {
+      if (loaded && !disposed) {
+        activePdfRef.current = loaded;
+        setPdf(loaded);
+      }
+    })
       .catch((reason) => { if (!disposed) setError(reason?.message || "Không mở được PDF"); });
-    return () => { disposed = true; task?.destroy(); };
+    return () => {
+      disposed = true;
+      activePdfRef.current = null;
+      task?.destroy();
+    };
   }, [report?.id, report?.file_url]);
 
   const fit = useCallback(async () => {
-    if (!pdf || !scrollRef.current) return;
-    const first = await pdf.getPage(page);
-    const base = first.getViewport({ scale: 1 });
-    const next = Math.max(MIN_SCALE, Math.min(1.6, (scrollRef.current.clientWidth - 48) / base.width));
-    setScale((current) => Math.abs(current - next) < 0.01 ? current : next);
+    const currentPdf = pdf;
+    if (!currentPdf || !scrollRef.current || activePdfRef.current !== currentPdf) return;
+    try {
+      const first = await currentPdf.getPage(page);
+      const node = scrollRef.current;
+      if (activePdfRef.current !== currentPdf || !node) return;
+      const base = first.getViewport({ scale: 1 });
+      const next = Math.max(MIN_SCALE, Math.min(1.6, (node.clientWidth - 48) / base.width));
+      setScale((current) => Math.abs(current - next) < 0.01 ? current : next);
+    } catch (reason) {
+      // ResizeObserver may finish a page request as its PDF task is destroyed on document switch.
+      if (activePdfRef.current !== currentPdf) return;
+      setError(reason?.message || "Không thể điều chỉnh kích thước PDF");
+    }
   }, [pdf, page]);
 
   useEffect(() => {

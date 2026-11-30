@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { usePolling } from "./usePolling.js";
+import { queryCache, invalidateQueries } from "../../shared/api/queryCache.js";
+import { directUploadCapability, directUploadPdf } from "../../shared/api/uploads.js";
 
 const SELECTED_KEY = "sourcelens-report-v2";
 // Reports this tab uploaded or asked to read again: only their "ready" news is shown here.
@@ -85,17 +87,24 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const loadSeq = useRef(0);
   const [loads, setLoads] = useState(0);
 
-  const load = useCallback(async () => {
+  const accountScope = user?.id ?? "public";
+  const activeAccount = useRef(accountScope);
+  activeAccount.current = accountScope;
+  const [sessionsOwner, setSessionsOwner] = useState(accountScope);
+  const load = useCallback(async ({ force = false } = {}) => {
     const seq = ++loadSeq.current;
-    const result = await request("/api/v1/sessions");
-    let list = result.sessions ?? [];
-    if (!list.length) {
-      const created = await request("/api/v1/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: DEFAULT_PROJECT }) });
-      list = [created.session];
-    }
-    if (seq === loadSeq.current) { setSessions(list); setLoads((count) => count + 1); }
+    let list = await queryCache(["account", accountScope, "sessions"], async (signal) => {
+      const result = await request("/api/v1/sessions", { signal });
+      let sessionsList = result.sessions ?? [];
+      if (!sessionsList.length) {
+        const created = await request("/api/v1/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: DEFAULT_PROJECT }) });
+        sessionsList = [created.session];
+      }
+      return sessionsList;
+    }, { staleTime: 2000, gcTime: 600000, force });
+    if (seq === loadSeq.current && activeAccount.current === accountScope) { setSessions(list); setSessionsOwner(accountScope); setLoads((count) => count + 1); }
     return list;
-  }, []);
+  }, [accountScope]);
 
   useEffect(() => {
     if (!enabled) {
@@ -112,17 +121,17 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   // "Thử lại" after a failed first load: ask again without reloading the page.
   const retry = useCallback(() => {
     setLoading(true);
-    return load().then(() => setError("")).catch((reason) => setError(reason.message)).finally(() => setLoading(false));
+    return load({ force: true }).then(() => setError("")).catch((reason) => setError(reason.message)).finally(() => setLoading(false));
   }, [load]);
 
-  const served = useMemo(() => flatten(sessions), [sessions]);
+  const served = useMemo(() => flatten(sessionsOwner === accountScope ? sessions : []), [sessions, sessionsOwner, accountScope]);
   // A fresh upload stays in the list even when a slow or busy server leaves it out of one reply.
   const reports = useMemo(() => {
     const now = Date.now();
-    const extra = Object.values(pending).filter((item) => now - item.at < PENDING_MS && !served.some((report) => report.id === item.document.id))
+    const extra = Object.values(pending).filter((item) => item.accountScope === accountScope && now - item.at < PENDING_MS && !served.some((report) => report.id === item.document.id))
       .map((item) => ({ ...item.document, sessionId: item.sessionId, sessionTitle: sessions.find((session) => session.id === item.sessionId)?.title ?? "" }));
     return extra.length ? [...extra, ...served] : served;
-  }, [served, pending, sessions]);
+  }, [served, pending, sessions, accountScope]);
   useEffect(() => {
     // Forget pending uploads the server now lists.
     if (Object.keys(pending).some((id) => served.some((report) => report.id === id))) {
@@ -132,15 +141,16 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
 
   // The open report, kept for one more reply when the server leaves it out once.
   const lastSelected = useRef(null);
+  const lastSelectedOwner = useRef(accountScope);
   const addressId = useRef(syncUrl ? readUrl() : null);
   const missing = useRef(0);
   const found = reports.find((report) => report.id === selectedId) ?? null;
-  if (found) lastSelected.current = found;
-  const selected = found ?? (selectedId && lastSelected.current?.id === selectedId && missing.current < 2 ? lastSelected.current : null);
+  if (found) { lastSelected.current = found; lastSelectedOwner.current = accountScope; }
+  const selected = found ?? (selectedId && lastSelectedOwner.current === accountScope && lastSelected.current?.id === selectedId && missing.current < 2 ? lastSelected.current : null);
   const anyProcessing = reports.some(isProcessing);
 
   // Poll only while something is being read.
-  usePolling(anyProcessing, load, 2000);
+  usePolling(anyProcessing, () => load({ force: true }), 2000);
 
   const select = useCallback((id) => {
     setSelectedIdState(id);
@@ -187,31 +197,48 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     setUploading({ name: file.name, size: file.size, startedAt: new Date().toISOString(), project: uploadTarget.many ? uploadTarget.title : "" });
     try {
       if (!enabled) await startGuest();
-      const form = new FormData();
-      form.append("file", file);
       let sessionId = enabled ? uploadTarget.sessionId : null;
       let result = null;
-      if (!sessionId) {
-        // Into the account's default project (the server picks its newest chat, or starts one).
-        // A server without projects (local mode, older API) takes it into a chat as before.
-        const projects = await request("/api/v1/projects").then((body) => body.projects ?? []).catch(() => []);
-        const project = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name));
-        if (project) {
-          try { result = await request(`/api/v1/projects/${project.id}/documents`, { method: "POST", body: form }); } catch (failure) { if (![404, 405, 503].includes(failure.status)) throw failure; }
+      const capability = await directUploadCapability();
+      if (capability?.enabled) {
+        let projectId = null;
+        if (!sessionId) {
+          const projects = await request("/api/v1/projects").then((body) => body.projects ?? []);
+          projectId = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name))?.id ?? null;
+          if (!projectId) sessionId = uploadSession(await load(), null)?.id ?? null;
         }
-        if (!result) sessionId = uploadSession(await load(), null)?.id;
+        if (!sessionId && !projectId) throw new Error("Chưa có dự án hoặc phiên để lưu tài liệu.");
+        const createPath = sessionId ? `/api/v1/sessions/${sessionId}/uploads` : `/api/v1/projects/${projectId}/uploads`;
+        result = await directUploadPdf(file, {
+          createPath,
+          onProgress: (progress) => setUploading((current) => current && ({ ...current, ...progress })),
+        });
+        sessionId = result.session_id ?? sessionId;
+      } else {
+        const form = new FormData();
+        form.append("file", file);
+        if (!sessionId) {
+          // Compatibility path: local mode and older servers still accept FormData through FastAPI.
+          const projects = await request("/api/v1/projects").then((body) => body.projects ?? []).catch(() => []);
+          const project = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name));
+          if (project) {
+            try { result = await request(`/api/v1/projects/${project.id}/documents`, { method: "POST", body: form }); } catch (failure) { if (![404, 405, 503].includes(failure.status)) throw failure; }
+          }
+          if (!result) sessionId = uploadSession(await load(), null)?.id;
+        }
+        if (!result) result = await request(`/api/v1/sessions/${sessionId}/documents`, { method: "POST", body: form });
       }
-      if (!result) result = await request(`/api/v1/sessions/${sessionId}/documents`, { method: "POST", body: form });
       sessionId = result.session_id ?? sessionId;
       const document = result.document;
       // A list request sent before this upload finished would come back without it: its reply is dropped.
       loadSeq.current += 1;
+      invalidateQueries(["account", accountScope, "sessions"]);
       remember(document.id);
       // Shown from the pending list until the server's own list has it (not added to that list here,
       // or the first reply without it would count as "the server has it" and drop it).
-      setPending((current) => ({ ...current, [document.id]: { sessionId, document, at: Date.now() } }));
+      setPending((current) => ({ ...current, [document.id]: { sessionId, document, accountScope, at: Date.now() } }));
       select(document.id);
-      load().catch(() => {});
+      load({ force: true }).catch(() => {});
       return document;
     } finally {
       setUploading(null);
@@ -232,22 +259,25 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     if (!fileName) return;
     await request(`/api/v1/sessions/${report.sessionId}/documents/${report.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file_name: fileName }) });
     patchDocument(report, { file_name: fileName });
-    load().catch(() => {});
-  }, [load, patchDocument]);
+    invalidateQueries(["account", accountScope]);
+    load({ force: true }).catch(() => {});
+  }, [load, patchDocument, accountScope]);
 
   const remove = useCallback(async (report) => {
     await request(`/api/v1/sessions/${report.sessionId}/documents/${report.id}`, { method: "DELETE" });
     if (report.id === selectedId) { lastSelected.current = null; select(null); }
     patchDocument(report, null);
-    load().catch(() => {});
-  }, [load, select, selectedId, patchDocument]);
+    invalidateQueries(["account", accountScope]);
+    load({ force: true }).catch(() => {});
+  }, [load, select, selectedId, patchDocument, accountScope]);
 
   const reextract = useCallback(async (report) => {
     const result = await request(`/api/v1/sessions/${report.sessionId}/documents/${report.id}/extraction`, { method: "POST" });
     remember(report.id);
-    await load();
+    invalidateQueries(["account", accountScope]);
+    await load({ force: true });
     return result;
-  }, [load, remember]);
+  }, [load, remember, accountScope]);
 
   return { reports, selected, select, loading, error, retry, reload: load, upload, uploading, uploadTarget, rename, remove, reextract, anyProcessing, lost, clearLost: () => setLost(null), isMine };
 }

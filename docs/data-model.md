@@ -11,17 +11,18 @@ Mo hinh phai tra loi duoc bon cau hoi o moi thoi diem:
 
 PostgreSQL la source of truth cho metadata/quan he/lich su. PDF, page image va crop lon nam trong object storage qua `storage_key`.
 
-## 2. Nhom bang (23 bang)
+## 2. Nhom bang (29 bang sau migration 0015)
 
 | Nhom | Bang | Vai tro |
 |---|---|---|
-| Tai khoan | `users`, `auth_sessions`, `account_tokens` | Danh tinh, session, token mot lan |
-| Thu vien | `projects`, `documents`, `document_versions`, `project_documents` | To chuc va version PDF |
+| Tai khoan | `users`, `auth_sessions`, `account_tokens`, `user_preferences` | Danh tinh, session, token mot lan, tuy chon giao dien |
+| Thu vien | `projects`, `folders`, `documents`, `document_versions`, `project_documents` | To chuc va version PDF |
 | Trich xuat | `extraction_runs`, `source_regions`, `extracted_evidences` | Ket qua goc bat bien |
-| Hoi thoai | `chats`, `chat_sources`, `messages`, `message_pins` | Phien, nguon, thu tu message, ghim |
+| Hoi thoai | `chats`, `chat_documents`, `chat_sources`, `messages`, `message_pins` | Phien, document dang doc, nguon, thu tu message, ghim |
 | Can cu | `chat_evidences`, `evidence_revisions` | Working copy rieng cua chat va lich su |
 | Cau tra loi | `answer_revisions`, `answer_inputs`, `answer_scopes` | Ket qua bat bien, input da dung, pham vi phu thuoc |
 | Van hanh | `jobs`, `job_events`, `audit_events`, `request_keys` | Async, progress, audit, idempotency |
+| Upload trực tiếp | `upload_intents`, `upload_attempts`, `worker_capabilities` | Intent bền vững, signed PUT attempt, khả năng worker |
 
 ## 3. Hai lop can cu
 
@@ -155,6 +156,16 @@ erDiagram
     source_regions ||--o{ extracted_evidences : primary_source
     users ||--o{ chats : owns
     projects o|--o{ chats : groups
+    users ||--o{ user_preferences : configures
+    projects ||--o{ folders : organizes
+    chats ||--o{ chat_documents : tracks
+    document_versions ||--o{ chat_documents : selected_in
+    projects ||--o{ upload_intents : target
+    users ||--o{ upload_intents : owns
+    upload_intents ||--|{ upload_attempts : attempts
+    upload_intents }o--|| jobs : validation_job
+    upload_intents }o--|| jobs : extraction_job
+    folders o|--o{ upload_intents : destination
     chats ||--o{ chat_sources : uses
     document_versions ||--o{ chat_sources : selected_version
     extraction_runs ||--o{ chat_sources : selected_run
@@ -698,6 +709,93 @@ Tinh huong: answer dau dung Mien Bac Q1=38, Q3=87 va Mien Nam Q1=50, Q3=90; ket 
 - Worker tai lai ca bon operand tai revision 8.
 - Tao AR2: Mien Bac 50%, Mien Nam 80%, winner Mien Nam.
 - Message current pointer AR1 -> AR2, needs_update false.
+
+## 23. Bảng runtime được thêm sau baseline `initial-schema.sql`
+
+`initial-schema.sql` là baseline 23 bảng. Alembic migrations `0002`–`0004`
+thêm ba bảng nữa; migration `0015` thêm ba bảng upload. Vì vậy schema sau
+`0015` có tổng cộng 29 bảng, nếu migration chain được apply đầy đủ.
+
+### 23.1 `chat_documents`
+
+Một row theo dõi trạng thái của một document version trong một chat, kể cả khi
+trích xuất còn chạy hoặc thất bại. Unique `(chat_id, document_version_id)`;
+`status` nhận `queued|processing|ready|failed`; `error_code` là mã lỗi an toàn;
+`created_at`/`updated_at` phục vụ đồng bộ trạng thái. Xóa chat cascade association,
+còn document version được giữ theo `RESTRICT` để không xóa bytes đang được tham
+chiếu.
+
+### 23.2 `folders` và phần mở rộng `project_documents`
+
+Folder thuộc một owner/project; có thể lồng qua `parent_id` trong cùng project.
+`normalized_name` và unique index theo sibling ngăn tên trùng trong các folder
+chưa xóa. `version` hỗ trợ optimistic concurrency. Folder chỉ tổ chức thư viện,
+không tạo object-storage prefix mới. Migration `0003` cũng bổ sung vào
+`project_documents` các trường `folder_id`, `display_name`, `sort_order`,
+`archived_at`, `version`; composite FK bảo đảm folder ở cùng project/owner.
+
+### 23.3 `user_preferences` và metadata auth session
+
+`user_preferences` có một row mỗi user, theme `light|dark|system`, locale,
+`default_answer_style`, version và timestamps. Migration `0004` bổ sung
+`user_agent` và `ip_hash` vào `auth_sessions`; chỉ metadata thiết bị đã lọc được
+trả về UI, không trả raw token hoặc IP. Bảng này không phải provider credential
+store.
+
+## 24. Upload trực tiếp lên object storage (migration 0015)
+
+Migration `0015_upload_intents` bổ sung ba bảng vào schema runtime. Đây là schema đã được viết thành Alembic migration; xuất SQL offline đã qua, nhưng migration vẫn phải được apply và kiểm thử trên PostgreSQL mục tiêu trước khi bật `DIRECT_UPLOAD_ENABLED`.
+
+### 24.1 `upload_intents`
+
+Một row đại diện một lần người dùng yêu cầu thêm PDF. Row này tồn tại trước khi file được công bố thành document, vì vậy `document_id` và `version_id` là UUID được đặt trước, chưa phải FK tới row document/version đã có. Không lưu file bytes, signed URL, access key hoặc secret trong DB.
+
+| Trường | Vai trò và ràng buộc |
+|---|---|
+| `id`, `owner_id` | UUID định danh intent và chủ sở hữu; owner phải đang hoạt động. |
+| `project_id`, `target_chat_id`, `create_target_chat`, `folder_id` | Chụp đích lưu ở thời điểm tạo. Project/folder có FK theo owner; chat mới được tạo trong transaction publish nếu `create_target_chat=true`. |
+| `document_id`, `version_id` | UUID dành trước để retry không tạo trùng document/version. |
+| `file_name`, `expected_size`, `declared_content_type` | Tên đã làm sạch, size 1–100 MiB, content type bắt buộc `application/pdf`. |
+| `client_sha256` | Hash client khai báo, tùy chọn; chỉ dùng để đối chiếu, hash worker mới là giá trị xác thực. |
+| `idempotency_key`, `request_hash` | Unique theo owner/project; cùng key và khác canonical request trả conflict. |
+| `status`, `current_attempt_no` | Lifecycle `created → finalizing → validating → completed`; terminal gồm `cancelled`, `expired`, `rejected`, `failed`. |
+| `finalization_token`, `finalization_lease_until` | Fence chống hai complete đồng thời và xử lý finalize bị bỏ dở. Chỉ tồn tại khi `finalizing`. |
+| `published_document_id`, `validation_job_id`, `extraction_job_id` | Liên kết kết quả đã công bố và hai job. Các job được ghi cùng transaction publish. |
+| `verified_sha256`, `verified_size`, `page_count` | Chỉ được ghi sau khi worker đọc object final và xác minh PDF. `completed` yêu cầu đủ trường này và `completed_at`. |
+| `error_code`, `retryable` | Lỗi có mã ổn định; không ghi body PDF hay thông tin bí mật. |
+| `intent_expires_at`, `cleanup_after`, `cleanup_status` | TTL intent và lịch cleanup idempotent. |
+| `created_at`, `updated_at`, `completed_at` | Mốc UTC phục vụ vận hành và kiểm tra lifecycle. |
+
+Project/folder foreign keys được defer trong transaction nhằm hỗ trợ gắn folder hoặc tạo chat đích ở thời điểm công bố. `target_chat_id` không có FK ở intent vì có thể là UUID của chat sẽ tạo cùng transaction publish. Repository phải kiểm tra project, chat và folder thuộc cùng owner ở create và publish; UUID do client gửi không thay thế kiểm tra quyền.
+
+### 24.2 `upload_attempts`
+
+Một intent có một hoặc nhiều attempt. Attempt mới dùng staging key mới; không ghi đè attempt/key cũ vì signed URL cũ có thể còn hiệu lực trong thời gian ngắn.
+
+| Trường | Vai trò |
+|---|---|
+| `upload_id`, `attempt_no` | Khóa chính ghép và FK tới intent; số attempt tăng dần. |
+| `staging_key` | Key server tạo trong prefix private `staging/{owner}/{upload}/{attempt}.pdf`; unique. |
+| `signed_expires_at` | Hạn của URL PUT, hiện 5 phút. URL chỉ trả trong create/renew, không lưu trong DB. |
+| `source_etag`, `source_size` | Fingerprint lấy từ HEAD khi finalize; không tin ETag client gửi. |
+| `final_key`, `finalization_token` | Key private bất biến đích đến sau copy có điều kiện; copy phải khớp ETag đã freeze. |
+| `cleanup_status`, `created_at` | Theo dõi việc xóa staging/final object sau grace period. |
+
+Worker đọc object final, tự tính SHA-256 và parse giới hạn trang. Chỉ sau khi kiểm hợp lệ mới transactionally tạo document/version/chat-document, enqueue `extract_document`, chuyển intent sang `completed` và acknowledge validation job.
+
+### 24.3 `worker_capabilities`
+
+`worker_id` là khóa chính; `supported_kinds` lưu các loại job mà worker hiện hỗ trợ; `last_seen`/`updated_at` là heartbeat UTC. Bảng này là tín hiệu readiness, không phải nguồn chuẩn của job. Capability upload chỉ được bật khi heartbeat còn mới và có `validate_uploaded_object`.
+
+### 24.4 Index và bất biến
+
+- Unique `(owner_id, project_id, idempotency_key)` ngăn reserve lặp.
+- Partial index trên owner/status và expiry phục vụ quota/list; index cleanup phục vụ janitor.
+- Unique `staging_key`/`final_key` bảo vệ namespace object.
+- `jobs.kind` constraint mở rộng thêm `validate_uploaded_object`.
+- Không giữ transaction DB trong lúc browser PUT, R2 HEAD/copy, tải object hoặc parse PDF.
+- Cleanup xóa staging sau khi signed URL hết hạn cộng grace period; final object chỉ xóa nếu intent chưa completed và không được document version tham chiếu.
+- Thời điểm `completed` là publication atomic trong PostgreSQL, không phải thời điểm browser nhận HTTP 2xx từ R2.
 - AR1 van mo lai dung ER1=38; raw value van 38; chat khac van dung revision cua chinh no.
 
 Day la acceptance scenario bat buoc cho DB integration va E2E test.

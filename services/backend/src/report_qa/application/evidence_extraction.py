@@ -25,7 +25,7 @@ from report_qa.application.numeric_extraction import (
     single_year,
 )
 from report_qa.application.ocr_extraction import TesseractPdfOcr
-from report_qa.application.table_extraction import PdfPlumberTableExtractor
+from report_qa.application.table_extraction import PdfPlumberTableExtractor, _row_header
 
 
 NUMBER_RE = re.compile(r"(?<![\w/])[-+]?(?:\d{1,3}(?:[.,]\d{3})+|\d+)(?:[.,]\d+)?%?")
@@ -455,7 +455,10 @@ def extract_legacy_pdf_artifact(path: Path, document_version_id: str) -> dict[st
                 column_index = int(span.get("column_index", 0))
                 row = rows[row_index] if row_index < len(rows) else [span]
                 column_header = header_row[column_index]["text"].strip() if row_index > 0 and column_index < len(header_row) else None
-                row_header = row[0]["text"].strip() if column_index > 0 and row else None
+                # A leading index column (# / jersey number) is not the entity
+                # name. Reuse the table extractor's rule so both PDF paths
+                # attach evidence to the same row label.
+                row_header = _row_header([cell["text"] for cell in row[:column_index]]) if column_index > 0 else None
                 semantic_context = " ".join(
                     item
                     for item in (row_header, column_header, text)

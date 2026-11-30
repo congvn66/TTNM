@@ -4,10 +4,10 @@
 
 Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh deterministic, correction theo chat va recalculation co version fence.
 
-- Trạng thái tài liệu: `Final design v1`; vertical slice hiện chạy được ở cả JSON offline và PostgreSQL runtime.
-- Data design: PostgreSQL là source of truth cho session/document/extraction/evidence/message/answer metadata khi `PERSISTENCE_BACKEND=postgres`; PDF và extraction artifact vẫn ở local filesystem trong milestone này.
+- Trạng thái tài liệu: thiết kế và code có vertical slice JSON offline/PostgreSQL; migration `0015_upload_intents` đã viết nhưng chưa apply lên database mục tiêu.
+- Data design: PostgreSQL là source of truth cho metadata và trạng thái khi `PERSISTENCE_BACKEND=postgres`; PDF gốc dùng R2 khi `STORAGE_BACKEND=r2`, thư mục runtime local chỉ là cache xử lý.
 - Week 1 evidence-revision slice: giá trị gốc, giá trị sửa, lịch sử append-only và answer-input snapshot đã được ghi vào revision graph PostgreSQL; JSON vẫn giữ làm adapter offline cho test.
-- Executable specification: generator/validator, 26 backend skeleton tests, 13 reference/design tests và 10 API integration tests.
+- Kiểm thử mới nhất: frontend 209/209 test và production build pass; backend 606 pass, 3 fail, 2 skip. Chưa chạy live Supabase/R2 hoặc browser E2E presigned upload.
 - Khong nam trong pham vi: multi-user collaboration, format ngoai PDF va chart ngoai tap MVP.
 
 ## 2. Ban do tai lieu
@@ -43,7 +43,7 @@ Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh
 
 | Tai lieu | Noi dung |
 |---|---|
-| [data-model.md](data-model.md) | ERD, data dictionary 23 bang, JSONB contract, transaction, query, retention, migration |
+| [data-model.md](data-model.md) | ERD, data dictionary 29 bảng sau migration 0015, JSONB contract, transaction, query, retention, migration |
 | [storage-and-data-runtime.md](storage-and-data-runtime.md) | Luu runtime hien tai, quyet dinh PostgreSQL/Redis/object storage va khoang trong data |
 | [cloudflare-r2-setup.md](cloudflare-r2-setup.md) | Setup bucket, scoped token, runtime environment va readiness probe R2 |
 | [postgres-revision-graph.md](postgres-revision-graph.md) | Transaction graph, cutover contract va capability matrix cho PostgreSQL/OCR/chart |
@@ -57,6 +57,8 @@ Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh
 |---|---|
 | [PLAN/README.md](PLAN/README.md) | Code review, implementation/data/test plan va execution backlog |
 | [PLAN/15-implementation-status.md](PLAN/15-implementation-status.md) | Trạng thái thực tế và bằng chứng triển khai plan 07–14 |
+| [PLAN/prio-improvement.md](PLAN/prio-improvement.md) | Triển khai presigned upload/cache trình duyệt, trạng thái và cổng kiểm chứng còn lại |
+| [PLAN/secondary.md](PLAN/secondary.md) | Backlog P0/P1 còn lại và kết quả kiểm thử cập nhật |
 | [PLAN/17-persistence-security-and-cleanup-plan.md](PLAN/17-persistence-security-and-cleanup-plan.md) | P0 plan kiểm chứng persistence, hardening bảo mật, purge và cleanup an toàn |
 | [test-roadmap.md](test-roadmap.md) | Test layers, flow/race/security cases, gates va CI |
 | [delivery-roadmap.md](delivery-roadmap.md) | Milestone va exit gate |

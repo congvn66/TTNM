@@ -26,6 +26,8 @@ from report_qa.api.main import SessionQuestionRequest, ask_session_document, com
 from report_qa.api.user_messages import MESSAGES
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
+from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository
+from report_qa.worker.upload_handlers import UploadValidationTerminal, cleanup_upload_objects
 from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
 
 
@@ -164,14 +166,28 @@ CANCELLED_EXIT_CODE = 75
 HEARTBEAT_SECONDS = 10
 
 
-def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, stop: threading.Event) -> None:
+def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, stop: threading.Event, lease_lost: threading.Event | None = None) -> None:
     while not stop.wait(HEARTBEAT_SECONDS):
-        if queue.heartbeat(job_id=job_id, lease_token=lease_token, lease_seconds=60, progress={"stage": "running"}):
+        try:
+            alive = queue.heartbeat(job_id=job_id, lease_token=lease_token, lease_seconds=60, progress={"stage": "running"})
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            logger.warning("job heartbeat unavailable; retrying job_id=%s", job_id)
             continue
-        if queue.status(job_id) == "cancelled":
+        if alive:
+            continue
+        try:
+            status = queue.status(job_id)
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            logger.warning("job status unavailable after missed heartbeat; retrying job_id=%s", job_id)
+            continue
+        if status == "cancelled":
+            if lease_lost is not None:
+                lease_lost.set()
             logger.warning("job cancelled while running; restarting the worker job_id=%s", job_id)
             os._exit(CANCELLED_EXIT_CODE)
         logger.warning("job lease lost during heartbeat job_id=%s", job_id)
+        if lease_lost is not None:
+            lease_lost.set()
         return
 
 
@@ -188,13 +204,30 @@ def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool =
     # SOURCELENS_WORKER_KINDS=answer_question makes a worker that only answers, so questions never wait
     # behind readings. Unset: every kind, answers first.
     kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()] or None
+    advertised_kinds = kinds or ["extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object"]
     reconnect_delay = max(1.0, poll_seconds)
     next_cleanup = 0.0
+    next_upload_cleanup = 0.0
+    next_worker_heartbeat = 0.0
     while not STOP:
+        if hasattr(queue, "heartbeat_worker") and time.monotonic() >= next_worker_heartbeat:
+            next_worker_heartbeat = time.monotonic() + 10
+            try:
+                queue.heartbeat_worker(worker_id=worker_id, kinds=advertised_kinds)
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                logger.warning("worker capability heartbeat unavailable worker_id=%s", worker_id)
         # On a clock, not only when idle: a busy worker must still remove expired guests.
         if not once and time.monotonic() >= next_cleanup:
             next_cleanup = time.monotonic() + CLEANUP_EVERY_SECONDS
             _clean_expired_guests()
+        if not once and time.monotonic() >= next_upload_cleanup:
+            next_upload_cleanup = time.monotonic() + 300
+            try:
+                count = cleanup_upload_objects(PostgresUploadRepository(settings.database_url))
+                if count:
+                    logger.info("cleaned %d expired upload attempts", count)
+            except Exception:
+                logger.exception("upload reconciliation failed; it will retry in five minutes")
         try:
             job = queue.claim(worker_id=worker_id, **({"kinds": kinds} if kinds else {}))
             reconnect_delay = max(1.0, poll_seconds)
@@ -216,42 +249,61 @@ def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool =
         job_id = UUID(job["id"])
         lease_token = UUID(job["lease_token"])
         heartbeat_stop = threading.Event()
-        heartbeat = threading.Thread(target=_heartbeat_loop, args=(queue, job_id, lease_token, heartbeat_stop), daemon=True)
+        lease_lost = threading.Event()
+        heartbeat = threading.Thread(target=_heartbeat_loop, args=(queue, job_id, lease_token, heartbeat_stop, lease_lost), daemon=True)
         heartbeat.start()
+
+        def publish_guard() -> bool:
+            return not lease_lost.is_set() and queue.can_publish(
+                job_id=job_id, lease_token=lease_token,
+                input_data_revision=job.get("input_data_revision"),
+            )
+
         try:
             # jobs.owner_id is the owner; a sign-in moves it to the account while the job waits.
             payload = {**(job.get("payload") or {}), **({"owner_id": job["owner_id"]} if job.get("owner_id") else {})}
             if job["kind"] == "extract_document":
-                complete_document_extraction(str(payload["session_id"]), str(payload["document_id"]), payload.get("trace_id"), payload.get("owner_id"))
+                complete_document_extraction(str(payload["session_id"]), str(payload["document_id"]), payload.get("trace_id"), payload.get("owner_id"), publish_guard=publish_guard)
                 result = {"document_id": payload.get("document_id")}
             elif job["kind"] == "answer_question":
                 complete_answer_job(
                     payload,
                     last_try=int(job.get("attempts") or 0) >= int(job.get("max_attempts") or 3),
-                    publish_guard=lambda: queue.can_publish(
+                    publish_guard=lambda: not lease_lost.is_set() and queue.can_publish(
                         job_id=job_id,
                         lease_token=lease_token,
                         input_data_revision=job.get("input_data_revision"),
                     ),
                 )
                 result = {"assistant_message_id": payload.get("assistant_message_id")}
+            elif job["kind"] == "validate_uploaded_object":
+                from report_qa.worker.upload_handlers import validate_uploaded_object
+
+                result = validate_uploaded_object(payload, job=job, queue=queue, job_id=job_id, lease_token=lease_token)
             else:
                 queue.fail(job_id=job_id, lease_token=lease_token, error_code="UNSUPPORTED_JOB_KIND")
                 continue
-            if not queue.succeed(job_id=job_id, lease_token=lease_token, result=result):
+            if not result.get("queue_acked") and not queue.succeed(job_id=job_id, lease_token=lease_token, result=result):
                 logger.warning("job lease lost before publish job_id=%s", job_id)
         except Exception as exc:
             attempts = int(job.get("attempts") or 0)
-            stale = isinstance(exc, StaleJobError)
-            final = stale or isinstance(exc, AnswerFailed)
+            stale = isinstance(exc, StaleJobError) or str(exc) == "STALE_OR_CANCELLED_JOB"
+            terminal_upload = isinstance(exc, UploadValidationTerminal)
+            final = stale or isinstance(exc, AnswerFailed) or terminal_upload
             delay = WAIT_FOR_READING_SECONDS if isinstance(exc, RetryLater) else min(60, 2 ** max(0, attempts - 1))
             retry_at = None if final else datetime.now(timezone.utc) + timedelta(seconds=delay) if attempts < int(job.get("max_attempts") or 3) else None
             try:
                 if stale:
                     queue.supersede(job_id=job_id, lease_token=lease_token, reason="STALE_INPUT_REVISION")
                 else:
-                    code = exc.code if isinstance(exc, AnswerFailed) else "ANSWER_FAILED" if job.get("kind") == "answer_question" else "EXTRACTION_FAILED"
+                    code = exc.code if isinstance(exc, (AnswerFailed, UploadValidationTerminal)) else "ANSWER_FAILED" if job.get("kind") == "answer_question" else "UPLOAD_VALIDATION_FAILED" if job.get("kind") == "validate_uploaded_object" else "EXTRACTION_FAILED"
                     queue.fail(job_id=job_id, lease_token=lease_token, error_code=code, retry_at=retry_at)
+                    if job.get("kind") == "validate_uploaded_object" and retry_at is None:
+                        try:
+                            upload_id = UUID(str((job.get("payload") or {})["upload_id"]))
+                            PostgresUploadRepository(settings.database_url).record_validation_failure(upload_id=upload_id, error_code=code, retryable=False)
+                        except Exception:
+                            logger.exception("could not persist terminal upload validation state job_id=%s", job_id)
             except (psycopg.OperationalError, psycopg.InterfaceError):
                 # The lease may be recovered by another worker after a DB
                 # outage. Never terminate the process while reporting failure.

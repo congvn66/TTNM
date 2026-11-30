@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
+import { queryCache, invalidateQueries } from "../../shared/api/queryCache.js";
 import { usePolling } from "./usePolling.js";
 
 // Questions still being sent, so a reload can send them again (same key: the server answers once).
@@ -84,7 +85,7 @@ export function pairNotes(messages) {
  * "asking" (sending), "sent" (the server took it, not in the list yet),
  * "stopped" (the reader pressed Dừng) or "failed".
  */
-export function useConversation(report) {
+export function useConversation(report, accountScope = "anonymous") {
   const [messages, setMessages] = useState([]);
   const [pending, setPending] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -101,16 +102,19 @@ export function useConversation(report) {
   const stopped = useRef(new Set());
 
   /** The report's messages, fresh from the server; null when another report was opened meanwhile. */
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ force = false } = {}) => {
     const current = reportRef.current;
     if (!current) { setMessages([]); return null; }
-    const detail = await request(`/api/v1/sessions/${current.sessionId}`);
+    const key = ["account", accountScope, "conversation", current.sessionId, current.id];
+    const list = await queryCache(key, async (signal) => {
+      const detail = await request(`/api/v1/sessions/${current.sessionId}`, { signal });
+      return (detail.session?.messages ?? []).filter((message) => message.document_id === current.id);
+    }, { staleTime: 10_000, gcTime: 600_000, force });
     if (reportRef.current?.id !== current.id) return null;
-    const list = (detail.session?.messages ?? []).filter((message) => message.document_id === current.id);
     setMessages(list);
     setLoadedId(current.id);
     return list;
-  }, []);
+  }, [accountScope]);
 
   useEffect(() => {
     setMessages([]); setLoadedId(null);
@@ -143,7 +147,7 @@ export function useConversation(report) {
   }, [messages, loadedId]);
 
   const working = messages.some(isWorking) || pending.some((item) => item.status === "sent");
-  usePolling(working, load, 1500);
+  usePolling(working, () => load({ force: true }), 1500);
 
   const update = (id, patch) => setPending((items) => items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
 
@@ -170,6 +174,7 @@ export function useConversation(report) {
         body: JSON.stringify({ document_id: current.id, question }),
       });
       const assistantId = result?.assistant_message?.id ?? null;
+      invalidateQueries(["account", accountScope, "conversation", current.sessionId, current.id]);
       const userId = result?.user_message?.id ?? null;
       if (stopped.current.has(localId)) {
         // The reader pressed Dừng while this was being sent: stop the job the server just queued.
@@ -182,8 +187,9 @@ export function useConversation(report) {
       await load().catch(() => {});
       return result?.assistant_message ?? null;
     } catch (error) {
-      // The server may have saved the question and then failed (a 500 reads as a network error):
-      // the list is the truth, so look there before calling it failed.
+      // The server may have saved the question and then failed (a 500 reads as a network error).
+      // Invalidate the earlier GET before checking; a fresh server list is the truth.
+      invalidateQueries(["account", accountScope, "conversation", current.sessionId, current.id]);
       const list = await load().catch(() => null);
       if (landed(list, question, before)) { setPending((items) => items.filter((item) => item.id !== localId)); return null; }
       if (stopped.current.has(localId)) return null;
@@ -198,7 +204,7 @@ export function useConversation(report) {
     } finally {
       writeAsking(readAsking().filter((item) => item.key !== key));
     }
-  }, [load]);
+  }, [load, accountScope]);
 
   /** "Dừng" on a question still being sent, or sent but not listed yet. */
   const stop = useCallback(async (id) => {

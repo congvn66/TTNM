@@ -297,7 +297,7 @@ def test_the_worker_takes_the_owner_from_the_job_row(monkeypatch):
     monkeypatch.setattr(runner, "PostgresJobQueue", Queue)
     monkeypatch.setattr(runner, "settings", SimpleNamespace(persistence_backend="postgres", database_url="test"))
     monkeypatch.setattr(runner, "_clean_expired_guests", lambda: None)
-    monkeypatch.setattr(runner, "complete_document_extraction", lambda *args: seen.append(args[3]))
+    monkeypatch.setattr(runner, "complete_document_extraction", lambda *args, **kwargs: seen.append(args[3]))
     monkeypatch.setattr(runner, "STOP", False)
     runner.run()
     assert seen == ["account"]
@@ -546,7 +546,7 @@ def test_both_upload_routes_hold_the_guest_slot():
 
 def test_migration_0013_lets_only_the_purge_flag_through_the_immutability_triggers():
     from pathlib import Path
-    text = (Path(__file__).resolve().parents[2] / "migrations/versions/0013_guest_purge_flag.py").read_text()
+    text = (Path(__file__).resolve().parents[2] / "migrations/versions/0013_guest_purge_flag.py").read_text(encoding="utf-8")
     upgrade = text.split("def downgrade")[0]
     assert upgrade.count("current_setting('app.guest_purge', true) = 'on'") == 2
     assert "app_deny_revision_mutation" in upgrade and "app_guard_extraction_payload" in upgrade

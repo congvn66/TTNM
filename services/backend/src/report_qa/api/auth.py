@@ -42,7 +42,7 @@ RESET_TOKEN_MAX_CHARS = 256
 # pg_advisory_xact_lock key: guests are made one at a time so the limits are counted exactly.
 GUEST_CREATE_LOCK = 7_301_001
 # Every table with an owner_id column; signing in moves a guest's rows to the account.
-OWNER_TABLES = ("projects", "folders", "chats", "documents", "project_documents", "jobs", "message_pins", "request_keys")
+OWNER_TABLES = ("projects", "folders", "chats", "documents", "project_documents", "jobs", "message_pins", "request_keys", "upload_intents")
 
 
 class RegisterRequest(BaseModel):

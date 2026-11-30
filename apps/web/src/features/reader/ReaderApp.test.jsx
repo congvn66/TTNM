@@ -5,6 +5,7 @@ const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
 vi.mock("pdfjs-dist", () => ({ GlobalWorkerOptions: {}, getDocument: () => ({ promise: Promise.reject(new Error("no pdf in test")), destroy: vi.fn() }) }));
 import ReaderApp, { rereadSummary } from "./ReaderApp.jsx";
+import { clearQueryCache } from "../../shared/api/queryCache.js";
 import { pairNotes } from "./useConversation.js";
 import { friendlyError } from "./Notes.jsx";
 import { ThemeProvider } from "../theme/ThemeProvider.jsx";
@@ -16,7 +17,7 @@ const evidences = [cell("a", "Bắc", 1, 10), cell("b", "Nam", 2, 20), cell("t",
 function api({ documents = [ready], messages = [], onAsk } = {}) {
   const state = { documents, messages };
   requestMock.mockImplementation(async (path, options) => {
-    if (path === "/api/v1/sessions" && !options) return { sessions: [{ id: "s", title: "Báo cáo của tôi", documents: state.documents, messages: [] }] };
+    if (path === "/api/v1/sessions" && (!options || options.method === undefined || options.method === "GET")) return { sessions: [{ id: "s", title: "Báo cáo của tôi", documents: state.documents, messages: [] }] };
     if (path === "/api/v1/sessions/s") return { session: { id: "s", documents: state.documents, messages: state.messages } };
     if (path.endsWith("/evidences")) return { data_revision: 0, evidences };
     if (path.endsWith("/brief")) return { status: "ready", brief: { structured_answer: { answer: "Báo cáo doanh thu quý 2/2026 của công ty mẫu.\n- Tổng doanh thu đạt 30.\nCần chú ý: số liệu chưa kiểm toán.", evidence: [{ kind: "data", page: 1, value: "30", raw_text: "30", label: "Tổng · Quý 2", evidence_key: "t", data_status: "valid", bbox: [0.1, 0.1, 0.2, 0.2] }] } } };
@@ -26,8 +27,8 @@ function api({ documents = [ready], messages = [], onAsk } = {}) {
   return state;
 }
 
-beforeEach(() => { localStorage.clear(); Element.prototype.scrollTo = vi.fn(); });
-afterEach(() => { cleanup(); requestMock.mockReset(); vi.useRealTimers(); });
+beforeEach(() => { clearQueryCache(); localStorage.clear(); Element.prototype.scrollTo = vi.fn(); });
+afterEach(() => { clearQueryCache(); cleanup(); requestMock.mockReset(); vi.useRealTimers(); });
 
 const renderApp = () => render(<ThemeProvider><ReaderApp /></ThemeProvider>);
 
