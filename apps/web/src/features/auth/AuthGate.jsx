@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { request } from "../../shared/api/client.js";
+import { clearQueryCache } from "../../shared/api/queryCache.js";
 import "../reader/reader.css";
 
 const AUTH_PATHS = ["/login", "/register", "/forgot-password", "/reset-password"];
@@ -164,12 +165,13 @@ export default function AuthGate({ children }) {
   const startGuest = async () => {
     if (state.user) return state.user;
     const body = await request("/api/v1/auth/guest", { method: "POST" });
+    clearQueryCache();
     setState({ status: "authenticated", user: body.user });
     return body.user;
   };
 
   useEffect(() => {
-    const onAuthRequired = () => setState({ status: "public", user: null });
+    const onAuthRequired = () => { clearQueryCache(); setState({ status: "public", user: null }); };
     window.addEventListener("sourcelens:auth-required", onAuthRequired);
     return () => window.removeEventListener("sourcelens:auth-required", onAuthRequired);
   }, []);
@@ -180,6 +182,7 @@ export default function AuthGate({ children }) {
       await request("/api/v1/auth/logout", { method: "POST" });
     } finally {
       setBusy(false);
+      clearQueryCache();
       setState({ status: "public", user: null });
       window.history.replaceState({}, "", "/");
       setPath("/");
@@ -219,12 +222,14 @@ export default function AuthGate({ children }) {
         setSuccess("Nếu email đã đăng ký, bạn sẽ nhận được liên kết đặt lại.");
       } else if (mode === "reset") {
         const body = await request("/api/v1/auth/reset-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: form.token, password: form.password }) });
+        clearQueryCache();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       } else {
         const body = await request(`/api/v1/auth/${mode}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mode === "register" ? form : { email: form.email, password: form.password }) });
         if (body.moved_reports) { try { sessionStorage.setItem(MOVED_KEY, String(body.moved_reports)); } catch { /* storage blocked */ } }
         if (mode === "register") setNotice("Đã tạo tài khoản");
+        clearQueryCache();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       }

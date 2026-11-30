@@ -263,9 +263,13 @@ def test_unit_notes_are_read_without_diacritics():
 
 
 def test_each_bar_of_the_s1_orders_chart_points_at_its_printed_label():
+    import shutil
     from pathlib import Path
 
     import pymupdf
+
+    if shutil.which("tesseract") is None:
+        pytest.skip("Tesseract OCR binary is not installed")
 
     from report_qa.application.chart_geometry import find_bar_marks
     from report_qa.application.chart_tool import chart_crop

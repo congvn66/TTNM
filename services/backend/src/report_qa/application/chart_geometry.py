@@ -270,11 +270,16 @@ def _printed_numbers(image) -> list[dict[str, Any]]:
     10…24), while a strip holding only the ticks reads them all.
     """
     try:
-        import pytesseract  # noqa: F401
+        import pytesseract
     except ImportError:
         return []
     digits = "-c tessedit_char_whitelist=0123456789.,"
-    words = _ocr(image, "--psm 11 " + digits)
+    try:
+        words = _ocr(image, "--psm 11 " + digits)
+    except (pytesseract.TesseractNotFoundError, pytesseract.TesseractError):
+        # OCR is an optional adapter. Without its native binary, chart values
+        # stay unverified and the caller can use the visual check or report no read.
+        return []
     width = image.shape[1]
     strip = int(0.13 * width)
     for left, part in ((0, image[:, :strip]), (width - strip, image[:, width - strip:])):

@@ -106,6 +106,15 @@ def reextraction_status() -> dict[str, Any]:
 def runtime_capabilities(*, database: dict[str, Any] | None = None, storage: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a redacted capability document suitable for health/diagnostics."""
 
+    direct_upload_configured = settings.direct_upload_enabled and settings.persistence_backend == "postgres" and settings.storage_backend == "r2"
+    upload_worker_ready = False
+    if direct_upload_configured:
+        try:
+            from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
+
+            upload_worker_ready = PostgresJobQueue(settings.database_url).worker_supports(kind="validate_uploaded_object")
+        except Exception:
+            upload_worker_ready = False
     return {
         "ai": _ai_provider(),
         "pdf_extraction": _pdf_extraction(),
@@ -114,6 +123,11 @@ def runtime_capabilities(*, database: dict[str, Any] | None = None, storage: dic
         "reextraction": reextraction_status(),
         "database": database or {"status": "not_probed"},
         "storage": storage or {"status": "not_probed"},
+        "direct_upload": {
+            "enabled": direct_upload_configured and upload_worker_ready,
+            "status": "available" if direct_upload_configured and upload_worker_ready else "waiting_for_validation_worker" if direct_upload_configured else "disabled",
+            "requires": ["PERSISTENCE_BACKEND=postgres", "STORAGE_BACKEND=r2", "DIRECT_UPLOAD_ENABLED=true", "upload-validation worker"],
+        },
     }
 
 

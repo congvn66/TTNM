@@ -42,6 +42,7 @@ class Settings:
     auth_session_days: int
     async_answer_jobs: bool
     max_parallel_extractions: int
+    direct_upload_enabled: bool
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -68,6 +69,7 @@ class Settings:
             auth_session_days=max(1, min(90, int(os.getenv("AUTH_SESSION_DAYS", "30")))),
             async_answer_jobs=os.getenv("ASYNC_ANSWER_JOBS", "false").strip().lower() in {"1", "true", "yes", "on"},
             max_parallel_extractions=int(max_parallel_extractions),
+            direct_upload_enabled=os.getenv("DIRECT_UPLOAD_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"},
         )
 
 

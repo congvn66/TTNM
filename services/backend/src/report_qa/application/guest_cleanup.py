@@ -51,6 +51,9 @@ PURGE_STATEMENTS = (
     f"DELETE FROM chat_evidences WHERE {_IN_CHATS}",
     f"DELETE FROM chat_sources WHERE {_IN_CHATS}",
     f"DELETE FROM chat_documents WHERE {_IN_CHATS}",
+    "UPDATE upload_intents SET validation_job_id=NULL,extraction_job_id=NULL WHERE owner_id=%s",
+    "DELETE FROM upload_attempts WHERE upload_id IN (SELECT id FROM upload_intents WHERE owner_id=%s)",
+    "DELETE FROM upload_intents WHERE owner_id=%s",
     "DELETE FROM jobs WHERE owner_id=%s",
     "DELETE FROM request_keys WHERE owner_id=%s",
     "DELETE FROM chats WHERE owner_id=%s",
@@ -124,6 +127,13 @@ def _delete_rows(connection: Any, storage: Any, guest_id: Any) -> list[dict[str,
         # Revision and reading rows are immutable (triggers); migration 0013 lets them go while this is on.
         connection.execute("SET LOCAL app.guest_purge = 'on'")
         files = [{**document, "keys": stored_keys(storage, document)} for document in guest_documents(connection, guest_id)]
+        uploads = connection.execute(
+            """SELECT a.staging_key,a.final_key FROM upload_attempts a JOIN upload_intents i ON i.id=a.upload_id WHERE i.owner_id=%s""",
+            (guest_id,),
+        ).fetchall()
+        upload_keys = list(dict.fromkeys(key for row in uploads for key in (row["staging_key"], row["final_key"]) if key))
+        if upload_keys:
+            files.append({"keys": upload_keys})
         connection.execute("UPDATE users SET guest_cleanup_files=%s::jsonb WHERE id=%s", (json.dumps(files), guest_id))
         for statement in PURGE_STATEMENTS:
             connection.execute(statement, (guest_id,))
@@ -144,7 +154,7 @@ def purge_guest(connection: Any, storage: Any, guest_id: Any, local: LocalCopies
     for document in files:
         for key in document["keys"]:
             storage.delete_file(key)
-        if local is not None:
+        if local is not None and document.get("document_id"):
             local.delete(document["document_id"], document["version_id"], document["storage_key"])
     # Sessions, tokens and preferences go with the user (ON DELETE CASCADE).
     connection.execute("DELETE FROM users WHERE id=%s AND is_guest AND deleted_at IS NOT NULL", (guest_id,))

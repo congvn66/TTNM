@@ -122,5 +122,7 @@ def test_a_worker_whose_running_job_is_cancelled_exits_to_stop_the_work(monkeypa
     assert exits == [worker_runner.CANCELLED_EXIT_CODE]
 
     exits.clear()
-    worker_runner._heartbeat_loop(_LostLease("running"), uuid4(), uuid4(), threading.Event())
+    lost = threading.Event()
+    worker_runner._heartbeat_loop(_LostLease("running"), uuid4(), uuid4(), threading.Event(), lost)
     assert exits == []
+    assert lost.is_set()

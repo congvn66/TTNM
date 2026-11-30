@@ -20,7 +20,7 @@ FIXTURES = Path(__file__).parents[1] / "fixtures/extraction"
 
 
 def artifact(data=None):
-    data = data or json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = data or json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     converter = Mock()
     converter.convert.return_value = SimpleNamespace(
         status="ConversionStatus.SUCCESS",
@@ -69,7 +69,7 @@ def test_ambiguous_number_needs_locale():
 
 
 def test_missing_and_ambiguous_cells_do_not_become_zero():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     cells[5]["text"] = "—"
     cells[6]["text"] = "2024 1,200"
@@ -85,7 +85,7 @@ def test_missing_and_ambiguous_cells_do_not_become_zero():
 
 
 def test_missing_cell_bbox_is_warned_and_not_published():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     data["tables"][0]["data"]["table_cells"][5]["bbox"] = None
     batch = artifact(data)["evidence_batch"]
     assert len([e for e in batch["evidences"] if e["source_type"] == "table"]) == 11
@@ -254,7 +254,7 @@ def test_packaged_schema_matches_team_contract():
 
 
 def test_merged_header_paths_and_repeated_cells_are_not_duplicated():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     cells.append(
         {
@@ -492,7 +492,7 @@ def test_axis_metadata_without_confirmation_of_absent_labels_is_not_enough():
 
 
 def test_docling_cell_semantics_come_from_its_own_header_path():
-    data = json.loads((FIXTURES / "docling-recorded.json").read_text())
+    data = json.loads((FIXTURES / "docling-recorded.json").read_text(encoding="utf-8"))
     cells = data["tables"][0]["data"]["table_cells"]
     by_text = {c["text"]: c for c in cells}
     by_text["Q1"]["text"] = "Q1/25"

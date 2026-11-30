@@ -646,6 +646,8 @@ export function BriefCard({ brief, briefing, dismissed = new Set(), onDismiss, o
     {open && <>
       {brief?.status === "loading" && <div className="rd-brief-loading" aria-live="polite"><span className="rd-spinner" aria-hidden="true" /><div><b>Đang tóm tắt…</b></div></div>}
       {brief?.status === "loading" && <div className="rd-skeleton-lines" aria-hidden="true"><i /><i /><i /></div>}
+      {brief?.status === "idle" && <div className="rd-brief-error"><p>Chưa tạo tóm tắt. Bạn có thể hỏi tài liệu ngay hoặc tạo tóm tắt khi cần.</p><button type="button" className="rd-button" onClick={onRetry}>Tạo tóm tắt</button></div>}
+      {brief?.status === "unavailable" && <p className="rd-error-text">Tóm tắt AI hiện không khả dụng. Bạn vẫn có thể hỏi tài liệu.</p>}
       {brief?.status === "error" && <div className="rd-brief-error"><p className="rd-error-text">{briefError(brief.error)}</p><button type="button" className="rd-button" onClick={onRetry}>Thử lại</button></div>}
       {answer && <>
         <AnswerSentence text={main} answer={answer} activeKey={activeKey} onFocus={onFocus} />

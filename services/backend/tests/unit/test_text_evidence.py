@@ -143,7 +143,7 @@ def test_flow_returns_located_text_and_data_evidence(tmp_path, monkeypatch):
     from report_qa.api.main import extraction_with_evidence_revisions, snapshot_answer_revision
 
     repo = Path(__file__).resolve().parents[4]
-    base = json.loads((repo / "examples/tien-extraction/output/document.json").read_text())
+    base = json.loads((repo / "examples/tien-extraction/output/document.json").read_text(encoding="utf-8"))
     path = tmp_path / "base.json"
     path.write_text(json.dumps(base))
     monkeypatch.setattr(flow, "extraction_path", lambda name: path)

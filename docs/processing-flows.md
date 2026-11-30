@@ -203,3 +203,93 @@ Migration `0008_drop_legacy_evidence_checks` bỏ hai constraint baseline còn s
 để evidence `ambiguous`/`unreadable` hợp lệ có thể được publish. Các constraint
 value-shape từ migration 0007 vẫn giữ hiệu lực. Migration 0008 dùng forward fix;
 downgrade không khôi phục các constraint baseline không tương thích.
+
+## 16. Upload trực tiếp từ trình duyệt lên R2
+
+Đây là flow opt-in; migration `0015_upload_intents` phải apply trước khi chạy
+PostgreSQL runtime. PDF không đi qua FastAPI trong bước truyền bytes. FastAPI
+vẫn là control plane: xác minh owner/target, đặt reservation, ký URL và điều
+phối finalize. R2 private giữ bytes; PostgreSQL giữ intent, attempt, job và
+metadata.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as FastAPI
+    participant D as PostgreSQL
+    participant R as Private R2
+    participant W as Worker
+    B->>A: GET /uploads/capability
+    A->>D: Check fresh worker_capabilities
+    A-->>B: enabled only if Postgres + R2 + worker ready
+    B->>A: POST project/session uploads + Idempotency-Key
+    A->>D: T1 owner, target, quota, intent + attempt
+    A-->>B: upload_id + short-lived signed PUT URL (no-store)
+    B->>R: PUT PDF bytes to unique staging key (no API cookie)
+    R-->>B: 2xx + ETag
+    B->>A: POST /uploads/{id}/complete (attempt_no)
+    A->>D: T2 CAS intent to finalizing; freeze token
+    A->>R: HEAD staging; conditional copy to private final key; HEAD final
+    A->>D: T3 validating + validate_uploaded_object job
+    A-->>B: 202 validating
+    W->>D: Claim job + lease
+    W->>R: Download final object
+    W->>W: Check PDF signature, size, SHA-256, encryption, pages
+    alt valid and owner/target/lease fence still valid
+      W->>D: T4 document graph + extraction job + intent completed + validation ack
+    else invalid/cancelled/stale
+      W->>D: Record terminal state; do not publish document
+      W->>R: Delete unreferenced final object (retryable cleanup)
+    end
+    B->>A: GET /uploads/{id}
+    A-->>B: status and document projection when publication completes
+```
+
+### 16.1 Data commit points
+
+| Điểm | Ghi PostgreSQL | I/O bên ngoài | Điều kiện để tiến tiếp |
+|---|---|---|---|
+| T1 tạo intent | `upload_intents`, `upload_attempts`; chụp owner/project/chat/folder, TTL, idempotency | Ký URL sau transaction | Owner và đích cùng owner; quota còn; key mới. |
+| PUT staging | Không ghi xác nhận từ browser vào DB như bằng chứng file đã tồn tại | Browser gửi bytes thẳng R2 | Chỉ 2xx của R2 mới là phản hồi transport; server vẫn phải HEAD/verify. |
+| T2/T3 finalize | Fence token/attempt; sau copy enqueue validation job và đặt `validating` | HEAD, conditional copy, HEAD final | ETag source không đổi; size khớp; final object xác nhận được. |
+| T4 publish | Document/version/chat link, extraction job, intent `completed`, validation job success | Worker đã tải và parse object final | Tất cả cùng transaction và cùng lease/fence; không có row document đang hoạt động trước T4. |
+| Cleanup | Cập nhật trạng thái cleanup | Xóa staging/final chưa được tham chiếu | Lặp an toàn; giữ final nếu document version đã tham chiếu. |
+
+Complete không chạy Docling hoặc DePlot và không chờ extraction. Sau T4,
+`extract_document` chạy theo pipeline hiện có. Cancel trong lúc validator chạy
+phải khiến T4 fail fence; object không được publish và janitor xóa sau grace
+period. Client timeout sau PUT/complete phải đọc lại intent, không tạo intent
+mới chỉ vì mất response. Hợp đồng field đầy đủ nằm trong
+[`api-contract.md`](api-contract.md) và [`data-model.md`](data-model.md).
+
+### 16.2 Retry, lỗi và giới hạn hiện tại
+
+- Retry create dùng lại `Idempotency-Key`; cùng key/khác request trả 409.
+- URL hết hạn trước finalize có thể renew thành attempt/key khác. Attempt cũ
+  được giữ để janitor xóa late PUT sau khi URL hết hạn cộng grace period.
+- Complete đồng thời được serialize bằng row lock và finalization token; replay
+  trong `validating/completed` trả cùng intent/job.
+- R2 2xx không đồng nghĩa file hợp lệ. Worker tự tính SHA-256 và đọc PDF trong
+  subprocess timeout; limit RAM cần đặt ở môi trường worker.
+- Trạng thái upload có API list/get bền vững, nhưng web chưa khôi phục danh sách
+  intent active sau reload. Khi poll vượt timeout, UI hướng dẫn làm mới danh
+  sách; tính năng resume tự động vẫn là việc cần hoàn thiện.
+- Hiện mới có mock browser transport, unit adapter và xuất migration offline.
+  Chưa apply migration, kiểm tra CORS/PUT/copy trên bucket thật hoặc chạy
+  crash/retry trên PostgreSQL/R2.
+
+## 17. Cache dữ liệu phía trình duyệt
+
+QueryClient chia sẻ giữa Reader và Library, nhưng chỉ cache metadata/list GET
+trong memory. Dùng cache key có `accountScope` để dữ liệu hai tài khoản không
+trộn; query function nhận `AbortSignal`. Session list stale sau 2 giây, project
+và library stale sau 30 giây; cache được giữ tối đa 10 phút sau khi không còn
+người dùng. Đây là khoảng làm mới giao diện, không phải chính sách lưu bền.
+
+Sau mutation thành công, UI invalidate nhóm query liên quan rồi tải snapshot
+mới từ API. Logout/401 dọn QueryClient; response từ lần tải/account cũ bị loại
+bỏ bằng account/sequence guard. Lỗi mạng khi force refresh không được trình bày
+như mutation thành công. PDF, signed URL, prompt, câu hỏi và dữ liệu evidence
+chưa được lưu vào browser cache này. Không có IndexedDB/service worker/offline
+cache; PDF authenticated response vẫn theo HTTP policy hiện có. Cache phải
+được coi là tăng tốc và có thể mất khi reload, không phải nguồn dữ liệu chuẩn.
