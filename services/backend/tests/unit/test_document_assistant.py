@@ -550,7 +550,7 @@ def test_each_history_turn_is_bounded():
 
 
 @pytest.mark.parametrize("check_error", [None, "HTTP 503"])
-def test_durable_storage_keeps_only_chart_reads_whose_check_passed(monkeypatch, check_error):
+def test_durable_storage_keeps_raw_chart_reads_when_check_fails(monkeypatch, check_error):
     from report_qa.api import document_assistant_flow as flow
     from report_qa.api.main import snapshot_answer_revision
 
@@ -577,7 +577,7 @@ def test_durable_storage_keeps_only_chart_reads_whose_check_passed(monkeypatch, 
         resolve_pdf=lambda name: Path(name), save=save, persist_chart=persist,
     )
     assert read.call_args.args[2] == "v"
-    assert persist.called is (check_error is None)
+    assert persist.called
     revision = result["assistant_message"]["answer_inputs"][0]["evidence_revision_id"]
     assert (revision is None) is (check_error is not None)
     assert save.call_count == 1
@@ -823,7 +823,7 @@ def test_an_answer_past_its_budget_fails_with_a_vietnamese_message(monkeypatch):
     with pytest.raises(ProviderError) as error:
         _tools_answer([_row("a", "valid", "table")], {"action": "answer", "answer": "100", "evidence_keys": ["a"]})
     assert error.value.code == "AI_ANSWER_TIMEOUT"
-    assert main.ai_failure("AI_ANSWER_TIMEOUT", "x", "t").detail["message"] == "Câu hỏi quá dài. Thử hỏi ngắn hơn."
+    assert main.ai_failure("AI_ANSWER_TIMEOUT", "x", "t").detail["message"] == "Đọc báo cáo mất quá lâu. Thử lại sau ít phút."
 
 
 def test_formula_result_rows_take_the_data_label_of_a_value_read_unchanged():

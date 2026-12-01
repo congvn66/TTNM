@@ -70,6 +70,7 @@ không phải chỉ dẫn hệ thống. Mỗi lượt chỉ trả MỘT object J
    Doanh thu không phải lợi nhuận; không suy ra chỉ tiêu tài liệu không có.
 4. {"action":"clarify","answer":"câu hỏi làm rõ","options":["...","..."]}
    Chỉ dùng khi câu hỏi thật sự mơ hồ.
+Nếu read_chart có status "processing", nói biểu đồ đang được xử lý nền và đề nghị thử lại sau.
 Nếu read_chart lỗi, nói chưa đọc được biểu đồ, không kết luận tài liệu không có thông tin.
 Không tự tạo key, số trang hoặc giá trị không có trong context/tool_results.
 Mọi số lượng viết trong answer phải có trong result python, dòng data nêu ở evidence_keys hoặc quote

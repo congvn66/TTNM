@@ -29,10 +29,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from pypdf.errors import FileNotDecryptedError
 
-from report_qa.application.chart_tool import CHART_READER_VERSION
+from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart_reads, read_chart_region
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
-from report_qa.application.deplot_reading import DeplotChartReader
+from report_qa.application.deplot_reading import DeplotChartReader, parse_table
 from report_qa.application.p0_pipeline import calculation_answer, execute_calculation, resolve_evidence
 from report_qa.application.question_planner import build_catalog, plan_question
 from report_qa.application.text_safety import storable
@@ -832,6 +832,143 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     if extraction["status"] != "ready":
         # The worker must retry/fail the job instead of acknowledging success.
         raise RuntimeError(f"EXTRACTION_FAILED:{extraction['error']}")
+    if durable_job_queue and artifact is not None and os.getenv("CHART_READER_BACKEND", "deplot") == "deplot":
+        version_id = str(document.get("version_id") or document["id"])
+        store = _runtime_for_owner(owner)
+        for region in artifact.get("chart_regions") or []:
+            region_key = str(region.get("chart_region_key") or "")
+            if not region_key:
+                continue
+            job = durable_job_queue.enqueue(
+                owner_id=UUID(str(owner)),
+                chat_id=UUID(session_id),
+                kind="prefetch_chart",
+                dedup_key=f"chart-prefetch:{version_id}:{region_key}:v{CHART_READER_VERSION}",
+                payload={
+                    "session_id": session_id,
+                    "document_id": document_id,
+                    "chart_region_key": region_key,
+                    "trace_id": trace_id,
+                    "owner_id": str(owner),
+                },
+                max_attempts=2,
+            )
+            if job.get("status") in {"queued", "running"}:
+                store.persist_chart_cache(
+                    chat_id=UUID(session_id),
+                    document_version_id=UUID(version_id),
+                    chart_region_key=region_key,
+                    reader_version=CHART_READER_VERSION,
+                    chart_record={
+                        "status": "processing",
+                        "reader_version": CHART_READER_VERSION,
+                        "chart_region_key": region_key,
+                        "created_at": utc_now(),
+                        "evidence_batch": {
+                            "evidences": [],
+                            "warnings": [{"message": "Biểu đồ đang được xử lý nền. Hãy thử lại sau."}],
+                        },
+                    },
+                )
+            flow_log("CHART_PREFETCH_QUEUED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=region_key)
+
+
+def prefetch_document_chart(
+    session_id: str,
+    document_id: str,
+    chart_region_key: str,
+    trace_id: str | None,
+    owner_id: str | UUID,
+    *,
+    publish_guard=None,
+) -> dict[str, Any]:
+    """Read and persist one chart after base extraction, without blocking readiness."""
+    store = _runtime_for_owner(owner_id)
+    session = store.load_session(UUID(session_id))
+    if session is None:
+        raise RuntimeError("CHART_PREFETCH_SESSION_NOT_FOUND")
+    document = next((item for item in session.get("documents", []) if item["id"] == document_id), None)
+    if document is None or document.get("extraction_status") != "ready":
+        raise RuntimeError("CHART_PREFETCH_DOCUMENT_NOT_READY")
+    cached = next(
+        (
+            item
+            for item in reversed(current_chart_reads(document))
+            if item.get("chart_region_key") == chart_region_key
+            and item.get("reader_version") == CHART_READER_VERSION
+        ),
+        None,
+    )
+    if cached is not None and (
+        cached.get("status") in {"completed", "not_readable"}
+        or (cached.get("status") == "failed" and cached.get("raw_output"))
+    ):
+        return {"chart_region_key": chart_region_key, "status": cached.get("status"), "cached": True}
+    artifact = _load_extraction_artifact(document["extraction_name"])
+    region = next((item for item in artifact.get("chart_regions") or [] if item.get("chart_region_key") == chart_region_key), None)
+    if region is None:
+        raise RuntimeError("CHART_PREFETCH_REGION_NOT_FOUND")
+    client = planner_client()
+    if client is None:
+        raise RuntimeError("CHART_PREFETCH_AI_NOT_CONFIGURED")
+    flow_log("CHART_PREFETCH_STARTED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=chart_region_key)
+    result = storable(
+        read_chart_region(
+            cache_pdf(document["storage_name"]),
+            region,
+            str(document.get("version_id") or document["id"]),
+            f"prefetch:{chart_region_key}",
+            complete=client.complete,
+        )
+    )
+    if publish_guard is not None and not publish_guard():
+        raise RuntimeError("STALE_OR_CANCELLED_JOB")
+    _persist_chart_read(session, document, result, chart_region_key)
+    flow_log(
+        "CHART_PREFETCH_FINISHED",
+        trace_id=trace_id,
+        session_id=session_id,
+        document_id=document_id,
+        chart_region_key=chart_region_key,
+        status=result.get("status"),
+        visual_check_error=bool(result.get("visual_check_error")),
+        evidence_count=len((result.get("evidence_batch") or {}).get("evidences") or []),
+    )
+    return {"chart_region_key": chart_region_key, "status": result.get("status"), "cached": False}
+
+
+def mark_chart_prefetch_failed(
+    session_id: str,
+    document_id: str,
+    chart_region_key: str,
+    owner_id: str | UUID,
+    error_code: str = "CHART_PREFETCH_FAILED",
+) -> None:
+    """Replace a terminal processing marker so questions do not wait forever."""
+    store = _runtime_for_owner(owner_id)
+    session = store.load_session(UUID(session_id))
+    if session is None:
+        return
+    document = next((item for item in session.get("documents", []) if item["id"] == document_id), None)
+    if document is None:
+        return
+    store.persist_chart_cache(
+        chat_id=UUID(session_id),
+        document_version_id=UUID(str(document.get("version_id") or document["id"])),
+        chart_region_key=chart_region_key,
+        reader_version=CHART_READER_VERSION,
+        chart_record={
+            "status": "failed",
+            "reader_version": CHART_READER_VERSION,
+            "chart_region_key": chart_region_key,
+            "created_at": utc_now(),
+            "error_code": error_code,
+            "evidence_batch": {
+                "evidences": [],
+                "warnings": [{"message": "Chưa thể đọc biểu đồ này. Hãy thử lại sau."}],
+            },
+        },
+    )
 
 
 def _publish_reading(document: dict[str, Any], extraction_name: str, artifact: dict[str, Any]) -> None:
@@ -1818,18 +1955,35 @@ def _load_extraction_artifact(extraction_name: str) -> dict[str, Any]:
 
 
 def _persist_chart_read(session: dict[str, Any], document: dict[str, Any], result: dict[str, Any], region_key: str) -> None:
-    """Store a tools-mode chart read in PostgreSQL and adopt its revision ids."""
+    """Store raw chart cache always, plus verified evidence when available."""
     store = _runtime_for_owner(session.get("owner_id", LOCAL_OWNER_ID))
     batch = result["evidence_batch"]
     try:
-        store.persist_on_demand_chart(
+        record = {**result, "reader_version": CHART_READER_VERSION, "chart_region_key": region_key, "created_at": utc_now()}
+        parsed = None
+        if result.get("raw_output"):
+            try:
+                title, rows = parse_table(str(result["raw_output"]))
+                parsed = {"title": title, "rows": [{"category": row[0], "series": row[1], "raw_value": row[2], "value": row[3]} for row in rows]}
+            except ValueError:
+                pass
+        store.persist_chart_cache(
             chat_id=UUID(session["id"]),
             document_version_id=UUID(str(document.get("version_id") or document["id"])),
-            evidence_batch=batch,
-            question_plan_id=str(batch["trigger"]["question_plan_id"]),
-            chart_record={**result, "reader_version": CHART_READER_VERSION, "chart_region_key": region_key, "created_at": utc_now()},
+            chart_region_key=region_key,
+            reader_version=CHART_READER_VERSION,
+            chart_record=record,
+            parsed_table=parsed,
         )
-        document["evidence_state"] = store.load_evidence_state(session["id"], document["id"])
+        if batch.get("evidences") and not result.get("visual_check_error"):
+            store.persist_on_demand_chart(
+                chat_id=UUID(session["id"]),
+                document_version_id=UUID(str(document.get("version_id") or document["id"])),
+                evidence_batch=batch,
+                question_plan_id=str(batch["trigger"]["question_plan_id"]),
+                chart_record=record,
+            )
+            document["evidence_state"] = store.load_evidence_state(session["id"], document["id"])
     except Exception as exc:
         # The assistant gets a stable code, never database details, and can
         # still answer from the other evidence.

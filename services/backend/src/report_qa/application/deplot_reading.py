@@ -9,6 +9,7 @@ reviewed linear-axis metadata; absent proof is an ambiguous, null value.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
 from decimal import Decimal, InvalidOperation
@@ -50,7 +51,10 @@ def predict_chart(image):
         )
         with torch.inference_mode():
             tokens = model.generate(
-                **inputs, max_new_tokens=512, do_sample=False, num_beams=1
+                **inputs,
+                max_new_tokens=max(64, min(512, int(os.getenv("DEPLOT_MAX_NEW_TOKENS", "512")))),
+                do_sample=False,
+                num_beams=1,
             )
         return processor.decode(tokens[0], skip_special_tokens=True)
 

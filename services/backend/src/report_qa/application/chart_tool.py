@@ -266,7 +266,7 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
         raw = None
         if predictor is None and cache_path.is_file():
             try:
-                raw = json.loads(cache_path.read_text())["raw_output"]
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))["raw_output"]
             except (ValueError, KeyError):
                 pass
         if raw is None:
@@ -279,7 +279,8 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
                     json.dumps(
                         {"model": MODEL_ID, "revision": REVISION, "raw_output": raw},
                         ensure_ascii=False,
-                    )
+                    ),
+                    encoding="utf-8",
                 )
         try:
             title, predictions = parse_table(raw)
