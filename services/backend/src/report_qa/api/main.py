@@ -33,6 +33,7 @@ from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart
 from report_qa.api.ai_provider import chart_reader_backend
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
+from report_qa.application.docling_extraction import warm_up_in_background as warm_up_docling
 from report_qa.application.deplot_reading import DeplotChartReader, parse_table
 from report_qa.application.p0_pipeline import calculation_answer, execute_calculation, resolve_evidence
 from report_qa.application.question_planner import build_catalog, plan_question
@@ -183,6 +184,8 @@ async def lifespan(_app: FastAPI):
     # With the queue, the worker owns unfinished jobs.
     if durable_job_queue is None:
         resume_interrupted_extractions()
+        # This process reads the PDFs itself: load Docling's models before the first upload needs them.
+        warm_up_docling()
     yield
 
 

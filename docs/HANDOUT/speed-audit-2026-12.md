@@ -2,7 +2,7 @@
 
 Đức Anh nhờ xem đoạn xử lý bằng Docling và DePlot chậm ở đâu và có cách nào nhanh hơn. Đây là số đo thật, kèm script để đo lại.
 
-**Tóm tắt**
+**Tóm tắt** (đề xuất số 3, nạp sẵn mô hình Docling, đã làm trong cùng nhánh)
 - **DePlot là nút thắt lớn nhất:** 16–67 giây cho mỗi biểu đồ, lần đầu 94 giây vì phải nạp mô hình. Gemini Vision (PR #14) đọc cùng biểu đồ trong khoảng 2–3 giây, và trên báo cáo mẫu đọc **đúng hơn**.
 - **Docling** tốn khoảng 1–1,5 giây mỗi trang khi đã nạp mô hình. Lượt đọc đầu tiên sau khi khởi động mất thêm 4–7 giây để nạp mô hình.
 - Chế độ bảng `FAST` của Docling nhanh hơn 38% trên báo cáo 8 trang, nhưng ra số lượng số khác một chút (1002 so với 998). Cần kiểm tra độ đúng trước khi đổi.
@@ -68,7 +68,14 @@ Chưa đo được: máy này **chưa cài Tesseract**, nên bản scan của b�
 
 1. **Dùng Gemini Vision làm bộ đọc biểu đồ mặc định khi có key** (PR #14). DePlot giữ lại cho chế độ offline. Nhanh hơn 10–20 lần và đúng hơn trên mẫu thử. Máy chủ bớt khoảng 1 GB RAM và không phải tải mô hình 1 GB.
 2. **Không đọc trước mọi vùng ảnh.** Chỉ đọc vùng là biểu đồ, có giới hạn mỗi file. Với DePlot thì không đọc trước, chỉ đọc khi câu hỏi cần (như `main` đang làm).
-3. **Nạp sẵn mô hình Docling khi worker khởi động** (một lượt đọc PDF nhỏ). Bỏ được 4–7 s chờ ở báo cáo đầu tiên. Trên máy chủ, đưa mô hình vào image (xem `docs/HOSTING.md`).
+3. **Nạp sẵn mô hình Docling khi khởi động: đã làm trong nhánh này.** Worker (hoặc API ở chế độ json, vì API tự đọc PDF) gọi `warm_up()` trong một thread nền. Server vẫn khởi động ngay, không phải chờ. `REPORT_QA_WARM_MODELS=0` để tắt. Đo lại sau khi sửa:
+
+   | File | Báo cáo đầu tiên, không nạp sẵn | Nạp sẵn (chạy nền) | Báo cáo đầu tiên sau khi nạp |
+   |---|---|---|---|
+   | Mẫu, 3 trang | 5,4 s | 3,3 s | **1,1 s** |
+   | Môi giới, 8 trang | 16,1 s | 4,3 s | **12,7 s** (bằng một lượt đọc bình thường) |
+
+   Một upload đến khi đang nạp sẽ chờ đúng bộ chuyển đổi đó (có khóa), không nạp mô hình lần thứ hai. Trên máy chủ, vẫn nên đưa mô hình vào image (xem `docs/HOSTING.md`) để khỏi tải từ mạng.
 4. **Thử chế độ bảng `FAST`:** nhanh hơn 38% trên báo cáo dày. Chỉ đổi sau khi so số đọc được trên bộ đánh giá (`scripts/eval_*`), vì số lượng số đã khác (998 → 1002).
 5. **Cài Tesseract** trên máy dev và máy chủ, rồi đo OCR riêng. OCR chạy `scale=4` cả trang nên có thể là khoản chậm tiếp theo với bản scan.
 

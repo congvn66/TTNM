@@ -27,8 +27,8 @@ if mode == "fast":
         options.table_structure_options.mode = TableFormerMode.FAST
         return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
     import functools
-    dx._converter.cache_clear()
-    dx._converter = functools.lru_cache(maxsize=1)(_fast)  # used when no converter is passed, so OCR still runs for scans
+    dx._build_converter.cache_clear()
+    dx._build_converter = functools.lru_cache(maxsize=1)(_fast)  # used when no converter is passed, so OCR still runs for scans
 
 stage = {}
 real_data, real_charts = dx._docling_data, dx.chart_candidates

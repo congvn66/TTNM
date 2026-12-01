@@ -8,6 +8,9 @@ from pathlib import Path
 # Point the session runtime at a throwaway directory before any test imports
 # ``report_qa.api``: otherwise the API tests read and rewrite the developer's
 # real runtime/sessions.json, racing a dev server that uses the same file.
+# Starting the app must not load Docling's models in the test run.
+os.environ.setdefault("REPORT_QA_WARM_MODELS", "0")
+
 if not os.getenv("SOURCELENS_RUNTIME_ROOT"):
     os.environ.setdefault("REPORT_QA_RUNTIME_DIR", tempfile.mkdtemp(prefix="report-qa-test-runtime-"))
 
