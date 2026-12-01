@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -20,7 +21,7 @@ from urllib.request import Request, urlopen
 
 _LOCAL_ENV_KEYS = {
     "REPORT_QA_AI_MODE", "REPORT_QA_AI_TIMEOUT_SECONDS", "REPORT_QA_AI_RETRIES",
-    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_API_BASE_URL",
+    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_CHART_MODEL", "GEMINI_API_BASE_URL",
     "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "OPENROUTER_BASE_URL",
     "SAMBANOVA_API_KEY", "SAMBANOVA_MODEL", "SAMBANOVA_BASE_URL",
     "REPORT_QA_PLANNER_MODE", "REPORT_QA_PLANNER_MODEL", "REPORT_QA_ASSISTANT_MODE",
@@ -463,6 +464,80 @@ PLANNER_PROVIDERS = {
 }
 
 
+def chart_reader_backend() -> str:
+    _load_local_env()
+    return os.getenv("CHART_READER_BACKEND", "deplot").strip().lower()
+
+
+def gemini_chart_model() -> str:
+    _load_local_env()
+    return os.getenv("GEMINI_CHART_MODEL") or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+
+GEMINI_CHART_PROMPT_VERSION = "gemini-chart-table-v1"
+GEMINI_CHART_SYSTEM = (
+    "Bạn đọc biểu đồ từ ảnh báo cáo. Chỉ trả về plain text theo đúng định dạng bảng, không markdown, không JSON, không giải thích. "
+    "Dòng 1: TITLE | <tiêu đề biểu đồ hoặc trống>. "
+    "Dòng 2: header gồm nhãn trục/danh mục và các series, phân tách bằng |. "
+    "Các dòng sau: mỗi dòng là một danh mục với giá trị từng series, phân tách bằng |. "
+    "Giữ nhãn danh mục/series đúng như trong ảnh. "
+    "Giá trị phải là số đọc được từ ảnh; giữ % nếu ảnh ghi %. "
+    "Nếu không đọc chắc, vẫn không bịa số; chỉ gồm các dòng có đủ số cột như header."
+)
+
+
+def predict_chart_with_gemini(png_bytes: bytes, *, timeout: float | None = None) -> str:
+    """Read a chart image with Gemini Vision and return a DePlot-compatible table text."""
+    _load_local_env()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise ProviderError("AI_NOT_CONFIGURED", "GEMINI_API_KEY is not configured")
+    base_url = os.getenv("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    model = gemini_chart_model()
+    timeout_seconds = float(timeout if timeout is not None else os.getenv("REPORT_QA_AI_TIMEOUT_SECONDS", "20"))
+    max_retries = min(2, max(0, int(os.getenv("REPORT_QA_AI_RETRIES", "1"))))
+    image = base64.b64encode(png_bytes).decode("ascii")
+    body = {
+        "systemInstruction": {"parts": [{"text": GEMINI_CHART_SYSTEM}]},
+        "contents": [{"role": "user", "parts": [
+            {"text": "Generate underlying data table of the figure below:"},
+            {"inline_data": {"mime_type": "image/png", "data": image}},
+        ]}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 2048},
+    }
+    endpoint = f"{base_url}/models/{model}:generateContent"
+    request = Request(endpoint, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST", headers={"x-goog-api-key": api_key, "Content-Type": "application/json"})
+    raw_response = ""
+    for attempt in range(max_retries + 1):
+        try:
+            with urlopen(request, timeout=timeout_seconds) as response:
+                raw_response = response.read().decode("utf-8")
+            break
+        except HTTPError as exc:
+            if attempt >= max_retries:
+                if exc.code == 404:
+                    raise ProviderError("AI_MODEL_UNAVAILABLE", f"Gemini model {model} is unavailable (HTTP 404)", exc.code) from exc
+                if exc.code in {408, 429, 500, 502, 503, 504}:
+                    raise ProviderError(_unavailable_code(exc.code), f"Gemini provider is unavailable (HTTP {exc.code})", exc.code) from exc
+                raise ProviderError("AI_PROVIDER_HTTP_ERROR", f"Gemini provider rejected the request (HTTP {exc.code})", exc.code) from exc
+            time.sleep(max(0.0, min(8.0, 2.0 * (attempt + 1))))
+        except (URLError, TimeoutError, OSError) as exc:
+            if attempt >= max_retries:
+                raise ProviderError("AI_PROVIDER_UNAVAILABLE", f"Không kết nối được AI provider {base_url}; kiểm tra mạng, proxy hoặc API key") from exc
+    try:
+        envelope = json.loads(raw_response)
+        parts = envelope["candidates"][0]["content"]["parts"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise ProviderError("AI_PROVIDER_BAD_RESPONSE", "Gemini chart response envelope is invalid") from exc
+    text = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict)).strip()
+    fenced = re.fullmatch(r"```(?:\w+)?\s*(.*?)\s*```", text, flags=re.DOTALL)
+    if fenced:
+        text = fenced.group(1).strip()
+    if not text:
+        raise ProviderError("AI_PROVIDER_BAD_RESPONSE", "Gemini chart response carries no text")
+    return text
+
+
 def planner_mode() -> str:
     """AI is the default planner whenever a key is configured. 'rules' only when no key exists or it is asked for."""
     _load_local_env()
@@ -566,4 +641,4 @@ def planner_client() -> PlannerChatClient | None:
         return None
 
 
-__all__ = ["MAX_ANSWER_CHARS", "PLANNER_PROVIDERS", "PlannerChatClient", "planner_client", "planner_mode", "GEMINI_RESPONSE_SCHEMA", "OPENROUTER_RESPONSE_SCHEMA", "GeminiProvider", "OpenRouterProvider", "ProviderAnswer", "ProviderError", "_json_from_content", "live_provider", "provider_mode", "validate_answer", "validate_structured_answer"]
+__all__ = ["MAX_ANSWER_CHARS", "PLANNER_PROVIDERS", "PlannerChatClient", "planner_client", "planner_mode", "GEMINI_RESPONSE_SCHEMA", "OPENROUTER_RESPONSE_SCHEMA", "GeminiProvider", "OpenRouterProvider", "ProviderAnswer", "ProviderError", "_json_from_content", "chart_reader_backend", "gemini_chart_model", "live_provider", "predict_chart_with_gemini", "provider_mode", "validate_answer", "validate_structured_answer"]

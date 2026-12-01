@@ -99,6 +99,48 @@ def test_ready_extraction_queues_chart_prefetch_and_marks_it_processing(monkeypa
     assert cached[0]["chart_record"]["status"] == "processing"
 
 
+def test_ready_extraction_queues_chart_prefetch_for_gemini_backend(monkeypatch):
+    from report_qa.application.chart_tool import CHART_READER_VERSION
+
+    result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
+    main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
+    region = {"chart_region_key": "page-2-picture-0"}
+    monkeypatch.setattr(
+        main,
+        "_load_extraction_artifact",
+        lambda _name: {"evidence_batch": {"extraction_run_id": "run-1", "evidences": []}, "chart_regions": [region]},
+    )
+    queued, cached = [], []
+
+    class Queue:
+        def enqueue(self, **kwargs):
+            queued.append(kwargs)
+            return {"status": "queued"}
+
+    base_runtime = main._runtime_for_owner
+
+    class Store:
+        def __init__(self, owner_id):
+            self.base = base_runtime(owner_id)
+
+        def load_session(self, identifier):
+            return self.base.load_session(identifier)
+
+        def persist_chart_cache(self, **kwargs):
+            cached.append(kwargs)
+
+    monkeypatch.setattr(main, "durable_job_queue", Queue())
+    monkeypatch.setattr(main, "_runtime_for_owner", lambda owner_id: Store(owner_id))
+    monkeypatch.setenv("CHART_READER_BACKEND", "gemini")
+
+    main.complete_document_extraction(sid, did, owner_id=owner)
+
+    assert queued[0]["kind"] == "prefetch_chart"
+    assert cached[0]["reader_version"] == CHART_READER_VERSION
+    assert cached[0]["chart_record"]["status"] == "processing"
+    assert cached[0]["chart_record"]["reader_backend"] == "gemini"
+
+
 def test_failed_extraction_is_not_acknowledged_as_success(monkeypatch):
     import pytest
     result = {"status": "failed", "page_count": None, "numeric_evidence_count": 0, "error": "MODEL_FAILED"}

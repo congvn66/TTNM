@@ -282,10 +282,13 @@ class DeplotChartReader:
                     raw = self.predictor(image)
                 except Exception as exc:
                     provider_failure = True
+                    from report_qa.api.ai_provider import ProviderError
+
+                    code = exc.code if isinstance(exc, ProviderError) else "CHART_PROVIDER_UNAVAILABLE"
                     warnings.append(
                         {
-                            "code": "CHART_PROVIDER_UNAVAILABLE",
-                            "message": "DePlot không sẵn sàng; không publish giá trị chart chưa kiểm chứng.",
+                            "code": code,
+                            "message": "Chart reader không sẵn sàng; không publish giá trị chart chưa kiểm chứng.",
                             "evidence_key": None,
                         }
                     )

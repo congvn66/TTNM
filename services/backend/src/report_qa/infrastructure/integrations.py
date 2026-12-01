@@ -50,6 +50,14 @@ def _chart_reader() -> dict[str, Any]:
     backend = os.getenv("CHART_READER_BACKEND", "deplot").strip().lower()
     if backend in {"vector", "legacy", "pdf_vector"}:
         return {"selected": backend, "status": "available", "modules": [_module("pymupdf")]}
+    if backend == "gemini":
+        configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
+        return {
+            "selected": "gemini",
+            "model": os.getenv("GEMINI_CHART_MODEL") or os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            "status": "configured" if configured else "missing_configuration",
+            "modules": [_module("pymupdf"), _module("PIL")],
+        }
     if backend != "deplot":
         return {"selected": backend, "status": "invalid", "error_code": "CHART_BACKEND_INVALID"}
     modules = [_module("transformers"), _module("torch"), _module("PIL"), _module("pymupdf")]
@@ -138,9 +146,9 @@ def readiness(capabilities: dict[str, Any]) -> tuple[str, list[str]]:
     for key in ("pdf_extraction", "chart_reader", "database", "storage"):
         item = capabilities.get(key) or {}
         status = item.get("status")
-        if key == "chart_reader" and status == "missing_dependency":
-            # Chart reading is on-demand; a missing DePlot model must not make
-            # text/table QA unavailable, but it is still visible to operators.
+        if key == "chart_reader" and status in {"missing_dependency", "missing_configuration"}:
+            # Chart reading is on-demand; missing chart dependencies/credentials
+            # must not make text/table QA unavailable, but remain visible.
             continue
         if key == "database" and item.get("status") == "disabled":
             continue

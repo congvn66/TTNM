@@ -30,6 +30,7 @@ from starlette.formparsers import MultiPartException
 from pypdf.errors import FileNotDecryptedError
 
 from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart_reads, read_chart_region
+from report_qa.api.ai_provider import chart_reader_backend
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
 from report_qa.application.deplot_reading import DeplotChartReader, parse_table
@@ -295,7 +296,13 @@ _HIDDEN_NAME_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202
 # A stable owner keeps the current single-user demo compatible with the
 # normalized users/chats foreign keys until auth is enabled.
 LOCAL_OWNER_ID = str(DEMO_OWNER_ID)
-chart_reader = DeplotChartReader() if os.getenv("CHART_READER_BACKEND", "deplot") == "deplot" else PdfVectorChartReader()
+_chart_backend = chart_reader_backend()
+if _chart_backend == "deplot":
+    chart_reader = DeplotChartReader()
+elif _chart_backend == "gemini":
+    chart_reader = DeplotChartReader()  # legacy chart-read endpoint; gemini uses chart_tool flow
+else:
+    chart_reader = PdfVectorChartReader()
 
 
 def _load_extraction_for_persistence(document: dict[str, Any]) -> dict[str, Any] | None:
@@ -832,7 +839,7 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     if extraction["status"] != "ready":
         # The worker must retry/fail the job instead of acknowledging success.
         raise RuntimeError(f"EXTRACTION_FAILED:{extraction['error']}")
-    if durable_job_queue and artifact is not None and os.getenv("CHART_READER_BACKEND", "deplot") == "deplot":
+    if durable_job_queue and artifact is not None and chart_reader_backend() in {"deplot", "gemini"}:
         version_id = str(document.get("version_id") or document["id"])
         store = _runtime_for_owner(owner)
         for region in artifact.get("chart_regions") or []:
@@ -863,6 +870,7 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
                         "status": "processing",
                         "reader_version": CHART_READER_VERSION,
                         "chart_region_key": region_key,
+                        "reader_backend": chart_reader_backend(),
                         "created_at": utc_now(),
                         "evidence_batch": {
                             "evidences": [],
@@ -908,17 +916,21 @@ def prefetch_document_chart(
     region = next((item for item in artifact.get("chart_regions") or [] if item.get("chart_region_key") == chart_region_key), None)
     if region is None:
         raise RuntimeError("CHART_PREFETCH_REGION_NOT_FOUND")
+    backend = chart_reader_backend()
     client = planner_client()
-    if client is None:
+    if client is None and backend == "deplot":
+        # DePlot visual check needs an AI client in this flow; Gemini chart read
+        # can still run with GEMINI_API_KEY even when planner mode is not active.
         raise RuntimeError("CHART_PREFETCH_AI_NOT_CONFIGURED")
-    flow_log("CHART_PREFETCH_STARTED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=chart_region_key)
+    complete = client.complete if client is not None else (lambda *_args, **_kwargs: '{"rows":[]}')
+    flow_log("CHART_PREFETCH_STARTED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=chart_region_key, chart_reader_backend=backend)
     result = storable(
         read_chart_region(
             cache_pdf(document["storage_name"]),
             region,
             str(document.get("version_id") or document["id"]),
             f"prefetch:{chart_region_key}",
-            complete=client.complete,
+            complete=complete,
         )
     )
     if publish_guard is not None and not publish_guard():
@@ -930,6 +942,7 @@ def prefetch_document_chart(
         session_id=session_id,
         document_id=document_id,
         chart_region_key=chart_region_key,
+        chart_reader_backend=result.get("reader_backend") or backend,
         status=result.get("status"),
         visual_check_error=bool(result.get("visual_check_error")),
         evidence_count=len((result.get("evidence_batch") or {}).get("evidences") or []),
