@@ -32,6 +32,7 @@ from report_qa.api.main import (
     save_session,
 )
 from report_qa.api.user_messages import MESSAGES
+from report_qa.application.docling_extraction import warm_up_in_background
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
 from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository
@@ -365,6 +366,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
     poll_seconds = max(0.1, args.poll_seconds)
     configured_kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()]
+    # Load Docling's models once, before the lanes start, unless this worker only answers.
+    if not args.once and _reads_pdfs(os.getenv("SOURCELENS_WORKER_KINDS", "")):
+        warm_up_in_background()
     if args.once or configured_kinds:
         run(poll_seconds=poll_seconds, once=args.once)
         return
@@ -395,6 +399,12 @@ def main() -> None:
             "prefetch_chart",
         ],
     )
+
+
+def _reads_pdfs(kinds: str) -> bool:
+    """Whether a worker with these SOURCELENS_WORKER_KINDS reads PDFs; unset means every kind."""
+    names = {item.strip() for item in kinds.split(",") if item.strip()}
+    return not names or "extract_document" in names
 
 
 if __name__ == "__main__":
