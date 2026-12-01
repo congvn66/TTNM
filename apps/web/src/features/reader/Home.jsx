@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { Icon } from "./Icon.jsx";
 
 export const SAMPLE_URL = "/samples/bao-cao-mau-huong-lua.pdf";
 
@@ -46,13 +47,23 @@ export function DropZone({ onFile, uploading, compact = false }) {
   </div>;
 }
 
-export function Home({ onFile, onSample, uploading, project = "" }) {
-  return <main className="rd-home" id="main-content">
+export function Home({ onFile, onSample, uploading, project = "", account = null, onSignIn = null }) {
+  return <main className="rd-home rd-landing" id="main-content">
     <section className="rd-hero">
-      <h1 className="rd-sr">Báo cáo</h1>
+      <p className="rd-eyebrow">SourceLens</p>
+      <h1>Đọc báo cáo PDF, hỏi đáp có căn cứ</h1>
+      <p className="rd-hero-copy">Tải PDF lên, xem AI trích số liệu, đặt câu hỏi và nhảy thẳng tới vùng bằng chứng trên trang gốc.</p>
+      <div className="rd-hero-actions">
+        {!account && onSignIn && <button type="button" className="rd-button primary" onClick={() => onSignIn("register")}>Bắt đầu miễn phí</button>}
+        <button type="button" className="rd-button" onClick={onSample} disabled={Boolean(uploading)}>Xem báo cáo mẫu</button>
+      </div>
       <DropZone onFile={onFile} uploading={uploading} />
       {project && <p className="rd-small">Lưu vào {project}</p>}
-      <button type="button" className="rd-sample" onClick={onSample} disabled={Boolean(uploading)}>Mở báo cáo mẫu</button>
+    </section>
+    <section className="rd-features" aria-label="Tính năng">
+      <article className="rd-feature"><div className="rd-feature-icon"><Icon name="file" size={18} /></div><h2>Đọc PDF thật</h2><p>Mở tài liệu gốc, giữ bố cục và vị trí số liệu trên trang.</p></article>
+      <article className="rd-feature"><div className="rd-feature-icon"><Icon name="search" size={18} /></div><h2>Trích xuất có nguồn</h2><p>Số liệu đi kèm trang, bảng, bbox và trạng thái đọc.</p></article>
+      <article className="rd-feature"><div className="rd-feature-icon"><Icon name="message" size={18} /></div><h2>Hỏi đáp nhanh</h2><p>Đặt câu hỏi về báo cáo và kiểm tra câu trả lời ngay trên bằng chứng.</p></article>
     </section>
   </main>;
 }

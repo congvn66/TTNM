@@ -1,4 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, isCancelledError } from "@tanstack/react-query";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -13,7 +13,14 @@ export async function queryCache(key, queryFn, { staleTime = 0, gcTime = 600_000
     await queryClient.cancelQueries({ queryKey: key, exact: true });
     queryClient.removeQueries({ queryKey: key, exact: true });
   }
-  return queryClient.fetchQuery({ queryKey: key, queryFn: ({ signal }) => queryFn(signal), staleTime: force ? 0 : staleTime, gcTime });
+  try {
+    return await queryClient.fetchQuery({ queryKey: key, queryFn: ({ signal }) => queryFn(signal), staleTime: force ? 0 : staleTime, gcTime });
+  } catch (error) {
+    if (isCancelledError(error)) {
+      return queryClient.fetchQuery({ queryKey: key, queryFn: ({ signal }) => queryFn(signal), staleTime: force ? 0 : staleTime, gcTime });
+    }
+    throw error;
+  }
 }
 
 export function invalidateQueries(prefix) {

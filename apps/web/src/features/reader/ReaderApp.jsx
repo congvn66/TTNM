@@ -46,6 +46,8 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const isGuest = Boolean(user?.is_guest);
   const account = user && !isGuest ? user : null;
   const { selected } = reports;
+  const reportRef = useRef(selected);
+  reportRef.current = selected;
   const conversation = useConversation(selected, user?.id ?? "anonymous");
   const [focus, setFocus] = useState(null);
   const [openCell, setOpenCell] = useState(null);
@@ -138,14 +140,15 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const evidenceKey = ready ? `${selected.id}:${revision}:${selected.numeric_evidence_count ?? ""}:${selected.extraction_history?.length ?? 0}` : null;
   useEffect(() => {
     if (!evidenceKey || evidence.key === evidenceKey) return;
+    const reportId = selected?.id;
     let live = true;
     // A reload of the same report keeps the old numbers on screen until the new ones arrive: charts and the data panel do not blink empty.
-    setEvidence((prev) => ({ key: evidenceKey, data: prev.key?.split(":")[0] === selected.id ? prev.data : null, loading: true }));
+    setEvidence((prev) => ({ key: evidenceKey, data: prev.key?.split(":")[0] === reportId ? prev.data : null, loading: true }));
     request(`/api/v1/sessions/${selected.sessionId}/documents/${selected.id}/evidences`)
-      .then((data) => { if (live) setEvidence({ key: evidenceKey, data, loading: false }); })
-      .catch(() => { if (live) setEvidence({ key: evidenceKey, data: null, loading: false }); });
+      .then((data) => { if (live && reportRef.current?.id === reportId) setEvidence({ key: evidenceKey, data, loading: false }); })
+      .catch(() => { if (live && reportRef.current?.id === reportId) setEvidence({ key: evidenceKey, data: null, loading: false }); });
     return () => { live = false; };
-  }, [evidenceKey]);
+  }, [evidenceKey, selected?.id, selected?.sessionId]);
   // Load a saved AI overview when opening a report; generation is user-triggered.
   const [brief, setBrief] = useState({ key: null, status: "idle" });
   const briefKey = ready ? `${selected.id}:${selected.extraction_history?.length ?? 0}` : null;
@@ -411,9 +414,9 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} />
     <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { upload(event.target.files?.[0]); event.target.value = ""; }} />
     {!selected
-      ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} />
+      ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} account={account} onSignIn={openSignIn} />
       : <div className="rd-main"><main className="rd-work" id="main-content">
-        <div className="rd-stage-wrap"><PdfStage report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
+        <div className="rd-stage-wrap"><PdfStage key={selected.id} report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
           openKey={openCell} onOpenCell={openCellCard} onCloseCard={closeCellCard} selection={selection} onSelect={selectCells} renderCard={renderCard}
           checks={openChecks} onDismissCheck={dismissProblem} peekKey={peekKey} onPeek={setPeekKey}
           pick={swaps.pick} onPickHover={swaps.hover} onPickChoose={swaps.choose} onPickCancel={swaps.cancel} onAskSelection={selectionQuestionList.length ? askAboutSelection : null} askingSelection={askingSelection} onChartSelection={canChart ? drawChart : null} /></div>
