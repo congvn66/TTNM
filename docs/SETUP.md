@@ -35,6 +35,14 @@ py -3.12 -m venv .venv
 cd apps\web; npm install; cd ..\..
 ```
 
+Windows dùng Conda (môi trường vẫn đặt tại `.venv` để các script tự nhận):
+
+```powershell
+conda create --yes --prefix .venv python=3.12 pip
+.\.venv\python.exe -m pip install -e ".[dev,postgres,object-storage,pdf-extraction,docling-deplot]"
+cd apps\web; npm install; cd ..\..
+```
+
 Windows đọc scan: cài Tesseract từ https://github.com/UB-Mannheim/tesseract/wiki và tick thêm "Vietnamese" lúc cài.
 
 Lần đầu đọc PDF, Docling tự tải model (vài trăm MB). Lần đầu đọc biểu đồ, DePlot tải thêm khoảng 1 GB. Các lần sau không tải lại.

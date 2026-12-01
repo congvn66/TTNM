@@ -45,11 +45,38 @@ def test_runtime_capabilities_reports_optional_backend_without_loading_models(mo
     assert result["chart_reader"]["weights"].startswith("lazy")
 
 
+def test_runtime_capabilities_reports_gemini_chart_reader(monkeypatch):
+    monkeypatch.setenv("CHART_READER_BACKEND", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
+    monkeypatch.setenv("GEMINI_CHART_MODEL", "gemini-2.5-flash")
+
+    result = runtime_capabilities(
+        database={"backend": "postgres", "status": "ok"},
+        storage={"backend": "r2", "status": "ok"},
+    )
+
+    assert result["chart_reader"]["selected"] == "gemini"
+    assert result["chart_reader"]["model"] == "gemini-2.5-flash"
+    assert result["chart_reader"]["status"] == "configured"
+
+
 def test_readiness_keeps_text_ready_when_on_demand_chart_dependency_is_missing():
     capabilities = {
         "ai": {"status": "available"},
         "pdf_extraction": {"status": "available"},
         "chart_reader": {"status": "missing_dependency"},
+        "database": {"status": "disabled"},
+        "storage": {"backend": "local", "status": "ok"},
+    }
+
+    assert readiness(capabilities) == ("ready", [])
+
+
+def test_readiness_keeps_text_ready_when_gemini_chart_key_missing():
+    capabilities = {
+        "ai": {"status": "available"},
+        "pdf_extraction": {"status": "available"},
+        "chart_reader": {"status": "missing_configuration"},
         "database": {"status": "disabled"},
         "storage": {"backend": "local", "status": "ok"},
     }

@@ -321,7 +321,7 @@ def archive_folder(folder_id: UUID, request: Request):
         result = connection.execute("UPDATE folders SET deleted_at=now(),version=version+1,updated_at=now() WHERE id=%s AND owner_id=%s AND deleted_at IS NULL", (folder_id, owner_id))
         if result.rowcount != 1:
             raise user_error(404, "FOLDER_NOT_FOUND")
-        # The dialog promises its reports go back to "Chưa phân loại": a report left pointing at a
+        # The dialog promises its reports go back to "Chưa có thư mục": a report left pointing at a
         # deleted folder showed under "Tất cả" but under no folder at all.
         connection.execute("UPDATE project_documents SET folder_id=NULL,version=version+1 WHERE folder_id=%s AND owner_id=%s", (folder_id, owner_id))
     return {"folder_id": str(folder_id), "status": "archived"}

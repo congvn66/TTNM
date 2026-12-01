@@ -323,7 +323,7 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         return session
 
     def _load_chart_extractions(self, chat_id: UUID, version_id: UUID) -> list[dict[str, Any]]:
-        """Chart reads made by the tools assistant, oldest first."""
+        """Prefetched and on-demand chart reads, one latest record per region."""
         rows = self._execute(
             """SELECT er.config->'chart_record' AS chart_record
                  FROM extraction_runs er
@@ -334,7 +334,82 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                 ORDER BY er.run_no""",
             (chat_id, version_id),
         )
-        return [dict(row["chart_record"]) for row in rows]
+        records = [dict(row["chart_record"]) for row in rows]
+        cached = self._execute(
+            """SELECT chart_record
+                 FROM chart_read_cache
+                WHERE owner_id=%s AND chat_id=%s AND document_version_id=%s
+                ORDER BY updated_at""",
+            (self.owner_id, chat_id, version_id),
+        )
+        # Cache rows are newer and also include terminal reads with no usable
+        # evidence, which extraction_runs deliberately cannot represent.
+        by_region = {
+            (record.get("chart_region_key"), record.get("reader_version")): record
+            for record in records
+        }
+        for row in cached:
+            record = dict(row["chart_record"])
+            by_region[(record.get("chart_region_key"), record.get("reader_version"))] = record
+        return list(by_region.values())
+
+    def persist_chart_cache(
+        self,
+        *,
+        chat_id: UUID,
+        document_version_id: UUID,
+        chart_region_key: str,
+        reader_version: int,
+        chart_record: dict[str, Any],
+        parsed_table: dict[str, Any] | None = None,
+    ) -> None:
+        """Store every chart attempt, including raw output and failed verification."""
+        status = str(chart_record.get("status") or "failed")
+        if status not in {"processing", "completed", "not_readable", "failed"}:
+            status = "failed"
+        visual_error = chart_record.get("visual_check_error")
+        visual_status = (
+            "not_needed"
+            if status in {"processing", "not_readable"}
+            else "failed"
+            if status == "failed" or visual_error
+            else "completed"
+        )
+        with self.transaction():
+            owned = self._execute(
+                """SELECT 1
+                     FROM document_versions dv
+                     JOIN documents d ON d.id=dv.document_id
+                     JOIN chat_documents cd ON cd.document_version_id=dv.id
+                    WHERE dv.id=%s AND cd.chat_id=%s AND d.owner_id=%s AND d.deleted_at IS NULL""",
+                (document_version_id, chat_id, self.owner_id),
+            )
+            if not owned:
+                raise PermissionError("DOCUMENT_NOT_FOUND")
+            self._execute(
+                """INSERT INTO chart_read_cache
+                       (owner_id,chat_id,document_version_id,chart_region_key,reader_version,status,
+                        visual_check_status,raw_output,parsed_table,chart_record,error_code)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s)
+                   ON CONFLICT (chat_id,document_version_id,chart_region_key,reader_version)
+                   DO UPDATE SET status=EXCLUDED.status,visual_check_status=EXCLUDED.visual_check_status,
+                                 raw_output=EXCLUDED.raw_output,parsed_table=EXCLUDED.parsed_table,
+                                 chart_record=EXCLUDED.chart_record,error_code=EXCLUDED.error_code,
+                                 updated_at=now()""",
+                (
+                    self.owner_id,
+                    chat_id,
+                    document_version_id,
+                    chart_region_key,
+                    reader_version,
+                    status,
+                    visual_status,
+                    str(chart_record.get("raw_output") or ""),
+                    self._json(parsed_table) if parsed_table is not None else None,
+                    self._json(chart_record),
+                    str(visual_error or chart_record.get("error_code") or "")[:120] or None,
+                ),
+            )
 
     def load_evidence_state(self, chat_id: UUID | str, document_id: UUID | str) -> dict[str, Any]:
         return self._load_evidence_state(self._uuid(chat_id), self._uuid(document_id))

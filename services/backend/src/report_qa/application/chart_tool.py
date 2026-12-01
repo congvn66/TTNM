@@ -1,43 +1,57 @@
-"""Read one requested image with DePlot, then inspect label/axis provenance.
+"""Read one requested chart image, then inspect label/axis provenance.
 
-The visual checker sees the source crop and the unchanged DePlot table. Its
-assessment is model-based, not a human confirmation; uncertain values remain
-ambiguous. Stored raw outputs support later review and correction.
+The chart reader produces a raw table (DePlot or Gemini Vision). The visual
+checker sees the source crop and that unchanged table. Its assessment is
+model-based, not a human confirmation; uncertain values remain ambiguous.
+Stored raw outputs support later review and correction.
 """
 
 import base64
 import hashlib
 import json
 import math
+import os
 import re
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from report_qa.api import session_storage
-from report_qa.api.ai_provider import _json_from_content
+from report_qa.api.ai_provider import (
+    GEMINI_CHART_PROMPT_VERSION,
+    ProviderError,
+    _json_from_content,
+    chart_reader_backend,
+    gemini_chart_model,
+    predict_chart_with_gemini,
+)
 from report_qa.application.deplot_reading import (
+    MODEL_ID as DEPLOT_MODEL_ID,
+    REVISION as DEPLOT_REVISION,
     _native_label,
     parse_table,
-    predict_chart,
+    predict_chart as predict_chart_with_deplot,
 )
+
+# Backward-compatible alias used by older tests/patches.
+predict_chart = predict_chart_with_deplot
 from report_qa.application.chart_geometry import axis_side, read_chart_image
 from report_qa.application.extraction_contract import validate_extraction_batch
 
-VERIFY = """Kiểm tra ảnh biểu đồ và bảng DePlot. Chỉ trả JSON {"rows":[...]};
+VERIFY = """Kiểm tra ảnh biểu đồ và bảng số liệu đã đọc từ biểu đồ. Chỉ trả JSON {"rows":[...]};
 mỗi row gồm category, series, value, method, label_bbox, measure, unit, period,
 axis_label, lower_tick, upper_tick, confidence.
-value phải là chuỗi số đúng như DePlot; không tự sửa số DePlot.
+value phải là chuỗi số đúng như bảng đã cho; không tự sửa số.
 method="direct_label" CHỈ nếu thấy đúng số được in cạnh điểm/cột; label_bbox là
 [x0,y0,x1,y1] chuẩn hóa 0..1 của NHÃN SỐ trên ẢNH CẮT, gốc trên trái.
 method="axis_estimation" chỉ nếu không có nhãn số và thấy trục TUYẾN TÍNH,
 hai tick lower_tick/upper_tick và đơn vị; label_bbox=null.
-Nếu DePlot mâu thuẫn với ảnh, không phân biệt được dãy số, biểu đồ ngoài phạm vi
+Nếu bảng mâu thuẫn với ảnh, không phân biệt được dãy số, biểu đồ ngoài phạm vi
 hoặc không đủ căn cứ: method="ambiguous", label_bbox=null. Không đoán.
 measure dùng doanh_thu cho Revenue/doanh thu, loi_nhuan cho profit/lợi nhuận,
 unknown nếu không rõ. unit theo đơn vị ảnh ghi: VND, VND_THOUSAND, VND_MILLION, VND_BILLION
 cho đồng/nghìn/triệu/tỷ đồng; THOUSAND, MILLION, BILLION cho nghìn/triệu/tỷ của thứ khác
 (nghìn đơn, triệu tấn); PERCENT cho %; null nếu ảnh không ghi. period=null nếu không có. Giữ nhãn category/series đúng
-như DePlot. confidence 0..1 là đánh giá của mô hình, không phải xác nhận con người.
+như bảng đã cho. confidence 0..1 là đánh giá của mô hình, không phải xác nhận con người.
 """
 
 
@@ -57,7 +71,8 @@ _LABEL_BOX_TOLERANCE = 0.1
 # 5: a line on the right axis is read where it is drawn, against the right axis's ticks (DePlot read
 #    it on the left scale); the legend gives each series its axis and name; tick strips are read
 #    again by OCR; quarter and year labels are put back on one consecutive run.
-CHART_READER_VERSION = 5
+# 6: Gemini Vision chart backend (Mode A) added; cache keys include backend/model/prompt.
+CHART_READER_VERSION = 6
 # How far DePlot's value may be from the value a bar's height shows, as a share of the axis range.
 _AXIS_TOLERANCE = 0.04
 
@@ -80,6 +95,52 @@ def _same_number(text, value):
 def current_chart_reads(document):
     """The stored chart reads made by this reader version, oldest first."""
     return [record for record in document.get("chart_extractions") or [] if record.get("reader_version") == CHART_READER_VERSION]
+
+
+def _configured_chart_predictor():
+    backend = chart_reader_backend()
+    if backend == "gemini":
+        model = gemini_chart_model()
+        return backend, model, GEMINI_CHART_PROMPT_VERSION, lambda png: predict_chart_with_gemini(png)
+    if backend == "deplot":
+        return backend, DEPLOT_MODEL_ID, DEPLOT_REVISION, lambda png: predict_chart(_png_image(png))
+    raise ProviderError("AI_NOT_CONFIGURED", f"Chart reader backend {backend!r} does not support table prediction")
+
+
+def _predict_chart_table(png, *, predictor=None):
+    if predictor is not None:
+        backend = chart_reader_backend()
+        model = "injected"
+        revision = "injected"
+        image = _png_image(png)
+        raw = predictor(image)
+        return raw, {"backend": backend, "model": model, "revision": revision, "cache_hit": False}
+
+    backend, model, revision, predict = _configured_chart_predictor()
+    cache_key = hashlib.sha256(png + b"\0" + backend.encode() + b"\0" + model.encode() + b"\0" + revision.encode()).hexdigest()
+    cache_root = session_storage.RUNTIME_ROOT / "chart-cache"
+    cache_path = cache_root / (cache_key + ".json")
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("backend") == backend and cached.get("model") == model and cached.get("revision") == revision:
+                return cached["raw_output"], {"backend": backend, "model": model, "revision": revision, "cache_hit": True}
+        except (ValueError, KeyError, OSError):
+            pass
+    raw = predict(png)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps({"backend": backend, "model": model, "revision": revision, "raw_output": raw}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return raw, {"backend": backend, "model": model, "revision": revision, "cache_hit": False}
+
+
+def _png_image(png):
+    from io import BytesIO
+    from PIL import Image
+
+    return Image.open(BytesIO(png)).convert("RGB")
 
 
 def chart_crop(page, source_box):
@@ -240,7 +301,6 @@ def _checked_row(row):
 
 def read_chart_region(path, region, version, question_id, *, complete, predictor=None):
     import pymupdf
-    from PIL import Image
 
     from report_qa.application.evidence_extraction import (
         _measure,
@@ -258,39 +318,42 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
         box = [rect.x0 / page.rect.width, rect.y0 / page.rect.height, rect.x1 / page.rect.width, rect.y1 / page.rect.height]
         pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=rect, alpha=False)
         png = pix.tobytes("png")
-        from report_qa.application.deplot_reading import MODEL_ID, REVISION
-
-        cache_key = hashlib.sha256(png + REVISION.encode()).hexdigest()
-        cache_root = session_storage.RUNTIME_ROOT / "chart-cache"
-        cache_path = cache_root / (cache_key + ".json")
-        raw = None
-        if predictor is None and cache_path.is_file():
-            try:
-                raw = json.loads(cache_path.read_text())["raw_output"]
-            except (ValueError, KeyError):
-                pass
-        if raw is None:
-            raw = (predictor or predict_chart)(
-                Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            )
-            if predictor is None:
-                cache_root.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(
-                    json.dumps(
-                        {"model": MODEL_ID, "revision": REVISION, "raw_output": raw},
-                        ensure_ascii=False,
-                    )
-                )
+        try:
+            raw, predictor_meta = _predict_chart_table(png, predictor=predictor)
+        except ProviderError as exc:
+            batch = {
+                "schema_version": 2,
+                "document_version_id": version,
+                "extraction_run_id": str(uuid4()),
+                "scope": "on_demand_chart",
+                "trigger": {"question_plan_id": question_id, "fact_keys": ["chart-data"], "chart_region_keys": [key]},
+                "evidences": [],
+                "warnings": [{"code": exc.code, "message": str(exc) or "Chart reader unavailable", "evidence_key": None}],
+            }
+            validate_extraction_batch(batch)
+            return {
+                "status": "failed",
+                "evidence_batch": batch,
+                "raw_output": "",
+                "visual_check_output": "",
+                "visual_check_error": str(exc),
+                "reader_version": CHART_READER_VERSION,
+                "reader_backend": chart_reader_backend(),
+                "reader_model": gemini_chart_model() if chart_reader_backend() == "gemini" else DEPLOT_MODEL_ID,
+            }
         try:
             title, predictions = parse_table(raw)
         except ValueError as exc:
             seen = read_chart_image(png, box, [], [], words=[])
             reason = (
-                "Biểu đồ tròn này chưa đọc được: DePlot không trả về bảng các phần dùng được."
+                "Biểu đồ tròn này chưa đọc được: bảng đọc ra không phải một dãy số dùng được."
                 if seen["shape"] == "pie"
-                else f"Biểu đồ này chưa đọc được: DePlot không trả về bảng số liệu dùng được ({exc})."
+                else f"Biểu đồ này chưa đọc được: không trả về bảng số liệu dùng được ({exc})."
             )
-            return _not_readable(key, question_id, version, raw, reason)
+            result = _not_readable(key, question_id, version, raw, reason)
+            result["reader_backend"] = predictor_meta["backend"]
+            result["reader_model"] = predictor_meta["model"]
+            return result
         # What the image itself shows: its shape, each bar's place and printed number, the axis scales.
         series_order = list(dict.fromkeys(p[1] for p in predictions))
         seen = read_chart_image(
@@ -306,7 +369,7 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
             verification_raw = complete(
                 VERIFY,
                 [
-                    {"type": "text", "text": "DePlot output:\n" + raw},
+                    {"type": "text", "text": "Chart table output:\n" + raw},
                     {"type": "image_url", "image_url": {"url": image}},
                 ],
             )
@@ -330,12 +393,11 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
             )
         marks = seen["marks"]
         odd = _percent_outliers(predictions)
-        # One unnamed series takes the chart's title from DePlot, garbled; the region's caption reads better.
+        # One unnamed series takes the chart's title from the reader output, garbled; the region's caption reads better.
         caption = (region.get("text") or "").strip()
         series_names = {series for _, series, _, _ in predictions}
         shown_series = caption if caption and series_names == {title.strip()} else None
-        # Legend entries that name their axis, one per series in DePlot's column order: they give each
-        # series its axis and its printed name ("Biên lợi nhuận gộp (trục phải)" for DePlot's "Biểu đồ").
+        # Legend entries that name their axis, one per series in reader column order.
         legend_of = dict(zip(series_order, seen["legend"])) if len(seen["legend"]) == len(series_order) else {}
         periods = _period_sequence([p[0] for p in predictions[::len(series_order)]])
         repeats: dict[tuple, int] = {}
@@ -373,7 +435,7 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
             valid = False
             label_box_unusable = False
             location = box
-            assumptions = ["deplot_table", "model_visual_check_not_human_confirmation"]
+            assumptions = ["chart_table_reader", "model_visual_check_not_human_confirmation"]
             mark = marks.get((category, series)) if not repeat else None
             # The label printed under the bars (vector charts) is exact; DePlot's spelling is not.
             label_category = periods[row] if periods else seen["names"].get(category, category)
@@ -448,9 +510,8 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
                 else:
                     shown = f"{estimate:.1f}" if abs(estimate) < 100 else f"{estimate:.0f}"
                     problem = ("CHART_VALUE_DISAGREES_WITH_BAR",
-                               f"{label_category} · {label_series}: DePlot đọc {token}, nhưng chiều cao cột trên trục cho khoảng {shown}.")
-            # A line on the right axis is read where it is drawn. DePlot often reads it on the left
-            # axis's scale (S2 Biểu đồ 1: 241 for a 17.9% margin): then the point read on the right axis is used.
+                               f"{label_category} · {label_series}: bảng đọc {token}, nhưng chiều cao cột trên trục cho khoảng {shown}.")
+            # A line on the right axis is read where it is drawn. Some readers confuse left/right axis scale.
             point = seen["right_line"][row] if side == "right" and seen["right_line"] and row < len(seen["right_line"]) else None
             if point and not problem:
                 axis = seen["axes"]["right"]
@@ -463,11 +524,11 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
                         assumptions += ["geometry_line_point_match", "chart_bbox_not_exact_point"]
                 else:
                     warnings.append({"code": "CHART_VALUE_FROM_LINE", "evidence_key": eid,
-                                     "message": f"{label_category} · {label_series}: DePlot đọc {token}, không khớp trục phải; "
+                                     "message": f"{label_category} · {label_series}: bảng đọc {token}, không khớp trục phải; "
                                                 f"điểm trên đường đọc theo trục phải là {reading}."})
                     token, value = reading, reading
                     valid, method = True, "axis_estimation"
-                    assumptions += ["geometry_line_point_reading", "deplot_value_replaced", "chart_bbox_not_exact_point"]
+                    assumptions += ["geometry_line_point_reading", "reader_value_replaced", "chart_bbox_not_exact_point"]
             axis = seen["axes"].get(side) if side else None
             if value is not None and axis and not problem and not point:
                 # A linear scale reaches past the ticks OCR read; otherwise allow a little past the ticks seen.
@@ -476,10 +537,10 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
                 if not low <= float(value) <= high:
                     where = "phải" if side == "right" else "trái"
                     problem = ("CHART_VALUE_OFF_AXIS",
-                               f"{label_category} · {label_series}: DePlot đọc {token}, ngoài thang trục {where} ({_tick(axis['low'])} đến {_tick(axis['high'])}). Có thể đã đọc theo trục kia.")
+                               f"{label_category} · {label_series}: bảng đọc {token}, ngoài thang trục {where} ({_tick(axis['low'])} đến {_tick(axis['high'])}). Có thể đã đọc theo trục kia.")
             if (category, series, token) in odd and not problem:
                 problem = ("CHART_VALUE_INCONSISTENT",
-                           f"{label_category} · {label_series}: DePlot đọc {token}, khác kiểu với các số còn lại của dãy (có hoặc không có %).")
+                           f"{label_category} · {label_series}: bảng đọc {token}, khác kiểu với các số còn lại của dãy (có hoặc không có %).")
             if problem:
                 valid = False
                 warnings.append({"code": problem[0], "message": problem[1], "evidence_key": eid})
@@ -489,7 +550,7 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
                 warnings.append(
                     {
                         "code": "CHART_READ_AMBIGUOUS",
-                        "message": "Giá trị DePlot chưa được đối chiếu chắc chắn với nhãn/trục.",
+                        "message": "Giá trị đọc được chưa được đối chiếu chắc chắn với nhãn/trục.",
                         "evidence_key": eid,
                     }
                 )
@@ -498,13 +559,13 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
             if not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
                 confidence = 0
             if "geometry_printed_label_match" in assumptions:
-                # Two independent reads (DePlot and OCR of the printed label) agree on the number.
+                # Two independent reads (reader table and OCR of the printed label) agree on the number.
                 confidence = max(float(confidence), 0.8)
             elif {"geometry_axis_estimate_match", "geometry_line_point_match", "geometry_line_point_reading"} & set(assumptions):
-                # DePlot and the bar's measured height agree, but both are estimates.
+                # The reader value and measured geometry agree, but both are estimates.
                 confidence = max(float(confidence), 0.6)
             # A value taken from the image alone, or a label box that is only the chart, stays at 0.6.
-            capped = label_box_unusable or "deplot_value_replaced" in assumptions
+            capped = label_box_unusable or "reader_value_replaced" in assumptions
             confidence = max(0, min(0.6 if capped else 0.85, float(confidence))) if valid else 0
             if confidence < 0.5:
                 valid = False
@@ -574,4 +635,6 @@ def read_chart_region(path, region, version, question_id, *, complete, predictor
         "visual_check_output": verification_raw,
         "visual_check_error": verification_error,
         "reader_version": CHART_READER_VERSION,
+        "reader_backend": predictor_meta["backend"],
+        "reader_model": predictor_meta["model"],
     }

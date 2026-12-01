@@ -22,7 +22,15 @@ import psycopg
 
 from fastapi import HTTPException
 
-from report_qa.api.main import SessionQuestionRequest, ask_session_document, complete_document_extraction, get_session, save_session
+from report_qa.api.main import (
+    SessionQuestionRequest,
+    ask_session_document,
+    complete_document_extraction,
+    get_session,
+    mark_chart_prefetch_failed,
+    prefetch_document_chart,
+    save_session,
+)
 from report_qa.api.user_messages import MESSAGES
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
@@ -191,7 +199,13 @@ def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, st
         return
 
 
-def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool = False) -> None:
+def run(
+    *,
+    poll_seconds: float = 1.0,
+    worker_id: str | None = None,
+    once: bool = False,
+    kinds_override: list[str] | None = None,
+) -> None:
     if settings.persistence_backend != "postgres":
         raise RuntimeError("worker requires PERSISTENCE_BACKEND=postgres")
     queue = PostgresJobQueue(settings.database_url)
@@ -203,8 +217,10 @@ def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool =
     worker_id = worker_id or os.getenv("SOURCELENS_WORKER_ID") or f"worker-{os.getpid()}"
     # SOURCELENS_WORKER_KINDS=answer_question makes a worker that only answers, so questions never wait
     # behind readings. Unset: every kind, answers first.
-    kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()] or None
-    advertised_kinds = kinds or ["extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object"]
+    kinds = kinds_override
+    if kinds is None:
+        kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()] or None
+    advertised_kinds = kinds or ["extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object", "prefetch_chart"]
     reconnect_delay = max(1.0, poll_seconds)
     next_cleanup = 0.0
     next_upload_cleanup = 0.0
@@ -276,6 +292,15 @@ def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool =
                     ),
                 )
                 result = {"assistant_message_id": payload.get("assistant_message_id")}
+            elif job["kind"] == "prefetch_chart":
+                result = prefetch_document_chart(
+                    str(payload["session_id"]),
+                    str(payload["document_id"]),
+                    str(payload["chart_region_key"]),
+                    str(payload.get("trace_id") or ""),
+                    str(payload["owner_id"]),
+                    publish_guard=publish_guard,
+                )
             elif job["kind"] == "validate_uploaded_object":
                 from report_qa.worker.upload_handlers import validate_uploaded_object
 
@@ -296,8 +321,17 @@ def run(*, poll_seconds: float = 1.0, worker_id: str | None = None, once: bool =
                 if stale:
                     queue.supersede(job_id=job_id, lease_token=lease_token, reason="STALE_INPUT_REVISION")
                 else:
-                    code = exc.code if isinstance(exc, (AnswerFailed, UploadValidationTerminal)) else "ANSWER_FAILED" if job.get("kind") == "answer_question" else "UPLOAD_VALIDATION_FAILED" if job.get("kind") == "validate_uploaded_object" else "EXTRACTION_FAILED"
+                    code = exc.code if isinstance(exc, (AnswerFailed, UploadValidationTerminal)) else "ANSWER_FAILED" if job.get("kind") == "answer_question" else "UPLOAD_VALIDATION_FAILED" if job.get("kind") == "validate_uploaded_object" else "CHART_PREFETCH_FAILED" if job.get("kind") == "prefetch_chart" else "EXTRACTION_FAILED"
                     queue.fail(job_id=job_id, lease_token=lease_token, error_code=code, retry_at=retry_at)
+                    if job.get("kind") == "prefetch_chart" and retry_at is None:
+                        payload = job.get("payload") or {}
+                        mark_chart_prefetch_failed(
+                            str(payload["session_id"]),
+                            str(payload["document_id"]),
+                            str(payload["chart_region_key"]),
+                            str(job["owner_id"]),
+                            code,
+                        )
                     if job.get("kind") == "validate_uploaded_object" and retry_at is None:
                         try:
                             upload_id = UUID(str((job.get("payload") or {})["upload_id"]))
@@ -321,7 +355,38 @@ def main() -> None:
     args = parser.parse_args()
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
-    run(poll_seconds=max(0.1, args.poll_seconds), once=args.once)
+    poll_seconds = max(0.1, args.poll_seconds)
+    configured_kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()]
+    if args.once or configured_kinds:
+        run(poll_seconds=poll_seconds, once=args.once)
+        return
+
+    # Keep interactive answers independent from long extraction/DePlot jobs.
+    # Deployments may still opt into explicit one-lane workers through
+    # SOURCELENS_WORKER_KINDS.
+    base_id = os.getenv("SOURCELENS_WORKER_ID") or f"worker-{os.getpid()}"
+    answer_thread = threading.Thread(
+        target=run,
+        kwargs={
+            "poll_seconds": poll_seconds,
+            "worker_id": f"{base_id}-answers",
+            "kinds_override": ["answer_question"],
+        },
+        name="answer-worker",
+        daemon=True,
+    )
+    answer_thread.start()
+    run(
+        poll_seconds=poll_seconds,
+        worker_id=f"{base_id}-background",
+        kinds_override=[
+            "extract_document",
+            "recalculate_answer",
+            "purge_resource",
+            "validate_uploaded_object",
+            "prefetch_chart",
+        ],
+    )
 
 
 if __name__ == "__main__":

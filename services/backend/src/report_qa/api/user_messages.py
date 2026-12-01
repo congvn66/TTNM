@@ -76,7 +76,7 @@ MESSAGES = {
     "ANSWER_FAILED": "Không thể tạo câu trả lời. Hãy thử lại.",
     "ASSISTANT_INCOMPLETE": "Chưa trả lời được câu này. Thử hỏi cách khác.",
     "AI_PROVIDER_BAD_RESPONSE": "Không trả lời được. Thử lại.",
-    "AI_ANSWER_TIMEOUT": "Câu hỏi quá dài. Thử hỏi ngắn hơn.",
+    "AI_ANSWER_TIMEOUT": "Đọc báo cáo mất quá lâu. Thử lại sau ít phút.",
     "AI_FAILED": "Không trả lời được. Thử lại.",
     # Background jobs
     "DURABLE_QUEUE_DISABLED": "Tính năng này chưa bật.",

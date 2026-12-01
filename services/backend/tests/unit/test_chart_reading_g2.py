@@ -101,8 +101,8 @@ def test_a_bar_height_confirms_or_overrules_deplot(tmp_path):
     for name in ("Beta", "Gamma"):
         assert by_name[name]["numeric_value"] is None and by_name[name]["data_status"] == "ambiguous"
     disagree = [w["message"] for w in result["evidence_batch"]["warnings"] if w["code"] == "CHART_VALUE_DISAGREES_WITH_BAR"]
-    assert len(disagree) == 2 and "DePlot đọc 42.0%" in disagree[0] and "khoảng 23." in disagree[0]
-    assert result["reader_version"] == CHART_READER_VERSION == 5
+    assert len(disagree) == 2 and "bảng đọc 42.0%" in disagree[0] and "khoảng 23." in disagree[0]
+    assert result["reader_version"] == CHART_READER_VERSION == 6
 
 
 def test_a_right_axis_series_read_on_the_left_scale_is_withheld(tmp_path):
@@ -291,7 +291,7 @@ def test_a_right_axis_line_read_on_the_left_scale_is_read_where_it_is_drawn(tmp_
     assert all({"geometry_line_point_reading", "box_point"} <= set(e["chart_read"]["assumptions"]) for e in line)
     assert (line[0]["chart_read"]["lower_tick"], line[0]["chart_read"]["upper_tick"]) == ("10", "24")
     moved = [w["message"] for w in result["evidence_batch"]["warnings"] if w["code"] == "CHART_VALUE_FROM_LINE"]
-    assert len(moved) == 7 and "DePlot đọc 241.0" in moved[0]
+    assert len(moved) == 7 and "bảng đọc 241.0" in moved[0]
 
 
 def test_s2_scanned_margin_line_is_read_on_the_right_axis():

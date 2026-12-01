@@ -204,7 +204,7 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     invalidateQueries(["account", accountScope, "library", projectId]);
     await loadLibrary(projectId, { force: true });
   } });
-  const deleteFolder = () => folder && setDialog({ title: `Xóa thư mục “${folder.name}”?`, text: "Báo cáo trong thư mục sẽ chuyển về Chưa phân loại.", confirmLabel: "Xóa", busyLabel: "Đang xóa…", danger: true, onConfirm: async () => {
+  const deleteFolder = () => folder && setDialog({ title: `Xóa thư mục “${folder.name}”?`, text: "Báo cáo trong thư mục sẽ chuyển về Chưa có thư mục.", confirmLabel: "Xóa", busyLabel: "Đang xóa…", danger: true, onConfirm: async () => {
     await request(`/api/v1/folders/${folder.id}`, { method: "DELETE" });
     setFolderId("all");
     invalidateQueries(["account", accountScope, "library", projectId]);
@@ -224,6 +224,36 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
     } catch (reason) { toast({ kind: "error", text: reason.message }); }
   }
 
+  const renameDocument = (document) => setDialog({
+    title: "Đổi tên tài liệu",
+    value: document.name.replace(/\.pdf$/i, ""),
+    confirmLabel: "Lưu",
+    onConfirm: async (name) => {
+      const fileName = name.toLowerCase().endsWith(".pdf") ? name : `${name}.pdf`;
+      if (document.report) await reports.rename(document.report, fileName);
+      else {
+        await request(`/api/v1/sessions/${document.session_id}/documents/${document.document_id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ file_name: fileName }) });
+      }
+      await request(`/api/v1/projects/${projectId}/documents/${document.document_id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ display_name: fileName, expected_version: document.version }) }).catch(() => {});
+      invalidateQueries(["account", accountScope]);
+      await Promise.all([loadLibrary(projectId, { force: true }), reports.reload()]);
+    },
+  });
+
+  const deleteDocument = (document) => setDialog({
+    title: `Xóa “${document.name}”?`,
+    text: "Tài liệu sẽ bị xóa khỏi phiên làm việc này.",
+    confirmLabel: "Xóa",
+    busyLabel: "Đang xóa…",
+    danger: true,
+    onConfirm: async () => {
+      if (document.report) await reports.remove(document.report);
+      else await request(`/api/v1/sessions/${document.session_id}/documents/${document.document_id}`, { method: "DELETE" });
+      invalidateQueries(["account", accountScope]);
+      await Promise.all([loadLibrary(projectId, { force: true }), loadProjects({ force: true }), reports.reload()]);
+    },
+  });
+
   return <WorkspaceShell page="library" title="Thư viện" reports={reports} user={user} onNavigate={onNavigate} onSignOut={onSignOut} onUpload={() => { if (project && current) pickFile(); }}>
     <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { uploadFile(event.target.files?.[0]); event.target.value = ""; }} />
     <div className="ws-page ws-library">
@@ -235,7 +265,7 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
           </NavGroup>
           {current && <NavGroup title="Thư mục" addLabel="Tạo thư mục" onAdd={createFolder}>
             <NavItem selected={folderId === "all"} label="Tất cả" count={documents.length} onClick={() => setFolderId("all")} />
-            <NavItem selected={folderId === "unfiled"} label="Chưa phân loại" count={counts.get("unfiled") ?? 0} onClick={() => setFolderId("unfiled")} />
+            <NavItem selected={folderId === "unfiled"} label="Chưa có thư mục" count={counts.get("unfiled") ?? 0} onClick={() => setFolderId("unfiled")} />
             {folders.map((item) => <NavItem key={item.id} selected={folderId === item.id} label={item.name} count={counts.get(item.id) ?? 0} onClick={() => setFolderId(item.id)} />)}
           </NavGroup>}
         </aside>
@@ -275,7 +305,11 @@ export default function LibraryScreen({ user = null, onSignOut = null, onNavigat
                     </span>
                   </button>
                   {document.status === "failed" && document.report?.can_retry && <div className="ws-card-retry"><button type="button" className="ws-retry" onClick={() => retryReading(document)}>Thử lại</button></div>}
-                  <label className="ws-card-folder"><span>Thư mục</span><select className="ws-input" value={document.folder_id || ""} onChange={(event) => moveToFolder(document, event.target.value)}><option value="">Chưa phân loại</option>{folders.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+                  <div className="ws-card-actions">
+                    <button type="button" className="rd-link" onClick={() => renameDocument(document)}>Đổi tên</button>
+                    <button type="button" className="rd-link ws-danger-link" onClick={() => deleteDocument(document)}>Xóa</button>
+                  </div>
+                  <label className="ws-card-folder"><span>Thư mục</span><select className="ws-input" value={document.folder_id || ""} onChange={(event) => moveToFolder(document, event.target.value)}><option value="">Chưa có thư mục</option>{folders.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
                 </article>)}
               </div>}
               {!shown.length && !uploadingHere && (documents.length === 0

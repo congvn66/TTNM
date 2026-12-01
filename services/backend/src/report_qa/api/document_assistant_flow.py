@@ -280,8 +280,13 @@ def answer_document(
     extraction = load_extraction(document["extraction_name"])
     unstored_keys = set()
     current = overlay(document, with_chart_batches(document, extraction))
-    # A read whose visual check failed does not count: the AI may read it again.
-    read_regions = {r.get("chart_region_key") for r in current_chart_reads(document) if not r.get("visual_check_error")}
+    # Only verified reads count as available data. A background read still
+    # processing remains read=false so the assistant can report its status.
+    read_regions = {
+        r.get("chart_region_key")
+        for r in current_chart_reads(document)
+        if r.get("status") == "completed" and not r.get("visual_check_error")
+    }
     # Full text, current numeric values and readable chart regions.
     context = {
         "pages": current["pages"],
@@ -314,24 +319,38 @@ def answer_document(
         cached = next(
             (
                 r for r in reversed(current_chart_reads(document))
-                if r.get("chart_region_key") == key and not r.get("visual_check_error")
+                if r.get("chart_region_key") == key
             ),
             None,
         )
-        if cached is None:
+        if cached is not None and cached.get("status") == "processing":
+            return {
+                "status": "processing",
+                "evidences": [],
+                "warnings": (cached.get("evidence_batch") or {}).get("warnings") or [
+                    {"message": "Biểu đồ đang được xử lý nền. Hãy thử lại sau."}
+                ],
+                "all_evidences": context["evidences"],
+            }
+        if cached is None or (cached.get("visual_check_error") and cached.get("raw_output")):
             complete.check()  # DePlot cannot be stopped once started: start it only while time is left
             region = next(r for r in context["chart_regions"] if r["chart_region_key"] == key)
             result = storable(read_chart_region(
-                resolve_pdf(document["storage_name"]), region, document.get("version_id") or document["id"], f"tools:{key}", complete=complete,
+                resolve_pdf(document["storage_name"]),
+                region,
+                document.get("version_id") or document["id"],
+                f"tools:{key}",
+                complete=complete,
+                # A failed visual check may be retried, but never rerun the
+                # expensive DePlot inference when its raw table is cached.
+                **({"predictor": lambda _image: cached["raw_output"]} if cached is not None and cached.get("raw_output") else {}),
             ))
             validate_extraction_batch(result["evidence_batch"])
             # Persist chart values immediately so the Data drawer shows them,
             # even if a later model request fails.
-            if persist_chart is not None and not result.get("visual_check_error"):
+            if persist_chart is not None:
                 persist_chart(result, key)
-            elif persist_chart is not None:
-                # Stored chart runs are immutable, so a read whose check failed
-                # is used for this answer only and read again next time.
+            if persist_chart is not None and result.get("visual_check_error"):
                 unstored_keys.update(e["evidence_key"] for e in result["evidence_batch"]["evidences"])
             with catalog_lock:
                 document.setdefault("chart_extractions", []).append({**result, "reader_version": CHART_READER_VERSION, "chart_region_key": key, "created_at": utc_now(), "document_run_id": extraction["evidence_batch"].get("extraction_run_id")})

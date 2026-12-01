@@ -9,6 +9,7 @@ reviewed linear-axis metadata; absent proof is an ambiguous, null value.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
 from decimal import Decimal, InvalidOperation
@@ -50,7 +51,10 @@ def predict_chart(image):
         )
         with torch.inference_mode():
             tokens = model.generate(
-                **inputs, max_new_tokens=512, do_sample=False, num_beams=1
+                **inputs,
+                max_new_tokens=max(64, min(512, int(os.getenv("DEPLOT_MAX_NEW_TOKENS", "512")))),
+                do_sample=False,
+                num_beams=1,
             )
         return processor.decode(tokens[0], skip_special_tokens=True)
 
@@ -278,10 +282,13 @@ class DeplotChartReader:
                     raw = self.predictor(image)
                 except Exception as exc:
                     provider_failure = True
+                    from report_qa.api.ai_provider import ProviderError
+
+                    code = exc.code if isinstance(exc, ProviderError) else "CHART_PROVIDER_UNAVAILABLE"
                     warnings.append(
                         {
-                            "code": "CHART_PROVIDER_UNAVAILABLE",
-                            "message": "DePlot không sẵn sàng; không publish giá trị chart chưa kiểm chứng.",
+                            "code": code,
+                            "message": "Chart reader không sẵn sàng; không publish giá trị chart chưa kiểm chứng.",
                             "evidence_key": None,
                         }
                     )
