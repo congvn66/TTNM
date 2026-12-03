@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Build and (re)start the production stack on the server, then wait until it answers.
+# Build and (re)start the production stack, then wait until it answers.
 #
 #   scripts/deploy.sh            deploy the latest origin/main
-#   scripts/deploy.sh <commit>   deploy (or roll back to) a given commit
+#   scripts/deploy.sh <ref>      deploy (or roll back to) a branch or commit,
+#                                e.g. origin/deploy/live or 3f5c0dc
 #
+# Works on the cloud server and on a home computer (DEPLOY_TARGET=home in .env).
 # Migrations run before the API starts. They do not roll back on their own: check
 # before going back past a commit that added one.
 set -euo pipefail
@@ -13,7 +15,7 @@ set -euo pipefail
 main() {
   cd "$(dirname "$0")/.."
   if [ ! -f .env ]; then
-    echo "Missing .env. Copy .env.production.example to .env and fill it in (docs/DEPLOY.md)." >&2
+    echo "Missing .env. Copy .env.production.example (cloud) or .env.home.example (home computer) to .env and fill it in (docs/DEPLOY.md)." >&2
     exit 1
   fi
   local ref="${1:-origin/main}"
@@ -22,15 +24,16 @@ main() {
   git checkout --quiet --detach "$ref"
   echo "Deploying $(git log --oneline -1)"
 
-  compose() { docker compose --env-file .env -f infra/compose/prod.yml "$@"; }
+  # shellcheck source=scripts/_compose.sh
+  . scripts/_compose.sh
   compose build --pull
   compose up -d --remove-orphans
 
-  local domain
-  domain="$(sed -n 's/^DOMAIN=//p' .env | tail -1)"
+  local address
+  address="$(sed -n 's/^WEB_ORIGINS=//p' .env | tail -1)"
   for _ in $(seq 1 60); do
     if compose exec -T api curl -fsS http://127.0.0.1:8000/health/ready >/dev/null 2>&1; then
-      echo "Ready: https://${domain}"
+      echo "Ready: ${address}"
       docker image prune -f >/dev/null
       exit 0
     fi
