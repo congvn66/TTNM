@@ -50,6 +50,11 @@ def chart_candidates(pdf, charts: list[dict[str, Any]], *, read_image_text=None)
     return kept
 
 
+def has_caption(region: dict[str, Any]) -> bool:
+    """Whether a kept region carries a "Hình N" / "Biểu đồ N" caption: the surest sign it is a chart."""
+    return bool(_CAPTION.match((region.get("text") or "").strip()))
+
+
 def caption_near(page, rect) -> str:
     """The "Hình N: …" text nearest the picture: above it first, else below, overlapping its column."""
     height = page.rect.height

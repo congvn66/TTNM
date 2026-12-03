@@ -210,3 +210,53 @@ def test_a_worker_whose_running_job_is_cancelled_exits_to_stop_the_work(monkeypa
     worker_runner._heartbeat_loop(_LostLease("running"), uuid4(), uuid4(), threading.Event(), lost)
     assert exits == []
     assert lost.is_set()
+
+
+def test_read_ahead_takes_captioned_charts_first_up_to_the_limit(monkeypatch):
+    from report_qa.api.main import chart_prefetch_regions
+
+    regions = [
+        {"chart_region_key": "page-1-picture-0", "page_number": 1, "text": ""},
+        {"chart_region_key": "page-3-picture-2", "page_number": 3, "text": "Biểu đồ 2: Lợi nhuận"},
+        {"chart_region_key": "page-2-picture-1", "page_number": 2, "text": "Hình 1. Doanh thu"},
+        {"chart_region_key": "", "page_number": 1, "text": "Hình 9"},
+    ]
+    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "2")
+    assert [r["chart_region_key"] for r in chart_prefetch_regions(regions)] == ["page-2-picture-1", "page-3-picture-2"]
+    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "0")
+    assert chart_prefetch_regions(regions) == []
+    monkeypatch.delenv("CHART_PREFETCH_MAX_PER_FILE")
+    many = [{"chart_region_key": f"page-1-picture-{i}", "page_number": 1, "text": ""} for i in range(19)]
+    assert len(chart_prefetch_regions(many)) == 6
+
+
+def test_read_ahead_switched_off_queues_nothing(monkeypatch):
+    result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
+    main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
+    monkeypatch.setattr(
+        main,
+        "_load_extraction_artifact",
+        lambda _name: {"evidence_batch": {"extraction_run_id": "run-1", "evidences": []}, "chart_regions": [{"chart_region_key": "page-2-picture-0"}]},
+    )
+    queued = []
+
+    class Queue:
+        def enqueue(self, **kwargs):
+            queued.append(kwargs)
+            return {"status": "queued"}
+
+    monkeypatch.setattr(main, "durable_job_queue", Queue())
+    monkeypatch.setenv("CHART_READER_BACKEND", "gemini")
+    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "0")
+
+    main.complete_document_extraction(sid, did, owner_id=owner)
+
+    assert queued == []
+
+
+def test_answers_only_worker_leaves_cleanup_to_the_reading_worker():
+    from report_qa.worker.runner import _does_housekeeping
+
+    assert _does_housekeeping(None)
+    assert _does_housekeeping(["extract_document", "prefetch_chart"])
+    assert not _does_housekeeping(["answer_question"])
