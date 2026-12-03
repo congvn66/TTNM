@@ -1,0 +1,40 @@
+# One origin for the web app and the API: the login cookie is SameSite=Lax with no
+# domain, and CORS/CSRF trust only WEB_ORIGINS. DOMAIN comes from the server's .env:
+# a name (sourcelens-x.duckdns.org) gets an HTTPS certificate automatically;
+# "http://localhost" serves plain HTTP for a local test.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# PDFs up to 100 MB (api/main.py MAX_PDF_BYTES), plus multipart overhead.
+	request_body {
+		max_size 110MB
+	}
+
+	@backend path /api/* /health /health/*
+	handle @backend {
+		reverse_proxy api:8000 {
+			# Overwritten, never appended: a visitor cannot pick their own address.
+			# The API reads it through AUTH_CLIENT_IP_HEADER=X-Real-IP.
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		root * /srv/web
+		# Built assets have hashed names and never change; everything else (index.html
+		# for every app route) revalidates, so a deploy shows up on the next load.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		@pages not path /assets/*
+		header @pages Cache-Control "no-cache"
+		# App routes (/app/..., /login, ...) are the single-page app.
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
