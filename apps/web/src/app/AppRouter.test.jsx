@@ -44,16 +44,20 @@ describe("AppRouter scene transitions", () => {
 describe("AppRouter without an account", () => {
   afterEach(() => { cleanup(); window.history.pushState({}, "", "/"); });
 
-  it("tells a guest that Settings and the Library need an account, with a way to sign up", () => {
+  it("tells a guest that Settings need an account, with a way to sign up", () => {
     const openSignIn = vi.fn();
-    for (const path of ["/app/settings/profile", "/app/library"]) {
-      window.history.pushState({}, "", path);
-      render(<AppRouter user={{ id: "g", email: "", display_name: "Khách", is_guest: true }} openSignIn={openSignIn} />);
-      expect(screen.getByTestId("account-only").textContent).toContain(path.includes("library") ? "library" : "settings");
-      expect(screen.queryByTestId("settings-scene")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Đăng ký" }));
-      cleanup();
-    }
+    window.history.pushState({}, "", "/app/settings/profile");
+    render(<AppRouter user={{ id: "g", email: "", display_name: "Khách", is_guest: true }} openSignIn={openSignIn} />);
+    expect(screen.getByTestId("account-only").textContent).toContain("settings");
+    expect(screen.queryByTestId("settings-scene")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Đăng ký" }));
     expect(openSignIn).toHaveBeenCalledWith("register");
+  });
+
+  it("opens the reader for the old Library address, now that projects live in the sidebar", async () => {
+    window.history.pushState({}, "", "/app/library");
+    render(<AppRouter user={{ id: "g", email: "", display_name: "Khách", is_guest: true }} />);
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    expect(screen.queryByTestId("account-only")).toBeNull();
   });
 });

@@ -3,6 +3,7 @@ import { useTheme } from "../theme/ThemeProvider.jsx";
 import { Sidebar } from "../reader/Chrome.jsx";
 import { Icon } from "../reader/Icon.jsx";
 import { setSoundEnabled, soundEnabled } from "../reader/signals.js";
+import { useProjects } from "../reader/useProjects.js";
 import "../reader/reader.css";
 import "./workspace.css";
 
@@ -15,13 +16,14 @@ function initialSidebar() {
 }
 
 /**
- * The reader's frame for the Library, Settings and the account-only notice: the same
- * sidebar (reports, Thư viện, theme, sound, account) and a slim top bar with the page name.
+ * The reader's frame for Settings and the account-only notice: the same sidebar
+ * (reports by project, theme, sound, account) and a slim top bar with the page name.
  * `reports` is a useReports() result; picking a report opens it in the reader.
  */
 export function WorkspaceShell({ page, title, reports, user = null, guest = false, onNavigate, onSignOut = null, openSignIn = null, onUpload, actions = null, children }) {
   const { preference, setPreference } = useTheme();
   const [sound, setSound] = useState(soundEnabled);
+  const projects = useProjects({ user });
   const [sidebarOpen, setSidebarOpenState] = useState(initialSidebar);
   const setSidebarOpen = useCallback((open) => {
     setSidebarOpenState(open);
@@ -38,7 +40,7 @@ export function WorkspaceShell({ page, title, reports, user = null, guest = fals
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports?.reports ?? []} selected={null}
       onOpen={openReport} onHome={() => { reports?.select(null); go("/"); }} onNew={onUpload ?? (() => go("/?upload=1"))}
-      onLibrary={account ? () => go("/app/library") : null} libraryActive={page === "library"}
+      projects={projects.available ? projects.projects : null}
       user={account} guest={guest} onSignIn={openSignIn} onSettings={() => go("/app/settings/profile")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <header className="rd-top ws-top">
