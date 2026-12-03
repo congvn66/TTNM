@@ -1,7 +1,19 @@
 # One origin for the web app and the API: the login cookie is SameSite=Lax with no
 # domain, and CORS/CSRF trust only WEB_ORIGINS. DOMAIN comes from the server's .env:
 # a name (sourcelens-x.duckdns.org) gets an HTTPS certificate automatically;
-# "http://localhost" serves plain HTTP for a local test.
+# ":80" serves plain HTTP, for a home computer whose tunnel adds HTTPS.
+{
+	servers {
+		# A tunnel on the same computer (Tailscale Funnel) reaches Caddy through Docker's
+		# port proxy, from a private address: take the visitor's address from the
+		# X-Forwarded-For it adds, read right to left so a visitor cannot forge it.
+		# Visitors on the internet connect from public addresses and are never trusted.
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+		client_ip_headers X-Forwarded-For
+	}
+}
+
 {$DOMAIN} {
 	encode zstd gzip
 
@@ -15,7 +27,7 @@
 		reverse_proxy api:8000 {
 			# Overwritten, never appended: a visitor cannot pick their own address.
 			# The API reads it through AUTH_CLIENT_IP_HEADER=X-Real-IP.
-			header_up X-Real-IP {remote_host}
+			header_up X-Real-IP {client_ip}
 		}
 	}
 

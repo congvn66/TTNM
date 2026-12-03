@@ -4,16 +4,18 @@ Người phụ trách: Tiền. Cập nhật 03/12/2026, theo `main` sau PR #14.
 
 - **Tài liệu này** giải thích chọn gì và vì sao.
 - **Các bước làm** nằm trong `docs/DEPLOY.md`.
-- **Các file deploy:** `infra/docker/Dockerfile`, `infra/compose/prod.yml`, `infra/caddy/Caddyfile`, `.env.production.example`, `scripts/{server_setup,deploy,prune_cache,backup_db}.sh`.
+- **Các file deploy:** `infra/docker/Dockerfile`, `infra/compose/{prod,home}.yml`, `infra/caddy/Caddyfile`, `.env.{production,home}.example`, `scripts/{server_setup,deploy,prune_cache,backup_db}.sh`.
 
 **Tóm tắt**
 - **Chi phí 0 đồng.**
-- **Máy chủ:** Oracle Cloud Always Free, ARM 4 nhân / 24 GB RAM, vùng Singapore, chạy Docker Compose. Web và API dùng chung một địa chỉ DuckDNS có HTTPS.
-- **Dữ liệu nằm ngoài máy chủ:**
-  - Supabase gói miễn phí (project mới, Singapore);
-  - một bucket R2 mới trong tài khoản Cloudflare nhóm đang dùng;
-  - Gemini gói miễn phí.
-- Máy chủ hỏng thì dựng lại theo `docs/DEPLOY.md` trong khoảng một giờ.
+- **Bây giờ:** laptop Debian 13 của Tiền ở nhà, chạy Docker Compose.
+  - Postgres và file PDF nằm ngay trên máy.
+  - Tailscale Funnel cho một địa chỉ HTTPS cố định (`https://<máy>.<tailnet>.ts.net`), không phải mở cổng router.
+  - Site chỉ chạy khi laptop bật và có mạng.
+- **Sau này:** Oracle Cloud Always Free (ARM, Singapore), luôn chạy.
+  - 03/12 Oracle báo hết máy A1 ở Singapore, kể cả cỡ 1 nhân / 6 GB, nên đợi lúc có chỗ.
+  - Khi đó dùng Supabase và R2, cùng bộ file deploy.
+- Máy chạy hỏng thì dựng lại theo `docs/DEPLOY.md` trong khoảng một giờ.
 
 ## 1. Hình dạng
 
@@ -47,8 +49,8 @@ Bên ngoài: Supabase Postgres · Cloudflare R2 · Gemini
 
 | Lựa chọn | Chi phí | Kết luận |
 |---|---|---|
-| **Oracle Cloud Always Free**, ARM 4 nhân / 24 GB, ổ 200 GB | 0, cần thẻ Visa/Mastercard để xác minh (giữ tạm khoảng 1 USD) | **Chọn.** Luôn chạy, RAM gấp 3 lần mức cần |
-| Máy của một bạn trong nhóm + Tailscale Funnel | 0, không cần thẻ | Dự phòng cho buổi demo: chỉ chạy khi máy bật |
+| **Laptop Debian ở nhà + Tailscale Funnel** | 0, không cần thẻ | **Đang dùng.** Có ngay; chỉ chạy khi máy bật và có mạng |
+| **Oracle Cloud Always Free**, ARM 4 nhân / 24 GB, ổ 200 GB | 0, cần thẻ Visa/Mastercard để xác minh (giữ tạm khoảng 1 USD) | **Chuyển sang khi có chỗ.** Luôn chạy, RAM gấp 3 lần mức cần. 03/12 báo "Out of capacity" ở Singapore |
 | Azure for Students | 100 USD credit, không cần thẻ | Đủ cho một máy nhỏ vài tháng, không lâu dài |
 | Hugging Face Spaces | 0 | Không chọn: thường chặn cổng 5432 ra Supabase, ngủ sau 2 ngày không ai vào |
 | Render / Railway / Fly gói miễn phí | 0 | Không chọn: khoảng 512 MB RAM, không chạy nổi Docling |
@@ -63,6 +65,16 @@ Bên ngoài: Supabase Postgres · Cloudflare R2 · Gemini
 | ARM thay vì x86 | Image build được trên cả hai. Đã build và chạy thử cả stack trên máy Mac ARM (03/12): đăng ký, tải lên, đọc PDF, trả lời đều chạy; cả stack dùng khoảng 1,5 GB RAM sau khi đọc báo cáo mẫu |
 | Tường lửa có hai lớp | Security List trên Oracle phải mở 80/443. Trong máy, `scripts/server_setup.sh` mở cổng bằng `firewalld` (Oracle Linux) hoặc `iptables` (Ubuntu; Oracle khuyên không dùng `ufw` trên image của họ) |
 | Form tạo máy không cho chỉnh OCPU/RAM | Tạo với 1 nhân / 6 GB (vẫn miễn phí), rồi Edit shape lên 4 / 24 sau khi máy chạy. 1 / 6 vẫn đủ vì biểu đồ và câu trả lời dùng Gemini, chỉ đọc PDF chậm hơn |
+
+**Máy ở nhà: cần biết**
+
+| Điểm | Cách xử lý |
+|---|---|
+| Site tắt khi laptop ngủ, gập máy hoặc mất mạng | `server_setup.sh --home` tắt chế độ ngủ và bỏ qua việc gập máy. Laptop cắm điện, để chỗ thoáng |
+| Không mở cổng nào trong mạng nhà | Caddy chỉ nghe `127.0.0.1:8080` (`infra/compose/home.yml`); Funnel là đường vào duy nhất |
+| IP khách đi qua tunnel | Caddy chỉ tin `X-Forwarded-For` từ địa chỉ nội bộ, đọc từ phải sang trái (`trusted_proxies_strict`), nên khách không giả được IP. Nếu Funnel không gửi header này, mọi khách chung một giới hạn |
+| Dữ liệu chỉ nằm trên laptop | Mỗi đêm dump database và nén thư mục PDF vào `~/backups`. Thỉnh thoảng chép sang chỗ khác |
+| Chuyển sang Oracle sau này | Dump/restore database vào Supabase, đẩy file lên R2 (`scripts/backfill_r2_readings.py`), đổi `.env` |
 
 ## 3. Những gì code yêu cầu
 
