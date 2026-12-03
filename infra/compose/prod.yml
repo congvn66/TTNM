@@ -1,0 +1,98 @@
+# Production stack on one server. Run from the repo root through scripts/deploy.sh:
+#   docker compose --env-file .env -f infra/compose/prod.yml up -d --build
+#
+#   caddy          HTTPS + web app; /api and /health go to api
+#   api            takes requests; with Postgres it queues every PDF reading
+#   worker-read    reads PDFs, reads charts ahead, checks direct uploads, cleans up
+#   worker-answer  answers questions only, so answers never wait behind a long reading
+#   migrate        brings the database schema up to date, then exits
+#
+# The two workers are separate containers on purpose: cancelling a reading ends its
+# process with exit code 75 (worker/runner.py), and here that restarts only
+# worker-read. Postgres, files (R2) and AI (Gemini) live outside the server.
+name: sourcelens
+
+x-app: &app
+  image: sourcelens-app:latest
+  build:
+    context: ../..
+    dockerfile: infra/docker/Dockerfile
+    target: app
+    args:
+      WITH_DEPLOT: ${WITH_DEPLOT:-false}
+  env_file: ../../.env
+  restart: unless-stopped
+  volumes:
+    - runtime:/data/runtime
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  migrate:
+    <<: *app
+    restart: "no"
+    working_dir: /app/services/backend
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+  api:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/ready"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 4
+
+  worker-read:
+    <<: *app
+    command: ["python", "-m", "report_qa.worker.runner"]
+    environment:
+      SOURCELENS_WORKER_ID: worker-read
+      SOURCELENS_WORKER_KINDS: extract_document,validate_uploaded_object,prefetch_chart,recalculate_answer,purge_resource
+      # Leave a core for the API and the answer worker.
+      OMP_NUM_THREADS: "3"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker-answer:
+    <<: *app
+    command: ["python", "-m", "report_qa.worker.runner"]
+    environment:
+      SOURCELENS_WORKER_ID: worker-answer
+      SOURCELENS_WORKER_KINDS: answer_question
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  caddy:
+    image: sourcelens-proxy:latest
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+      target: proxy
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *logging
+
+volumes:
+  runtime:
+  caddy-data:
+  caddy-config:
