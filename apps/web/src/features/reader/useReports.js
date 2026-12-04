@@ -43,6 +43,7 @@ function flatten(sessions) {
     ...document,
     sessionId: session.id,
     sessionTitle: session.title,
+    projectId: session.project_id ?? null,
   }))).sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
 }
 
@@ -66,16 +67,7 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [selectedId, setSelectedIdState] = useState(() => {
-    // The Library page still writes the older keys when it opens a report.
-    const fromLibrary = readStored("sourcelens-active-document");
-    if (fromLibrary) {
-      writeStored("sourcelens-active-document", null); writeStored("sourcelens-active-session", null);
-      writeStored(SELECTED_KEY, fromLibrary);
-      return fromLibrary;
-    }
-    return (syncUrl && readUrl()) || readStored(SELECTED_KEY);
-  });
+  const [selectedId, setSelectedIdState] = useState(() => (syncUrl && readUrl()) || readStored(SELECTED_KEY));
   const [uploading, setUploading] = useState(null);
   // Uploaded here and not yet in the server's list: { id: { sessionId, document, at } }.
   const [pending, setPending] = useState({});
@@ -129,7 +121,10 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const reports = useMemo(() => {
     const now = Date.now();
     const extra = Object.values(pending).filter((item) => item.accountScope === accountScope && now - item.at < PENDING_MS && !served.some((report) => report.id === item.document.id))
-      .map((item) => ({ ...item.document, sessionId: item.sessionId, sessionTitle: sessions.find((session) => session.id === item.sessionId)?.title ?? "" }));
+      .map((item) => {
+        const session = sessions.find((entry) => entry.id === item.sessionId);
+        return { ...item.document, sessionId: item.sessionId, sessionTitle: session?.title ?? "", projectId: session?.project_id ?? item.projectId ?? null };
+      });
     return extra.length ? [...extra, ...served] : served;
   }, [served, pending, sessions, accountScope]);
   useEffect(() => {
@@ -188,7 +183,8 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   }, []);
   const isMine = useCallback((id) => mine.current.has(id), []);
 
-  const upload = useCallback(async (file) => {
+  /** `projectId` puts the report in that project (the sidebar's upload button on a project). */
+  const upload = useCallback(async (file, { projectId: chosenProject = null } = {}) => {
     if (!file) return null;
     const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name ?? "");
     if (!isPdf) throw new Error("Chỉ nhận tệp PDF.");
@@ -197,12 +193,12 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     setUploading({ name: file.name, size: file.size, startedAt: new Date().toISOString(), project: uploadTarget.many ? uploadTarget.title : "" });
     try {
       if (!enabled) await startGuest();
-      let sessionId = enabled ? uploadTarget.sessionId : null;
+      let sessionId = enabled && !chosenProject ? uploadTarget.sessionId : null;
       let result = null;
       const capability = await directUploadCapability();
       if (capability?.enabled) {
-        let projectId = null;
-        if (!sessionId) {
+        let projectId = chosenProject;
+        if (!sessionId && !projectId) {
           const projects = await request("/api/v1/projects").then((body) => body.projects ?? []);
           projectId = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name))?.id ?? null;
           if (!projectId) sessionId = uploadSession(await load(), null)?.id ?? null;
@@ -219,10 +215,10 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
         form.append("file", file);
         if (!sessionId) {
           // Compatibility path: local mode and older servers still accept FormData through FastAPI.
-          const projects = await request("/api/v1/projects").then((body) => body.projects ?? []).catch(() => []);
-          const project = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name));
-          if (project) {
-            try { result = await request(`/api/v1/projects/${project.id}/documents`, { method: "POST", body: form }); } catch (failure) { if (![404, 405, 503].includes(failure.status)) throw failure; }
+          const projectId = chosenProject ?? (await request("/api/v1/projects").then((body) => body.projects ?? []).catch(() => []))
+            .find((item) => DEFAULT_PROJECT_NAMES.includes(item.name))?.id;
+          if (projectId) {
+            try { result = await request(`/api/v1/projects/${projectId}/documents`, { method: "POST", body: form }); } catch (failure) { if (chosenProject || ![404, 405, 503].includes(failure.status)) throw failure; }
           }
           if (!result) sessionId = uploadSession(await load(), null)?.id;
         }
@@ -236,14 +232,14 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
       remember(document.id);
       // Shown from the pending list until the server's own list has it (not added to that list here,
       // or the first reply without it would count as "the server has it" and drop it).
-      setPending((current) => ({ ...current, [document.id]: { sessionId, document, accountScope, at: Date.now() } }));
+      setPending((current) => ({ ...current, [document.id]: { sessionId, projectId: chosenProject, document, accountScope, at: Date.now() } }));
       select(document.id);
       load({ force: true }).catch(() => {});
       return document;
     } finally {
       setUploading(null);
     }
-  }, [uploadTarget.sessionId, uploadTarget.many, uploadTarget.title, load, select, enabled, startGuest, remember]);
+  }, [uploadTarget.sessionId, uploadTarget.many, uploadTarget.title, load, select, enabled, startGuest, remember, accountScope]);
 
   // Rename and delete show at once; the server's list follows.
   const patchDocument = useCallback((report, change) => {

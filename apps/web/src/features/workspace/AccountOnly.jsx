@@ -3,7 +3,6 @@ import { useReports } from "../reader/useReports.js";
 import { WorkspaceShell } from "./WorkspaceShell.jsx";
 
 const PAGES = {
-  library: { title: "Thư viện", heading: "Thư viện dành cho tài khoản", icon: "folder" },
   settings: { title: "Cài đặt", heading: "Cài đặt dành cho tài khoản", icon: "settings" },
 };
 
@@ -11,7 +10,7 @@ const PAGES = {
 export default function AccountOnly({ page, user = null, startGuest = null, openSignIn = null, onNavigate }) {
   const reports = useReports({ user, startGuest, syncUrl: false });
   const guest = Boolean(user?.is_guest);
-  const text = PAGES[page] ?? PAGES.library;
+  const text = PAGES[page] ?? PAGES.settings;
   return <WorkspaceShell page={`${page}-locked`} title={text.title} reports={reports} user={user} guest={guest} openSignIn={openSignIn} onNavigate={onNavigate}>
     <div className="ws-page">
       <section className="ws-locked">

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { matchesQuery, searchText } from "./search.js";
 
-describe("library search", () => {
+describe("report search", () => {
   it("ignores accents and reads hyphens as spaces", () => {
     expect(searchText("Báo-cáo_mẫu Hương Lúa.pdf")).toBe("bao cao mau huong lua pdf");
     expect(matchesQuery("bao-cao-mau-huong-lua.pdf", "hương lúa")).toBe(true);

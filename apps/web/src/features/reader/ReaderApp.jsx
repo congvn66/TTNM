@@ -18,6 +18,7 @@ import { buildBriefing, readingCells } from "./reportChecks.js";
 import { setSoundEnabled, soundEnabled, unlockSound, useReadySignal } from "./signals.js";
 import { isProcessing, useReports } from "./useReports.js";
 import { useConversation } from "./useConversation.js";
+import { groupReports, useProjects } from "./useProjects.js";
 import { useSwaps } from "./useSwaps.js";
 import "./reader.css";
 
@@ -45,6 +46,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const reports = useReports({ user, startGuest });
   const isGuest = Boolean(user?.is_guest);
   const account = user && !isGuest ? user : null;
+  const projects = useProjects({ user });
   const { selected } = reports;
   const reportRef = useRef(selected);
   reportRef.current = selected;
@@ -68,7 +70,10 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   // On a phone the sidebar is a drawer: it closes after a pick.
   const pickReport = useCallback((id) => { reports.select(id); if (narrowScreen()) setSidebarOpenState(false); }, [reports, setSidebarOpen]);
   const [renaming, setRenaming] = useState(null);
+  const [renamingProject, setRenamingProject] = useState(null);
   const [confirm, setConfirm] = useState(null);
+  // The project the next file goes into, set by the upload button on a project in the sidebar.
+  const uploadProject = useRef(null);
   // The calculation input under the pointer or keyboard focus, outlined on the page.
   const [peekKey, setPeekKey] = useState(null);
   // Charts drawn from selections, per report, kept in this browser.
@@ -205,12 +210,14 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
 
   // The page in view stays while a file goes up; a toast says where it goes, and the new report opens when it is in.
   const upload = useCallback(async (file) => {
+    const project = uploadProject.current;
+    uploadProject.current = null;
     if (!file) return;
     unlockSound();
-    const target = reports.uploadTarget;
+    const target = project ? { many: true, title: project.name } : reports.uploadTarget;
     const busy = /\.pdf$/i.test(file.name ?? "") || file.type === "application/pdf" ? toast({ busy: true, group: "upload", text: `Đang tải lên ${file.name}${target?.many ? ` vào ${target.title}` : ""}…` }) : null;
     try {
-      const document = await reports.upload(file);
+      const document = await reports.upload(file, { projectId: project?.id ?? null });
       if (document) toast({ group: `report-${document.id}`, text: `Đang đọc ${document.file_name}…` });
     } catch (error) {
       // A guest at the daily limit can sign in to upload more: the toast offers it and stays longer.
@@ -263,10 +270,10 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     }
   }, [conversation, toast]);
 
-  // The Library page sends people here with ?upload=1 to add a report.
+  // The Settings page's "Tải lên" sends people here with ?upload=1 to add a report.
   // It waits for the reports to load (the upload box does not exist before) and shows the home
   // screen with its drop zone; the file picker opens only while the browser still counts the
-  // Library click as the person's action, since a picker opened by script alone is blocked.
+  // click as the person's action, since a picker opened by script alone is blocked.
   useEffect(() => {
     if (reports.loading) return;
     const params = new URLSearchParams(window.location.search);
@@ -302,6 +309,34 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     danger: true,
     onConfirm: () => reports.remove(report).then(() => toast({ text: `Đã xóa ${report.file_name}` })).catch((error) => toast({ kind: "error", text: error.message })),
   });
+  // Deleting a project deletes its reports first: the server keeps a project that still has one.
+  const confirmDeleteProject = (project) => {
+    const items = groupReports(reports.reports, projects.projects).find((group) => group.project.id === project.id)?.reports ?? [];
+    setConfirm({
+      title: `Xóa dự án ${project.name}?`,
+      text: items.length ? `${items.length} báo cáo trong dự án và các câu hỏi về chúng cũng bị xóa.` : "Dự án chưa có báo cáo nào.",
+      confirmLabel: "Xóa",
+      busyLabel: "Đang xóa…",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          for (const report of items) await reports.remove(report);
+          await projects.remove(project);
+          toast({ text: `Đã xóa dự án ${project.name}` });
+        } catch (error) {
+          toast({ kind: "error", text: error.message });
+        }
+      },
+    });
+  };
+  const sidebarActions = {
+    renameReport: setRenaming,
+    deleteReport: confirmDelete,
+    uploadTo: (project) => { uploadProject.current = project; uploadRef.current?.click(); },
+    renameProject: setRenamingProject,
+    deleteProject: confirmDeleteProject,
+    createProject: account ? (name) => projects.create(name).then((project) => { toast({ text: `Đã tạo dự án ${project.name}` }); return project; }) : null,
+  };
   const menuItems = [
     { label: "Số liệu", onClick: () => setDataOpen(true), disabled: !ready },
     { label: "Đổi tên", onClick: () => setRenaming(selected) },
@@ -409,7 +444,8 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   return <div className={`rd-app${sidebarOpen ? " side-open" : ""}`}>
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => uploadRef.current?.click()}
-      onLibrary={account && onNavigate ? () => onNavigate("/app/library") : null} user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut}
+      projects={projects.available ? projects.projects : null} actions={user ? sidebarActions : null}
+      user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} />
     <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { upload(event.target.files?.[0]); event.target.value = ""; }} />
@@ -441,6 +477,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
         </aside>
       </main></div>}
     <DataPanel open={dataOpen} data={evidence.data} loading={evidence.loading} basePath={selected ? `/api/v1/sessions/${selected.sessionId}/documents/${selected.id}` : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => setRevision((value) => value + 1)} />
+    {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
     {renaming && <RenameDialog report={renaming} onClose={() => setRenaming(null)} onSave={async (report, name) => { await reports.rename(report, name); toast({ text: "Đã đổi tên" }); }} />}
     <ConfirmDialog dialog={confirm} onClose={() => setConfirm(null)} />
     <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
