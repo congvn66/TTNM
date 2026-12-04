@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { invalidateQueries, queryCache } from "../../shared/api/queryCache.js";
 
@@ -8,23 +8,31 @@ const DEFAULT_NAMES = ["Báo cáo của tôi", "Workspace cá nhân"];
 
 export const isDefaultProject = (project) => DEFAULT_NAMES.includes(project?.name);
 
+// The server keeps no projects here (local JSON mode answers 503; older servers 404/405).
+const NO_PROJECTS = [404, 405, 503];
+
 /**
  * The account's projects for the sidebar. `available` is false where the server keeps no
- * projects (local JSON mode answers 503): the sidebar then shows one plain list.
+ * projects: the sidebar then shows one plain list. Any other failure (a network blip, a 500)
+ * keeps the last list, so the groups do not vanish until the next load.
  */
 export function useProjects({ user = null, enabled = true } = {}) {
   const scope = user?.id ?? "public";
   const [projects, setProjects] = useState([]);
   const [available, setAvailable] = useState(false);
+  // Only the latest load may change the list: a late reply (e.g. for an account just signed out
+  // of) must not show that account's projects.
+  const latest = useRef(0);
 
   const load = useCallback(async ({ force = false } = {}) => {
+    const ticket = ++latest.current;
     if (!enabled || !user) { setProjects([]); setAvailable(false); return []; }
     try {
       const list = await queryCache(["account", scope, "projects"], async (signal) => (await request("/api/v1/projects", { signal })).projects ?? [], { staleTime: 5000, gcTime: 600000, force });
-      setProjects(list); setAvailable(true);
+      if (ticket === latest.current) { setProjects(list); setAvailable(true); }
       return list;
-    } catch {
-      setAvailable(false);
+    } catch (error) {
+      if (ticket === latest.current && NO_PROJECTS.includes(error?.status)) { setProjects([]); setAvailable(false); }
       return [];
     }
   }, [enabled, user, scope]);

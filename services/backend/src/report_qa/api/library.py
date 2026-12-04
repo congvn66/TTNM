@@ -136,9 +136,16 @@ def list_projects(request: Request):
     return {"projects": [dict(row) for row in rows]}
 
 
+def _refuse_default_name(name: str) -> None:
+    """The default project is found by name (_ensure_default_project): no other project may take one."""
+    if name.strip() in DEFAULT_PROJECT_NAMES:
+        raise user_error(409, "PROJECT_NAME_CONFLICT")
+
+
 @router.post("/projects", status_code=201)
 def create_project(payload: ProjectCreateRequest, request: Request):
     owner_id = owner_id_for_request(request)
+    _refuse_default_name(payload.name)
     with _connection() as connection:
         try:
             row = connection.execute("INSERT INTO projects (owner_id,name) VALUES (%s,%s) RETURNING id,owner_id,name,created_at,updated_at", (owner_id, payload.name.strip())).fetchone()
@@ -152,9 +159,19 @@ def create_project(payload: ProjectCreateRequest, request: Request):
 @router.patch("/projects/{project_id}")
 def update_project(project_id: UUID, payload: ProjectUpdateRequest, request: Request):
     owner_id = owner_id_for_request(request)
+    _refuse_default_name(payload.name)
     with _connection() as connection:
-        _project(connection, project_id, owner_id)
-        row = connection.execute("UPDATE projects SET name=%s,updated_at=now() WHERE id=%s AND owner_id=%s AND deleted_at IS NULL RETURNING id,owner_id,name,created_at,updated_at", (payload.name.strip(), project_id, owner_id)).fetchone()
+        project = _project(connection, project_id, owner_id)
+        # Renamed, the default project would stop being found as the default: a new empty one would
+        # appear and the old one, with every report, could be deleted.
+        if project["name"] in DEFAULT_PROJECT_NAMES:
+            raise user_error(409, "PROJECT_DEFAULT_RENAME")
+        try:
+            row = connection.execute("UPDATE projects SET name=%s,updated_at=now() WHERE id=%s AND owner_id=%s AND deleted_at IS NULL RETURNING id,owner_id,name,created_at,updated_at", (payload.name.strip(), project_id, owner_id)).fetchone()
+        except Exception as error:
+            if getattr(error, "sqlstate", None) == "23505":
+                raise user_error(409, "PROJECT_NAME_CONFLICT") from error
+            raise
     return {"project": dict(row)}
 
 

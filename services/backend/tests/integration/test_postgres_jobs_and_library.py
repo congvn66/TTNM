@@ -190,6 +190,36 @@ def test_a_project_with_a_live_report_cannot_be_deleted(monkeypatch):
     assert refused.value.status_code == 409
 
 
+def test_the_default_project_cannot_be_renamed_and_no_project_takes_a_default_name(monkeypatch):
+    # The server finds the default project by name: renamed, a new empty one appeared on the next
+    # list and the old one, holding every report, could be deleted from the sidebar.
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    default = next(item for item in library.list_projects(None)["projects"] if item["name"] == "Báo cáo của tôi")
+    with pytest.raises(HTTPException) as refused:
+        library.update_project(default["id"], library.ProjectUpdateRequest(name="Công ty A"), None)
+    assert (refused.value.status_code, refused.value.detail["code"]) == (409, "PROJECT_DEFAULT_RENAME")
+    other = library.create_project(library.ProjectCreateRequest(name=f"Dự án {uuid4()}"), None)["project"]["id"]
+    for name in ("Báo cáo của tôi", "Workspace cá nhân"):
+        with pytest.raises(HTTPException) as refused:
+            library.update_project(other, library.ProjectUpdateRequest(name=name), None)
+        assert (refused.value.status_code, refused.value.detail["code"]) == (409, "PROJECT_NAME_CONFLICT")
+        with pytest.raises(HTTPException):
+            library.create_project(library.ProjectCreateRequest(name=name), None)
+    assert [item["name"] for item in library.list_projects(None)["projects"]].count("Báo cáo của tôi") == 1
+
+
+def test_renaming_a_project_to_a_name_in_use_says_so(monkeypatch):
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    taken = f"Ngân hàng {uuid4()}"
+    library.create_project(library.ProjectCreateRequest(name=taken), None)
+    other = library.create_project(library.ProjectCreateRequest(name=f"Khác {uuid4()}"), None)["project"]["id"]
+    with pytest.raises(HTTPException) as refused:
+        library.update_project(other, library.ProjectUpdateRequest(name=taken), None)
+    assert (refused.value.status_code, refused.value.detail["code"]) == (409, "PROJECT_NAME_CONFLICT")
+
+
 def test_the_library_shows_a_reading_with_no_live_job_as_failed(monkeypatch):
     owner = _owner()
     library = _library(monkeypatch, owner)

@@ -122,3 +122,32 @@ it("shows a waiting card with a stop button for an answer the worker is still wr
   expect(await screen.findByText(/Đang trả lời…/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Dừng" })).toBeTruthy();
 });
+
+it("a pick cancelled on a project's upload button does not send the next file, from the main button, into that project", async () => {
+  // The project was kept until the next change event, so a cancelled pick sent the next upload,
+  // made with any button, into that project.
+  api();
+  const base = requestMock.getMockImplementation();
+  const posted = [];
+  requestMock.mockImplementation(async (path, options) => {
+    if (path === "/api/v1/projects" && !options?.method) return { projects: [{ id: "p1", name: "Báo cáo của tôi" }, { id: "p2", name: "Ngân hàng 2025" }] };
+    if (options?.method === "POST" && path.endsWith("/documents")) {
+      posted.push(path);
+      return { session_id: "s", document: { ...ready, id: `new-${posted.length}`, file_name: "moi.pdf", extraction_status: "queued" } };
+    }
+    return base(path, options);
+  });
+  render(<ThemeProvider><ReaderApp user={{ id: "u1", email: "a@example.test", display_name: "A", is_guest: false }} /></ThemeProvider>);
+  const picker = () => document.querySelector(".rd-app > input[type=file]");
+  const pick = () => fireEvent.change(picker(), { target: { files: [new File(["%PDF-1.4"], "moi.pdf", { type: "application/pdf" })] } });
+
+  fireEvent.click(await screen.findByRole("button", { name: "Tải lên vào Ngân hàng 2025" }));
+  pick();
+  await waitFor(() => expect(posted).toEqual(["/api/v1/projects/p2/documents"]));
+
+  fireEvent.click(screen.getByRole("button", { name: "Tải lên vào Ngân hàng 2025" })); // ...and the person cancels the picker
+  fireEvent.click(screen.getByRole("button", { name: /^Tải lên$/ }));
+  pick();
+  await waitFor(() => expect(posted).toHaveLength(2));
+  expect(posted[1]).toBe("/api/v1/sessions/s/documents");
+});
