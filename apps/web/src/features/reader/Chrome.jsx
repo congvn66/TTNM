@@ -25,6 +25,15 @@ function Menu({ items, label = "Tùy chọn báo cáo", className = "", floating
   const buttonRef = useRef(null);
   const panelRef = useRef(null);
   useDismiss(open, () => setOpen(false), [buttonRef, panelRef]);
+  // A floating panel is placed once, when it opens: close it when the list scrolls or the window
+  // resizes, or it would stay put beside another row (and "Xóa" there would delete this one).
+  useEffect(() => {
+    if (!open || !floating) return undefined;
+    const close = () => setOpen(false);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
+  }, [open, floating]);
   const toggle = (event) => {
     event.stopPropagation();
     if (!open && floating) {
@@ -93,10 +102,12 @@ function ProjectGroup({ project, reports, open, onToggle, selected, onOpen, acti
       </button>
       {actions && <span className="rd-side-row-actions">
         <button type="button" className="rd-icon-button" aria-label={`Tải lên vào ${name}`} title={`Tải lên vào ${name}`} onClick={() => actions.uploadTo(project)}><Icon name="upload" size={15} /></button>
-        <Menu floating className="rd-side-row-menu" label={`Tùy chọn dự án ${name}`} items={[
+        {/* The default project keeps its name: the server finds it by name, so renamed it would stop
+            being the default, a new empty one would appear, and the old one could be deleted. */}
+        {!isDefaultProject(project) && <Menu floating className="rd-side-row-menu" label={`Tùy chọn dự án ${name}`} items={[
           { label: "Đổi tên", onClick: () => actions.renameProject(project) },
-          !isDefaultProject(project) && { label: "Xóa", danger: true, onClick: () => actions.deleteProject(project, reports) },
-        ]} />
+          { label: "Xóa", danger: true, onClick: () => actions.deleteProject(project, reports) },
+        ]} />}
       </span>}
     </div>
     {open && (reports.length
@@ -137,12 +148,21 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
   const shown = reports.filter((report) => matchesQuery(report.file_name, query));
   const searching = Boolean(query.trim());
   const groups = projects?.length ? groupReports(shown, projects).filter((group) => !searching || group.reports.length) : null;
-  const toggle = (id) => setClosed((current) => {
-    const next = new Set(current);
-    if (next.has(id)) next.delete(id); else next.add(id);
+  const saveClosed = (change) => setClosed((current) => {
+    const next = change(new Set(current));
+    if (next === null) return current;
     try { localStorage.setItem(CLOSED_KEY, JSON.stringify([...next])); } catch { /* storage blocked */ }
     return next;
   });
+  const toggle = (id) => saveClosed((next) => { if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  // Opening a report opens its project once; after that the chevron folds it like any other.
+  const selectedProject = groups?.find((group) => group.reports.some((report) => report.id === selected?.id))?.project.id ?? null;
+  useEffect(() => {
+    if (selectedProject) saveClosed((next) => (next.delete(selectedProject) ? next : null));
+  }, [selectedProject, selected?.id]);
+  // The new-project field needs an account: it closes when the person signs out with it open.
+  const canCreate = Boolean(actions?.createProject);
+  useEffect(() => { if (!canCreate) setCreating(false); }, [canCreate]);
   // On a phone the sidebar is a drawer over the page: it takes focus when it opens, Esc closes it, and focus goes back.
   useEffect(() => {
     if (!open || !window.matchMedia?.("(max-width: 900px)").matches) return undefined;
@@ -168,11 +188,11 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
         {groups
           ? <div className="rd-side-heading-row"><p className="rd-side-heading">Dự án</p>{actions?.createProject && <button type="button" className="rd-icon-button" aria-label="Dự án mới" title="Dự án mới" onClick={() => setCreating(true)}><Icon name="folderPlus" size={15} /></button>}</div>
           : reports.length > 0 && <p className="rd-side-heading">Báo cáo</p>}
-        {creating && <NewProjectField onCreate={actions.createProject} onDone={() => setCreating(false)} />}
+        {creating && canCreate && <NewProjectField onCreate={actions.createProject} onDone={() => setCreating(false)} />}
         <ul>{uploading && <li><span className="rd-side-item rd-side-pending" role="status"><span className="rd-spinner small" aria-hidden="true" /><span className="rd-side-label">Đang tải lên {uploading.name}</span></span></li>}
           {groups
             ? groups.map(({ project, reports: items }) => <ProjectGroup key={project.id} project={project} reports={items} selected={selected} onOpen={onOpen} actions={actions}
-              open={searching || !closed.has(project.id) || items.some((report) => report.id === selected?.id)} onToggle={() => toggle(project.id)} />)
+              open={searching || !closed.has(project.id)} onToggle={() => { if (!searching) toggle(project.id); }} />)
             : shown.map((report) => <ReportRow key={report.id} report={report} selected={selected} onOpen={onOpen} actions={actions} />)}
         </ul>
         {reports.length > 0 && !shown.length && <p className="rd-side-empty">Không có kết quả</p>}
@@ -251,7 +271,7 @@ export function HelpDialog({ open, onClose }) {
 }
 
 /** Rename a report (with its ".pdf"), or anything named when `title` and `suffix=""` are given. */
-export function RenameDialog({ report, onClose, onSave, title = "Đổi tên báo cáo", suffix = ".pdf", initial = null }) {
+export function RenameDialog({ report, onClose, onSave, title = "Đổi tên báo cáo", suffix = ".pdf", initial = null, maxLength = 200 }) {
   const [name, setName] = useState(() => initial ?? (report?.file_name ?? "").replace(/\.pdf$/i, ""));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -270,7 +290,7 @@ export function RenameDialog({ report, onClose, onSave, title = "Đổi tên bá
   return <div className="rd-modal-back" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <form className="rd-modal" role="dialog" aria-modal="true" aria-labelledby="rd-rename-title" onSubmit={submit}>
       <h2 id="rd-rename-title">{title}</h2>
-      <label className="rd-field">Tên<span className={suffix ? "rd-input-suffix" : undefined}><input className="rd-input" autoFocus maxLength={200} value={name} onChange={(event) => { setName(event.target.value); setError(""); }} />{suffix && <small>{suffix}</small>}</span></label>
+      <label className="rd-field">Tên<span className={suffix ? "rd-input-suffix" : undefined}><input className="rd-input" autoFocus maxLength={maxLength} value={name} onChange={(event) => { setName(event.target.value); setError(""); }} />{suffix && <small>{suffix}</small>}</span></label>
       {error && <p className="rd-error-text" role="alert">{error}</p>}
       <div className="rd-modal-actions"><button type="button" className="rd-button" onClick={onClose}>Hủy</button><button type="submit" className="rd-button primary" disabled={saving}>{saving ? "Đang lưu…" : "Lưu"}</button></div>
     </form>
