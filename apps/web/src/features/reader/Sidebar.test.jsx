@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "./Chrome.jsx";
 import { groupReports } from "./useProjects.js";
@@ -51,17 +51,25 @@ describe("Sidebar with projects", () => {
     await waitFor(() => expect(actions.createProject).toHaveBeenCalledWith("Chứng khoán"));
   });
 
-  it("offers upload, rename and delete on a project, but no delete on the default one", () => {
+  it("offers upload, rename and delete on a project", () => {
     const actions = renderSidebar();
     fireEvent.click(screen.getByRole("button", { name: "Tải lên vào Ngân hàng 2025" }));
     expect(actions.uploadTo).toHaveBeenCalledWith(projects[0]);
     fireEvent.click(screen.getByRole("button", { name: "Tùy chọn dự án Ngân hàng 2025" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Đổi tên" }));
+    expect(actions.renameProject).toHaveBeenCalledWith(projects[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Tùy chọn dự án Ngân hàng 2025" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Xóa" }));
     expect(actions.deleteProject).toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Tùy chọn dự án Báo cáo của tôi" }));
-    const menu = screen.getByRole("menu");
-    expect(within(menu).queryByRole("menuitem", { name: "Xóa" })).toBeNull();
-    expect(within(menu).getByRole("menuitem", { name: "Đổi tên" })).toBeTruthy();
+  });
+
+  it("keeps the default project's name: it takes uploads but has no rename or delete", () => {
+    // The server finds the default project by name: renamed, a new empty one appeared and the
+    // old one, with every report, offered "Xóa".
+    const actions = renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "Tải lên vào Báo cáo của tôi" }));
+    expect(actions.uploadTo).toHaveBeenCalledWith(projects[1]);
+    expect(screen.queryByRole("button", { name: "Tùy chọn dự án Báo cáo của tôi" })).toBeNull();
   });
 
   it("renames and deletes a report from its menu", () => {
@@ -69,6 +77,48 @@ describe("Sidebar with projects", () => {
     fireEvent.click(screen.getByRole("button", { name: "Tùy chọn vcb-q3.pdf" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Đổi tên" }));
     expect(actions.renameReport).toHaveBeenCalledWith(reports[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Tùy chọn vcb-q3.pdf" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Xóa" }));
+    expect(actions.deleteReport).toHaveBeenCalledWith(reports[0]);
+  });
+
+  it("closes a report's menu when the list scrolls, so it never sits beside another row", () => {
+    renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "Tùy chọn vcb-q3.pdf" }));
+    expect(screen.getByRole("menu")).toBeTruthy();
+    fireEvent.scroll(document.querySelector(".rd-side-list"));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("folds the project of the open report when its chevron is clicked", () => {
+    renderSidebar({ selected: reports[0] });
+    const toggle = screen.getByRole("button", { name: "Ngân hàng 2025" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "vcb-q3" })).toBeNull();
+  });
+
+  it("opens a folded project when one of its reports is opened", () => {
+    localStorage.setItem("sourcelens-closed-projects", JSON.stringify(["p2"]));
+    const { rerender } = render(<Sidebar open reports={reports} selected={null} projects={projects} actions={null} onOpen={vi.fn()} onClose={vi.fn()} onHome={vi.fn()} onNew={vi.fn()} theme="system" onTheme={vi.fn()} sound={false} onSound={vi.fn()} />);
+    // Folded, the button also shows the report count ("Ngân hàng 2025 1").
+    expect(screen.getByRole("button", { name: /^Ngân hàng 2025/ }).getAttribute("aria-expanded")).toBe("false");
+    rerender(<Sidebar open reports={reports} selected={reports[0]} projects={projects} actions={null} onOpen={vi.fn()} onClose={vi.fn()} onHome={vi.fn()} onNew={vi.fn()} theme="system" onTheme={vi.fn()} sound={false} onSound={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Ngân hàng 2025" }).getAttribute("aria-expanded")).toBe("true");
+    expect(JSON.parse(localStorage.getItem("sourcelens-closed-projects"))).toEqual([]);
+  });
+
+  it("closes the new-project field, instead of crashing, when the person signs out with it open", () => {
+    const props = { open: true, reports, selected: null, projects, onOpen: vi.fn(), onClose: vi.fn(), onHome: vi.fn(), onNew: vi.fn(), theme: "system", onTheme: vi.fn(), sound: false, onSound: vi.fn() };
+    const actions = { renameReport: vi.fn(), deleteReport: vi.fn(), uploadTo: vi.fn(), renameProject: vi.fn(), deleteProject: vi.fn(), createProject: vi.fn() };
+    const { rerender } = render(<Sidebar {...props} actions={actions} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dự án mới" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Tên dự án mới" }), { target: { value: "Đang gõ" } });
+    rerender(<Sidebar {...props} actions={null} />);
+    expect(screen.queryByRole("textbox", { name: "Tên dự án mới" })).toBeNull();
+    rerender(<Sidebar {...props} actions={actions} />);
+    expect(screen.queryByRole("textbox", { name: "Tên dự án mới" })).toBeNull();
   });
 
   it("is one plain list where the server keeps no projects", () => {

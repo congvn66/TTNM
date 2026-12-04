@@ -639,7 +639,7 @@ body:has(.rd-app) { background: #f6f6f3; }
 .rd-side-row-actions .rd-icon-button:hover, .rd-side-row-menu .rd-icon-button:hover, .rd-side-row-menu .rd-icon-button[aria-expanded="true"] { background: var(--rd-subtle); color: var(--rd-ink); }
 .rd-side-row:hover > .rd-side-row-actions, .rd-side-row:hover > .rd-side-row-menu,
 .rd-side-row:focus-within > .rd-side-row-actions, .rd-side-row:focus-within > .rd-side-row-menu,
-.rd-side-row-menu:has([aria-expanded="true"]) { opacity: 1; }
+.rd-side-row-menu:has([aria-expanded="true"]), .rd-side-row-actions:has([aria-expanded="true"]) { opacity: 1; }
 .rd-side-group-head .rd-side-row-actions .rd-side-row-menu { position: static; opacity: 1; }
 .rd-side-group + .rd-side-group { margin-top: 2px; }
 .rd-side-group-toggle { gap: 6px; color: var(--rd-ink); font-weight: 600; }

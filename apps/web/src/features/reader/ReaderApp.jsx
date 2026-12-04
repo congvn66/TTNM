@@ -72,7 +72,8 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const [renaming, setRenaming] = useState(null);
   const [renamingProject, setRenamingProject] = useState(null);
   const [confirm, setConfirm] = useState(null);
-  // The project the next file goes into, set by the upload button on a project in the sidebar.
+  // The project the file being picked goes into: set by pickFile right before the picker opens and
+  // read only by that picker's change event.
   const uploadProject = useRef(null);
   // The calculation input under the pointer or keyboard focus, outlined on the page.
   const [peekKey, setPeekKey] = useState(null);
@@ -209,9 +210,9 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   }, [conversation.pending.length]);
 
   // The page in view stays while a file goes up; a toast says where it goes, and the new report opens when it is in.
-  const upload = useCallback(async (file) => {
-    const project = uploadProject.current;
-    uploadProject.current = null;
+  // `project` (from a project's upload button in the sidebar) puts the report there; every other
+  // way in (the main button, a drop, the sample) leaves it to reports.uploadTarget.
+  const upload = useCallback(async (file, project = null) => {
     if (!file) return;
     unlockSound();
     const target = project ? { many: true, title: project.name } : reports.uploadTarget;
@@ -236,6 +237,14 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
       toast({ kind: "error", text: "Không mở được báo cáo mẫu." });
     }
   }, [upload, toast]);
+
+  // Every way to open the file picker comes through here, for the main upload button (project =
+  // null) or a project's own button. Setting the project each time keeps a pick cancelled on a
+  // project from sending the next file, picked with the main button, into that project.
+  const pickFile = useCallback((project = null) => {
+    uploadProject.current = project;
+    uploadRef.current?.click();
+  }, []);
 
   const ask = useCallback(async (text) => {
     if (!text.trim() || !selected) return;
@@ -281,7 +290,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     params.delete("upload");
     window.history.replaceState({}, "", `${window.location.pathname}${params.toString() ? `?${params}` : ""}`);
     reports.select(null);
-    if (navigator.userActivation?.isActive !== false) window.setTimeout(() => uploadRef.current?.click(), 0);
+    if (navigator.userActivation?.isActive !== false) window.setTimeout(() => pickFile(), 0);
   }, [reports.loading]);
 
   useEffect(() => {
@@ -332,7 +341,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const sidebarActions = {
     renameReport: setRenaming,
     deleteReport: confirmDelete,
-    uploadTo: (project) => { uploadProject.current = project; uploadRef.current?.click(); },
+    uploadTo: (project) => pickFile(project),
     renameProject: setRenamingProject,
     deleteProject: confirmDeleteProject,
     createProject: account ? (name) => projects.create(name).then((project) => { toast({ text: `Đã tạo dự án ${project.name}` }); return project; }) : null,
@@ -443,12 +452,12 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     onSaved={onEvidenceSaved} onConflict={() => setRevision((value) => value + 1)} />;
   return <div className={`rd-app${sidebarOpen ? " side-open" : ""}`}>
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
-    <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => uploadRef.current?.click()}
+    <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => pickFile()}
       projects={projects.available ? projects.projects : null} actions={user ? sidebarActions : null}
       user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} />
-    <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { upload(event.target.files?.[0]); event.target.value = ""; }} />
+    <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { const project = uploadProject.current; uploadProject.current = null; upload(event.target.files?.[0], project); event.target.value = ""; }} />
     {!selected
       ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} account={account} onSignIn={openSignIn} />
       : <div className="rd-main"><main className="rd-work" id="main-content">
@@ -477,7 +486,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
         </aside>
       </main></div>}
     <DataPanel open={dataOpen} data={evidence.data} loading={evidence.loading} basePath={selected ? `/api/v1/sessions/${selected.sessionId}/documents/${selected.id}` : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => setRevision((value) => value + 1)} />
-    {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
+    {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" maxLength={120} initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
     {renaming && <RenameDialog report={renaming} onClose={() => setRenaming(null)} onSave={async (report, name) => { await reports.rename(report, name); toast({ text: "Đã đổi tên" }); }} />}
     <ConfirmDialog dialog={confirm} onClose={() => setConfirm(null)} />
     <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />

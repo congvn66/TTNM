@@ -88,6 +88,7 @@ MESSAGES = {
     "LIBRARY_REQUIRES_POSTGRES": "Tính năng này chưa bật.",
     "PROJECT_NOT_FOUND": "Không tìm thấy dự án.",
     "PROJECT_NAME_CONFLICT": "Tên dự án đã tồn tại.",
+    "PROJECT_DEFAULT_RENAME": "Không đổi tên được dự án mặc định.",
     "PROJECT_NOT_EMPTY": "Dự án còn báo cáo. Chuyển hoặc xóa các báo cáo trước.",
     "PROJECT_DOCUMENT_NOT_FOUND": "Báo cáo không nằm trong dự án này.",
     "PROJECT_DOCUMENT_REVISION_CONFLICT": "Báo cáo vừa được thay đổi. Tải lại trang.",
