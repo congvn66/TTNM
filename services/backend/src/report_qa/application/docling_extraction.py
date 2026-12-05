@@ -7,7 +7,11 @@ indexed during upload but never passed to DePlot here.
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import re
+import threading
+import time
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -32,13 +36,28 @@ from report_qa.application.numeric_extraction import (
 
 # The reading's rules: an artifact records the version that made it. 2: scanned pages decided per page,
 # codes and numbered labels are not values, OCR misreads are unsure, tables continued across pages.
+_log = logging.getLogger(__name__)
+
 EXTRACTOR_VERSION = "docling-2"
 # Headings and running text around the page are not values: "1. Phạm vi", "BÁO CÁO 6 THÁNG".
 _NOT_VALUE_TEXT = {"page_header", "page_footer", "caption", "section_header", "title"}
 
 
-@lru_cache(maxsize=1)
+_CONVERTER_LOCK = threading.Lock()
+
+
 def _converter():
+    """The one shared Docling converter.
+
+    Behind a lock, so an upload that arrives while the warm-up is still loading
+    the models waits for that converter instead of building and loading a second one.
+    """
+    with _CONVERTER_LOCK:
+        return _build_converter()
+
+
+@lru_cache(maxsize=1)
+def _build_converter():
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
     from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -48,6 +67,40 @@ def _converter():
     return DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
     )
+
+
+def warm_up() -> bool:
+    """Load Docling's layout and table models now, so the first upload does not wait for them.
+
+    The first reading after a start used to spend 4-7 s loading models
+    (docs/HANDOUT/speed-audit-2026-12.md). Run this in a background thread.
+    Returns False when Docling cannot load (package or models missing): the
+    first upload then loads or fails exactly as before.
+    """
+    try:
+        from docling.datamodel.base_models import InputFormat
+
+        start = time.perf_counter()
+        _converter().initialize_pipeline(InputFormat.PDF)
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never stop the process
+        _log.warning("Docling warm-up failed; the first upload will load the models: %s", exc)
+        return False
+    _log.info("Docling models loaded in %.1f s", time.perf_counter() - start)
+    return True
+
+
+def warm_up_in_background() -> threading.Thread | None:
+    """Start warm_up in a daemon thread when this process reads PDFs with Docling.
+
+    Off when PDF_EXTRACTION_BACKEND is not docling, and when REPORT_QA_WARM_MODELS=0 (the tests).
+    """
+    if os.getenv("PDF_EXTRACTION_BACKEND", "docling").strip().lower() != "docling":
+        return None
+    if os.getenv("REPORT_QA_WARM_MODELS", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    thread = threading.Thread(target=warm_up, name="docling-warm-up", daemon=True)
+    thread.start()
+    return thread
 
 
 @lru_cache(maxsize=1)

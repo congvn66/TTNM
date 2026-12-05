@@ -32,6 +32,7 @@ from report_qa.api.main import (
     save_session,
 )
 from report_qa.api.user_messages import MESSAGES
+from report_qa.application.docling_extraction import warm_up_in_background
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
 from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository
@@ -199,6 +200,11 @@ def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, st
         return
 
 
+def _does_housekeeping(kinds: list[str] | None) -> bool:
+    """Every worker cleans up unless it only answers questions."""
+    return not kinds or any(kind != "answer_question" for kind in kinds)
+
+
 def run(
     *,
     poll_seconds: float = 1.0,
@@ -222,6 +228,9 @@ def run(
         kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()] or None
     advertised_kinds = kinds or ["extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object", "prefetch_chart"]
     reconnect_delay = max(1.0, poll_seconds)
+    # Removing expired guests and upload attempts is done by the worker that reads, not by an
+    # answers-only worker next to it, so it does not run twice.
+    housekeeping = not once and _does_housekeeping(kinds)
     next_cleanup = 0.0
     next_upload_cleanup = 0.0
     next_worker_heartbeat = 0.0
@@ -233,10 +242,10 @@ def run(
             except (psycopg.OperationalError, psycopg.InterfaceError):
                 logger.warning("worker capability heartbeat unavailable worker_id=%s", worker_id)
         # On a clock, not only when idle: a busy worker must still remove expired guests.
-        if not once and time.monotonic() >= next_cleanup:
+        if housekeeping and time.monotonic() >= next_cleanup:
             next_cleanup = time.monotonic() + CLEANUP_EVERY_SECONDS
             _clean_expired_guests()
-        if not once and time.monotonic() >= next_upload_cleanup:
+        if housekeeping and time.monotonic() >= next_upload_cleanup:
             next_upload_cleanup = time.monotonic() + 300
             try:
                 count = cleanup_upload_objects(PostgresUploadRepository(settings.database_url))
@@ -357,6 +366,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
     poll_seconds = max(0.1, args.poll_seconds)
     configured_kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()]
+    # Load Docling's models once, before the lanes start, unless this worker only answers.
+    if not args.once and _reads_pdfs(os.getenv("SOURCELENS_WORKER_KINDS", "")):
+        warm_up_in_background()
     if args.once or configured_kinds:
         run(poll_seconds=poll_seconds, once=args.once)
         return
@@ -387,6 +399,12 @@ def main() -> None:
             "prefetch_chart",
         ],
     )
+
+
+def _reads_pdfs(kinds: str) -> bool:
+    """Whether a worker with these SOURCELENS_WORKER_KINDS reads PDFs; unset means every kind."""
+    names = {item.strip() for item in kinds.split(",") if item.strip()}
+    return not names or "extract_document" in names
 
 
 if __name__ == "__main__":
