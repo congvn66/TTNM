@@ -1,5 +1,15 @@
 # Luong xu ly va ranh gioi giao dich
 
+## Cập nhật lưu trữ hiện hành (05/12/2026)
+
+Các mục upload/extraction cũ bên dưới mô tả lịch sử phát triển; quy tắc hiện hành là:
+
+- File gốc và artifact đọc đầy đủ nằm trong R2. PostgreSQL giữ metadata, version/hash, locator vùng nguồn, evidence có cấu trúc và lịch sử câu trả lời.
+- Migration `0019_remove_source_text_payload` bỏ `source_regions.extracted_text`. Nội dung đầy đủ của paragraph/page được đọc từ artifact R2; các `raw_text` thuộc từng evidence và citation snapshot vẫn được giữ để kiểm tra câu trả lời/lịch sử sửa.
+- Worker ghi artifact tại key cuối trong R2 trước khi PostgreSQL publish trạng thái `ready`. Không có bản upload thứ hai sau khi DB commit. Nếu DB commit lỗi, object có thể mồ côi và phải được đối soát/cleanup riêng.
+- Khi dùng R2, `runtime/uploads` và `runtime/extracted` là cache cục bộ có thể tạo lại; không phải persistence hoặc cache dùng chung giữa worker/API instance.
+- File migration trong repository không chứng minh DB Supabase đã chạy migration. Kiểm tra Alembic revision trên đúng môi trường trước khi deploy.
+
 ## 1. Nap tai lieu
 
 1. API xac thuc owner, validate ten/MIME/magic byte/kich thuoc/page limit so bo.
@@ -204,6 +214,44 @@ Migration `0008_drop_legacy_evidence_checks` bỏ hai constraint baseline còn s
 value-shape từ migration 0007 vẫn giữ hiệu lực. Migration 0008 dùng forward fix;
 downgrade không khôi phục các constraint baseline không tương thích.
 
+## 17. Cập nhật audit luồng và hiệu năng ngày 05-12-2026
+
+PostgreSQL là nguồn sự thật khi `PERSISTENCE_BACKEND=postgres`. Nếu database
+không tìm thấy chat/tài liệu trong phạm vi owner thì API trả 404 và loại bỏ
+snapshot RAM cũ của chat đó. Lỗi kết nối PostgreSQL trả `DATABASE_UNAVAILABLE`
+với HTTP 503; API không đọc bản snapshot cache để giả lập thành công.
+
+Đọc PDF qua `/file`, các trang `/source` và cửa sổ `/sheets/{sheet}/range` chỉ
+truy vấn metadata của đúng chat và tài liệu, gồm owner, storage key, content
+type và version. Luồng nhảy tới citation native đã lưu cũng truy vấn source
+region trực tiếp; chỉ fallback sang toàn bộ chat history khi locator chưa có
+trong base artifact hoặc bảng source regions. Các màn hình cần cả lịch sử vẫn dùng
+`load_session`; thao tác dựng session gom revision câu trả lời bằng một truy vấn,
+gom evidence theo chat bằng một truy vấn và gom chart của các version bằng tối đa
+hai truy vấn. Đây là giảm N+1 trong code; chưa có số p50/p95 mới từ Supabase để
+khẳng định thời gian phản hồi thực tế đã đạt mục tiêu.
+
+Worker mặc định được supervisor khởi chạy thành hai process độc lập: lane trả
+lời và lane tài liệu. Nếu heartbeat phát hiện job bị hủy, process sở hữu job đó
+mới thoát bằng mã 75; supervisor khởi động lại lane bị thoát. Hủy tác vụ dài
+không còn gọi `os._exit` trong process đang chứa lane còn lại. Dừng supervisor
+đặt stop event, chờ process thoát tối đa 15 giây rồi mới terminate. Job chỉ được
+quảng bá/nhận khi dispatcher có handler; các kind chưa triển khai như
+`purge_resource` và `recalculate_answer` không được quảng bá như thể đã chạy được.
+Kiểm thử hiện xác minh topology và danh sách kind bằng process giả; cần smoke test
+khởi động supervisor thật trên Windows/Linux trước khi nghiệm thu vận hành.
+
+Đọc XLSX dùng row/column của iterator để tạo địa chỉ ô, nên ô trống trong
+read-only workbook không cần thuộc tính `coordinate`. Fixture kiểm tra ô rỗng,
+ô gộp, số 0, công thức thiếu cached value và ngày tháng. Giới hạn số trang PDF
+được lấy từ một hằng số tại adapter định dạng; khi vượt ngưỡng API trả 413 với
+thông báo có số trang tối đa, không biến lỗi định dạng thành 500.
+
+Trên browser, cache câu hỏi gửi dở/thất bại dùng key có account scope; response
+trễ sau khi đổi danh tính bị bỏ. Khi tải danh sách session rỗng, GET vẫn chỉ đọc;
+session mặc định chỉ được tạo trong thao tác upload nếu chưa có project/session
+đích.
+
 ## 16. Upload trực tiếp từ trình duyệt lên R2
 
 Đây là flow opt-in; migration `0015_upload_intents` phải apply trước khi chạy
@@ -289,7 +337,12 @@ người dùng. Đây là khoảng làm mới giao diện, không phải chính 
 Sau mutation thành công, UI invalidate nhóm query liên quan rồi tải snapshot
 mới từ API. Logout/401 dọn QueryClient; response từ lần tải/account cũ bị loại
 bỏ bằng account/sequence guard. Lỗi mạng khi force refresh không được trình bày
-như mutation thành công. PDF, signed URL, prompt, câu hỏi và dữ liệu evidence
-chưa được lưu vào browser cache này. Không có IndexedDB/service worker/offline
-cache; PDF authenticated response vẫn theo HTTP policy hiện có. Cache phải
-được coi là tăng tốc và có thể mất khi reload, không phải nguồn dữ liệu chuẩn.
+như mutation thành công. PDF dùng cache ArrayBuffer riêng trong RAM tab, tối đa
+4 tệp/tổng 48 MiB và TTL 60 giây; bản sao được chuyển cho mỗi worker PDF.js.
+Identity change/document deletion xóa cache, kể cả event từ tab khác; response
+của identity cũ không được ghi lại. Source page và Excel range có key theo
+version/representation. Chat snapshot tách account được hiển thị ngay khi mở
+lại và refresh ở nền. Không có IndexedDB/service worker/offline cache; response
+authenticated vẫn theo HTTP policy hiện có. Cache có thể mất khi reload và
+không phải nguồn dữ liệu chuẩn. Chi tiết pool, cache và số đo live tại
+[báo cáo reader](PLAN/23-reader-latency-and-multi-format-fixes.md).
