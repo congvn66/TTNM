@@ -17,7 +17,7 @@ Tài liệu này mô tả ranh giới dữ liệu theo code hiện tại. Postgr
 
 ### Nội dung nào bị loại khỏi PostgreSQL
 
-Migration `0019_remove_source_text_payload` xóa cột `source_regions.extracted_text`. Migration `0020_evidence_text_refs` bỏ `extracted_evidences.raw_text`, xóa payload khỏi JSON metadata của ô XLSX, và xóa giá trị nguồn đã chép trong các revision `initialize`. Nội dung vùng/cell được lấy từ artifact hoặc file gốc trên R2 theo locator và phiên bản.
+Migration `0019_remove_source_text_payload` xóa cột `source_regions.extracted_text`. Migration `0020_evidence_text_references` bỏ `extracted_evidences.raw_text`, xóa payload khỏi JSON metadata của ô XLSX, và xóa giá trị nguồn đã chép trong các revision `initialize`. Migration `0021_compact_chart_read_cache` bỏ cột cache raw/parsed trùng, bỏ snapshot chart trong `extraction_runs.config` chỉ khi đã có chart record giống hệt trong cache; raw model output còn nằm đúng một lần trong chart record để hỗ trợ audit/retry.
 
 Giá trị số đã đọc, chỉnh sửa do người dùng tạo, câu hỏi/câu trả lời và revision do người dùng thay đổi vẫn được lưu trong PostgreSQL. Đây là dữ liệu cần cho tính toán và lịch sử nghiệp vụ. Citation trong answer result, assessment và response idempotency chỉ lưu ID/locator; quote, text, giá trị cell và công thức được resolve theo yêu cầu từ R2. Câu trả lời đã gửi vẫn là bản ghi hội thoại bất biến.
 
@@ -78,7 +78,7 @@ Hiện code có cache theo đường dẫn runtime. TTL, giới hạn tổng dun
 
 ## Migrations và triển khai
 
-Branch có migrations 0017–0020. 0018 tạo representation/binding/rendition, 0019 bỏ toàn văn `source_regions.extracted_text`, 0020 chuyển evidence text sang source reference và dọn payload cell/citation XLSX. Trước khi apply 0020 trên DB thật, chạy preflight read-only để kiểm tra từng text evidence có mặt khớp trong artifact R2 theo SHA-256. Trạng thái schema Supabase/RDS phải đọc bằng Alembic; file migration trong repo không chứng minh schema đã cập nhật trên môi trường thật.
+Branch có migrations 0017–0021. Trước khi apply 0019–0020 trên DB thật, chạy preflight read-only trên schema hiện tại để kiểm tra text evidence và source region khớp artifact R2, đồng thời đối chiếu payload cell XLSX cũ với workbook gốc trên R2 theo SHA-256. Migration 0021 chỉ bỏ chart snapshot trong extraction config khi có bản cache giống hệt; snapshot khác được giữ làm lịch sử. Trạng thái schema Supabase/RDS phải đọc bằng Alembic; file migration trong repo không chứng minh schema đã cập nhật trên môi trường thật.
 
 Chạy migration bằng lệnh dự án từ `services/backend` sau khi cấu hình `DATABASE_URL` đúng DB và xác nhận backup; xem `scripts/migrate.ps1` hoặc `scripts/migrate.sh`. Không dùng chuỗi `DATABASE_URL` từ log để chẩn đoán và không commit credentials.
 
@@ -98,7 +98,7 @@ $env:STORAGE_BACKEND = "r2"
 python scripts/preflight_evidence_text_migration.py
 ```
 
-Script chỉ đọc PostgreSQL và R2, tải artifact vào thư mục tạm rồi xóa sau khi chạy. Nó kiểm tra evidence key, nội dung text khớp, SHA-256 và metadata kích thước object; lỗi sẽ dừng và không sửa dữ liệu. Chỉ chạy `alembic upgrade head` khi preflight báo `PREFLIGHT OK`.
+Script chỉ đọc PostgreSQL và R2; artifact JSON và các workbook cần đối chiếu được tải vào thư mục tạm rồi xóa sau khi chạy. Nó kiểm tra locator, nội dung text khớp, payload XLSX đã lưu, SHA-256 và metadata kích thước object; lỗi sẽ dừng và không sửa dữ liệu. Chỉ chạy `alembic upgrade head` khi preflight báo `PREFLIGHT OK`.
 
 Nếu môi trường không dùng `uv`, chạy cùng lệnh `alembic` trong virtualenv đã cài dependencies. Kiểm tra `current` bằng `head` sau triển khai. Không rollback 0019 để khôi phục nội dung đã xóa; dùng bản backup trước migration nếu cần khôi phục.
 

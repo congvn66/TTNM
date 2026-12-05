@@ -1,6 +1,6 @@
 # Bo tai lieu thiet ke - Report QA co provenance va correction
 
-> Bộ plan chi tiết: [19 — Migration](PLAN/19-multi-format-migration-plan.md), [20 — Multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [21 — UI refining](PLAN/21-multi-format-ui-refining-plan.md). Branch có migrations 0017–0020; phải xác minh/apply các revision còn thiếu trên từng PostgreSQL mục tiêu. Báo cáo trước và giới hạn còn lại tại [báo cáo 23](PLAN/23-reader-latency-and-multi-format-fixes.md).
+> Bộ plan chi tiết: [19 — Migration](PLAN/19-multi-format-migration-plan.md), [20 — Multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [21 — UI refining](PLAN/21-multi-format-ui-refining-plan.md). Branch có migrations 0017–0021; phải xác minh/apply các revision còn thiếu trên từng PostgreSQL mục tiêu. Báo cáo trước và giới hạn còn lại tại [báo cáo 23](PLAN/23-reader-latency-and-multi-format-fixes.md).
 
 > Mở rộng ngày 04/12/2026: PDF, Markdown, DOCX, XLSX. Xem [thiết kế đa định dạng](multi-format-design.md) và [Plan 18](PLAN/18-multi-format-implementation-plan.md). Các thống kê test bên dưới là baseline lịch sử; báo cáo 23 ghi lượt kiểm tra mới.
 
@@ -47,7 +47,7 @@ Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh
 
 | Tai lieu | Noi dung |
 |---|---|
-| [data-model.md](data-model.md) | ERD, baseline qua migration 0015, representation/binding/rendition 0018, loại bỏ toàn văn source region khỏi PostgreSQL ở 0019 |
+| [data-model.md](data-model.md) | ERD, baseline qua migration 0015, representation/binding/rendition 0018, loại bỏ payload nguồn trùng và chuẩn hóa chart cache ở 0019–0021 |
 | [storage-and-data-runtime.md](storage-and-data-runtime.md) | Ranh giới lưu trữ hiện tại giữa PostgreSQL, R2 và cache runtime; publication, deletion và phần còn thiếu |
 | [cloudflare-r2-setup.md](cloudflare-r2-setup.md) | Setup bucket, scoped token, runtime environment va readiness probe R2 |
 | [postgres-revision-graph.md](postgres-revision-graph.md) | Transaction graph, cutover contract va capability matrix cho PostgreSQL/OCR/chart |

@@ -469,9 +469,8 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         chart_region_key: str,
         reader_version: int,
         chart_record: dict[str, Any],
-        parsed_table: dict[str, Any] | None = None,
     ) -> None:
-        """Store every chart attempt, including raw output and failed verification."""
+        """Store the canonical chart-reader record, including failed verification."""
         status = str(chart_record.get("status") or "failed")
         if status not in {"processing", "completed", "not_readable", "failed"}:
             status = "failed"
@@ -497,11 +496,10 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             self._execute(
                 """INSERT INTO chart_read_cache
                        (owner_id,chat_id,document_version_id,chart_region_key,reader_version,status,
-                        visual_check_status,raw_output,parsed_table,chart_record,error_code)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s)
+                        visual_check_status,chart_record,error_code)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
                    ON CONFLICT (chat_id,document_version_id,chart_region_key,reader_version)
                    DO UPDATE SET status=EXCLUDED.status,visual_check_status=EXCLUDED.visual_check_status,
-                                 raw_output=EXCLUDED.raw_output,parsed_table=EXCLUDED.parsed_table,
                                  chart_record=EXCLUDED.chart_record,error_code=EXCLUDED.error_code,
                                  updated_at=now()""",
                 (
@@ -512,8 +510,6 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                     reader_version,
                     status,
                     visual_status,
-                    str(chart_record.get("raw_output") or ""),
-                    self._json(parsed_table) if parsed_table is not None else None,
                     self._json(chart_record),
                     str(visual_error or chart_record.get("error_code") or "")[:120] or None,
                 ),
@@ -1234,7 +1230,6 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         document_version_id: UUID,
         evidence_batch: dict[str, Any],
         question_plan_id: str,
-        chart_record: dict[str, Any] | None = None,
     ) -> dict[str, UUID]:
         """Persist chart evidence as an immutable, chat-visible extraction run.
 
@@ -1339,7 +1334,7 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                         self._json(trigger),
                         input_sha256,
                         self._json({"reader": "vector_or_deplot", "question_plan_id": question_plan_id}),
-                        self._json({"scope": scope, "question_plan_id": question_plan_id, **({"chart_record": chart_record} if chart_record else {})}),
+                        self._json({"scope": scope, "question_plan_id": question_plan_id}),
                     ),
                 )
                 for item in evidences:

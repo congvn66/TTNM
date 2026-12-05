@@ -34,7 +34,7 @@ from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart
 from report_qa.api.ai_provider import chart_reader_backend
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
-from report_qa.application.deplot_reading import DeplotChartReader, parse_table
+from report_qa.application.deplot_reading import DeplotChartReader
 from report_qa.application.file_formats import FileFormatError, MAX_DOCUMENT_BYTES, MAX_PDF_PAGES, inspect_document, verify_declared_format
 from report_qa.application.native_document import build_native_representation, read_xlsx_range
 from report_qa.application.native_answer import answer_native_document
@@ -2143,20 +2143,12 @@ def _persist_chart_read(session: dict[str, Any], document: dict[str, Any], resul
     batch = result["evidence_batch"]
     try:
         record = {**result, "reader_version": CHART_READER_VERSION, "chart_region_key": region_key, "created_at": utc_now()}
-        parsed = None
-        if result.get("raw_output"):
-            try:
-                title, rows = parse_table(str(result["raw_output"]))
-                parsed = {"title": title, "rows": [{"category": row[0], "series": row[1], "raw_value": row[2], "value": row[3]} for row in rows]}
-            except ValueError:
-                pass
         store.persist_chart_cache(
             chat_id=UUID(session["id"]),
             document_version_id=UUID(str(document.get("version_id") or document["id"])),
             chart_region_key=region_key,
             reader_version=CHART_READER_VERSION,
             chart_record=record,
-            parsed_table=parsed,
         )
         if batch.get("evidences") and not result.get("visual_check_error"):
             store.persist_on_demand_chart(
@@ -2164,7 +2156,6 @@ def _persist_chart_read(session: dict[str, Any], document: dict[str, Any], resul
                 document_version_id=UUID(str(document.get("version_id") or document["id"])),
                 evidence_batch=batch,
                 question_plan_id=str(batch["trigger"]["question_plan_id"]),
-                chart_record=record,
             )
             document["evidence_state"] = store.load_evidence_state(session["id"], document["id"])
     except Exception as exc:

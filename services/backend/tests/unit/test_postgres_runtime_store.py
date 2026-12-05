@@ -336,13 +336,33 @@ def test_chart_run_is_completed_only_after_its_values_are_inserted(monkeypatch):
         for key in ("a", "b")
     ]
     store.persist_on_demand_chart(
-        chat_id=chat, document_version_id=version, question_plan_id="q", chart_record={"chart_region_key": "page-1-picture-0"},
+        chat_id=chat, document_version_id=version, question_plan_id="q",
         evidence_batch={"schema_version": 2, "document_version_id": str(version), "extraction_run_id": str(run), "scope": "on_demand_chart", "trigger": {"question_plan_id": "q", "chart_region_keys": ["page-1-picture-0"]}, "evidences": evidences},
     )
     statements = [sql for sql, _ in calls]
     completed = next(i for i, sql in enumerate(statements) if sql.startswith("UPDATE extraction_runs SET status='completed'"))
     assert max(i for i, sql in enumerate(statements) if sql.startswith(("INSERT INTO source_regions", "INSERT INTO extracted_evidences"))) < completed
     assert [params[2] for sql, params in calls if sql.startswith("INSERT INTO source_regions")] == ["a", "b"]
+    run_insert = next(params for sql, params in calls if sql.startswith("INSERT INTO extraction_runs"))
+    assert json.loads(run_insert[-1]) == {"scope": "on_demand_chart", "question_plan_id": "q"}
+
+
+def test_chart_cache_persists_one_canonical_record_without_derived_columns(monkeypatch):
+    store = PostgresRuntimeStore("postgresql://unused", uuid4())
+    execute = _Recorder([("SELECT 1", [{"?column?": 1}])])
+    monkeypatch.setattr(store, "_execute", execute)
+    monkeypatch.setattr(store, "transaction", lambda: nullcontext())
+
+    store.persist_chart_cache(
+        chat_id=uuid4(), document_version_id=uuid4(), chart_region_key="chart-1",
+        reader_version=2, chart_record={"raw_output": "Q1 | 10", "status": "completed"},
+    )
+
+    insert = execute.statements("INSERT INTO chart_read_cache")[0]
+    assert "raw_output" not in insert[0]
+    assert "parsed_table" not in insert[0]
+    assert json.loads(insert[1][-2]) == {"raw_output": "Q1 | 10", "status": "completed"}
+    assert len(insert[1]) == 9
 
 
 def test_a_chart_point_already_in_the_chat_is_reused_not_stored_twice(monkeypatch):
