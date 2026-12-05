@@ -45,4 +45,31 @@ describe("useReports upload into a project", () => {
     expect(request.mock.calls.some(([path, options]) => path === "/api/v1/projects/p9/documents" && options?.method === "POST")).toBe(true);
     expect(result.current.reports.find((report) => report.id === "d9")?.projectId).toBe("p9");
   });
+
+  it("keeps GET sessions read-only and creates the default session only when upload needs it", async () => {
+    let sessions = [];
+    request.mockImplementation(async (path, options = {}) => {
+      if (path === "/api/v1/sessions" && options.method === "POST") {
+        const session = { id: "created-on-upload", title: "Báo cáo của tôi", documents: [] };
+        sessions = [session];
+        return { session };
+      }
+      if (path === "/api/v1/sessions") return { sessions };
+      if (path === "/api/v1/projects") return { projects: [] };
+      if (path === "/api/v1/sessions/created-on-upload/documents") {
+        const document = { id: "uploaded", file_name: "new.pdf", extraction_status: "queued" };
+        sessions = [{ ...sessions[0], documents: [document] }];
+        return { session_id: "created-on-upload", document };
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+    const { result } = renderHook(() => useReports({ user: { id: "u-empty" } }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(request.mock.calls.filter(([path, options]) => path === "/api/v1/sessions" && options?.method === "POST")).toHaveLength(0);
+
+    await act(async () => { await result.current.upload(new File(["%PDF"], "new.pdf", { type: "application/pdf" })); });
+
+    expect(request.mock.calls.filter(([path, options]) => path === "/api/v1/sessions" && options?.method === "POST")).toHaveLength(1);
+    expect(request.mock.calls.some(([path]) => path === "/api/v1/sessions/created-on-upload/documents")).toBe(true);
+  });
 });

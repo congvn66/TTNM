@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { API } from "../../shared/api/client.js";
+import { loadDocumentBytes } from "./documentBytes.js";
 import { cellBands, clampBox, quoteBoxes, textRunBoxes } from "./pdfHighlight.js";
 import { FormulaLine, InputTag, partColor, partInk, peekProps } from "./Calc.jsx";
 import { readableFormula } from "./formulaView.js";
@@ -37,8 +37,22 @@ function showRaw(focus) {
 
 function Thumb({ pdf, number, active, marked, onOpen }) {
   const canvasRef = useRef(null);
+  const buttonRef = useRef(null);
+  const [visible, setVisible] = useState(false);
   useEffect(() => {
+    const node = buttonRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") { setVisible(true); return undefined; }
+    setVisible(false);
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) { setVisible(true); observer.disconnect(); }
+    }, { root: node.closest(".rd-rail"), rootMargin: "160px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [pdf, number]);
+  useEffect(() => {
+    if (!visible) return undefined;
     let cancelled = false;
+    let renderTask;
     pdf.getPage(number).then((page) => {
       if (cancelled || !canvasRef.current) return;
       const base = page.getViewport({ scale: 1 });
@@ -46,11 +60,12 @@ function Thumb({ pdf, number, active, marked, onOpen }) {
       const canvas = canvasRef.current;
       canvas.width = Math.floor(viewport.width);
       canvas.height = Math.floor(viewport.height);
-      page.render({ canvasContext: canvas.getContext("2d"), viewport });
+      renderTask = page.render({ canvasContext: canvas.getContext("2d"), viewport });
+      renderTask.promise.catch(() => {});
     }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [pdf, number]);
-  return <button type="button" className={`rd-thumb${active ? " active" : ""}`} onClick={() => onOpen(number)} aria-label={`Trang ${number}`} aria-current={active ? "page" : undefined}>
+    return () => { cancelled = true; renderTask?.cancel(); };
+  }, [pdf, number, visible]);
+  return <button ref={buttonRef} type="button" className={`rd-thumb${active ? " active" : ""}`} onClick={() => onOpen(number)} aria-label={`Trang ${number}`} aria-current={active ? "page" : undefined}>
     <canvas ref={canvasRef} aria-hidden="true" />
     <span>{number}{marked && <i title="Có số trong câu trả lời" aria-label="có số trong câu trả lời" />}</span>
   </button>;
@@ -307,15 +322,15 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
   useEffect(() => {
     let disposed = false;
     let task;
+    const controller = new AbortController();
     activePdfRef.current = null;
     setPdf(null); setPage(1); setError(""); setItems([]); setSize(null); setScale(null); autoFit.current = true;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
     if (!report) return undefined;
-    const url = new URL(report.file_url || `/api/v1/sessions/${report.sessionId}/documents/${report.id}/file`, API).toString();
-    import("pdfjs-dist").then((pdfjs) => {
+    Promise.all([import("pdfjs-dist"), loadDocumentBytes(report, { signal: controller.signal })]).then(([pdfjs, data]) => {
       if (disposed) return null;
       pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-      task = pdfjs.getDocument({ url, withCredentials: true });
+      task = pdfjs.getDocument({ data });
       return task.promise;
     }).then((loaded) => {
       if (loaded && !disposed) {
@@ -326,10 +341,13 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
       .catch((reason) => { if (!disposed) setError(reason?.message || "Không mở được PDF"); });
     return () => {
       disposed = true;
+      controller.abort();
       activePdfRef.current = null;
-      task?.destroy();
+      const rendering = renderRef.current;
+      rendering?.cancel();
+      Promise.resolve(rendering?.promise).catch(() => {}).then(() => task?.destroy()).catch(() => {});
     };
-  }, [report?.id, report?.file_url]);
+  }, [report?.id, report?.version_id, report?.sha256, report?.file_url]);
 
   const fit = useCallback(async () => {
     const currentPdf = pdf;
@@ -368,15 +386,20 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
       const viewport = pdfPage.getViewport({ scale });
       const ratio = window.devicePixelRatio || 1;
       const canvas = canvasRef.current;
+      delete canvas.dataset.renderedPage;
       canvas.width = Math.floor(viewport.width * ratio);
       canvas.height = Math.floor(viewport.height * ratio);
       canvas.style.width = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
       setSize({ width: viewport.width, height: viewport.height, transform: viewport.transform, scale });
-      pdfPage.getTextContent().then((content) => { if (!cancelled) setItems(content.items.filter((item) => item.str?.trim())); }).catch(() => setItems([]));
+      pdfPage.getTextContent().then((content) => { if (!cancelled) setItems(content.items.filter((item) => item.str?.trim())); }).catch(() => { if (!cancelled) setItems([]); });
       renderRef.current?.cancel();
       renderRef.current = pdfPage.render({ canvasContext: canvas.getContext("2d"), viewport, transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0] });
-      renderRef.current.promise.catch(() => {});
+      renderRef.current.promise.then(() => {
+        if (!cancelled) canvas.dataset.renderedPage = String(page);
+      }).catch((reason) => {
+        if (!cancelled && reason?.name !== "RenderingCancelledException") setError(reason?.message || "Không vẽ được trang");
+      });
     }).catch((reason) => { if (!cancelled) setError(reason?.message || "Không vẽ được trang"); });
     return () => { cancelled = true; renderRef.current?.cancel(); };
   }, [pdf, page, scale]);

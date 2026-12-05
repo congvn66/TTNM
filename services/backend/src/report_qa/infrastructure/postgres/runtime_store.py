@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID, uuid4, uuid5
@@ -93,6 +94,15 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         with self.transaction():
             return self._load_catalog()
 
+    @staticmethod
+    def _reading_metadata(item: dict[str, Any]) -> dict[str, Any]:
+        key = item.get("artifact_storage_key")
+        return {
+            "extraction_name": Path(key).name if key else f"{item['version_id']}.json",
+            "representation_id": str(item["representation_id"]) if item.get("representation_id") else None,
+            "extraction_sha256": item.get("artifact_sha256"),
+        }
+
     def _load_catalog(self) -> dict[str, Any]:
         rows = self._execute(
             """SELECT id,project_id,title,created_at,updated_at,data_revision
@@ -120,16 +130,25 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         session_ids = [UUID(identifier) for identifier in sessions]
         document_rows = self._execute(
             """SELECT cd.chat_id, d.id AS document_id, d.created_at AS document_created_at,
+                      library.project_id AS library_project_id,
                       dv.id AS version_id,
-                      dv.file_name, dv.storage_key, dv.file_hash, dv.byte_size,
+                      dv.file_name, dv.storage_key, dv.file_hash, dv.byte_size,dv.content_type,dv.source_format,
                       dv.page_count, dv.status AS version_status,
+                      dr.id AS representation_id,dr.artifact_storage_key,dr.artifact_sha256,
                       er.status AS extraction_status, er.error_code AS extraction_error,
                       (SELECT count(*) FROM extracted_evidences ee
                         WHERE ee.extraction_run_id=er.id) AS evidence_count,
                       EXISTS (SELECT 1 FROM jobs j WHERE j.kind='extract_document' AND j.status IN ('queued','running') AND j.payload->>'document_id' = d.id::text) AS extraction_job_live
                  FROM chat_documents cd
+                 JOIN chats c ON c.id=cd.chat_id
                  JOIN document_versions dv ON dv.id=cd.document_version_id
                  JOIN documents d ON d.id=dv.document_id
+                 LEFT JOIN document_representations dr ON dr.id=dv.active_representation_id
+                 LEFT JOIN LATERAL (
+                     SELECT project_id FROM project_documents
+                      WHERE document_id=d.id AND owner_id=d.owner_id
+                      ORDER BY (project_id=c.project_id) DESC, added_at DESC LIMIT 1
+                 ) library ON TRUE
                  LEFT JOIN LATERAL (
                      SELECT status,error_code,id FROM extraction_runs
                       WHERE document_version_id=dv.id AND scope='base_document'
@@ -146,6 +165,7 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             session["documents"].append(
                 {
                     "id": str(item["document_id"]),
+                    "project_id": str(item["library_project_id"]) if item.get("library_project_id") else None,
                     "version_id": str(item["version_id"]),
                     "file_name": item["file_name"],
                     "byte_size": int(item["byte_size"]),
@@ -153,7 +173,9 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                     "status": "stored",
                     "created_at": self._iso(item["document_created_at"]),
                     "storage_name": item["storage_key"],
-                    "extraction_name": f"{item['version_id']}.json",
+                    "content_type": item["content_type"],
+                    "source_format": item["source_format"],
+                    **self._reading_metadata(item),
                     "page_count": item["page_count"],
                     "numeric_evidence_count": int(item["evidence_count"] or 0),
                 }
@@ -165,6 +187,66 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         # One connection for all of its queries: a new one per query costs ~0.4 s each to Supabase.
         with self.transaction():
             return self._load_session(chat_id, row=row)
+
+    def load_document_metadata(self, chat_id: UUID | str, document_id: UUID | str) -> dict[str, Any] | None:
+        """Load one owner-authorized document without hydrating chat history/evidence."""
+        with self.transaction():
+            rows = self._execute(
+                """SELECT d.id AS document_id, d.created_at,
+                          library.project_id AS library_project_id,
+                          dv.id AS version_id, dv.file_name, dv.storage_key,
+                          dv.content_type, dv.source_format, dv.file_hash,
+                          dv.byte_size, dv.status AS version_status, dv.page_count,
+                          dr.id AS representation_id,dr.artifact_storage_key,dr.artifact_sha256,
+                          er.id AS extraction_run_id, er.status AS extraction_status,
+                          er.error_code AS extraction_error,
+                          (SELECT count(*) FROM extracted_evidences ee WHERE ee.extraction_run_id=er.id) AS evidence_count,
+                          EXISTS (SELECT 1 FROM jobs j WHERE j.kind='extract_document'
+                                   AND j.status IN ('queued','running')
+                                   AND j.payload->>'document_id'=d.id::text) AS extraction_job_live
+                     FROM chats c
+                     JOIN chat_documents cd ON cd.chat_id=c.id
+                     JOIN document_versions dv ON dv.id=cd.document_version_id
+                     JOIN documents d ON d.id=dv.document_id AND d.owner_id=c.owner_id
+                     LEFT JOIN document_representations dr ON dr.id=dv.active_representation_id
+                     LEFT JOIN LATERAL (
+                         SELECT project_id FROM project_documents
+                          WHERE document_id=d.id AND owner_id=d.owner_id
+                          ORDER BY (project_id=c.project_id) DESC, added_at DESC LIMIT 1
+                     ) library ON TRUE
+                     LEFT JOIN LATERAL (
+                         SELECT id,status,error_code FROM extraction_runs
+                          WHERE document_version_id=dv.id AND scope='base_document'
+                          ORDER BY run_no DESC LIMIT 1
+                     ) er ON TRUE
+                    WHERE c.id=%s AND c.owner_id=%s AND c.deleted_at IS NULL
+                      AND d.id=%s AND d.deleted_at IS NULL
+                    ORDER BY dv.version_no DESC LIMIT 1""",
+                (self._uuid(chat_id), self.owner_id, self._uuid(document_id)),
+            )
+            if not rows:
+                return None
+            item = rows[0]
+            status, error = self._extraction_state(item)
+            version_id = item["version_id"]
+            return {
+                "id": str(item["document_id"]),
+                "project_id": str(item["library_project_id"]) if item.get("library_project_id") else None,
+                "version_id": str(version_id),
+                "file_name": item["file_name"],
+                "byte_size": int(item["byte_size"]),
+                "sha256": item["file_hash"],
+                "status": "stored",
+                "created_at": self._iso(item.get("created_at")),
+                "storage_name": item["storage_key"],
+                "content_type": item["content_type"],
+                "source_format": item["source_format"],
+                **self._reading_metadata(item),
+                "extraction_status": status,
+                "page_count": item["page_count"],
+                "numeric_evidence_count": int(item["evidence_count"] or 0),
+                "extraction_error": error,
+            }
 
     def _load_session(self, chat_id: UUID | str, *, row: dict[str, Any] | None = None) -> dict[str, Any] | None:
         chat_uuid = self._uuid(chat_id)
@@ -192,15 +274,24 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         document_rows = self._execute(
             """SELECT DISTINCT ON (d.id)
                         d.id AS document_id, d.title, d.created_at,
-                        dv.id AS version_id, dv.file_name, dv.storage_key,
+                        library.project_id AS library_project_id,
+                        dv.id AS version_id, dv.file_name, dv.storage_key,dv.content_type,dv.source_format,
                         dv.file_hash, dv.byte_size, dv.status AS version_status,
                         dv.page_count, er.id AS extraction_run_id,
+                        dr.id AS representation_id,dr.artifact_storage_key,dr.artifact_sha256,
                         er.status AS extraction_status, er.error_code AS extraction_error,
                         (SELECT count(*) FROM extracted_evidences ee WHERE ee.extraction_run_id=er.id) AS evidence_count,
                         EXISTS (SELECT 1 FROM jobs j WHERE j.kind='extract_document' AND j.status IN ('queued','running') AND j.payload->>'document_id' = d.id::text) AS extraction_job_live
                    FROM chat_documents cd
+                   JOIN chats c ON c.id=cd.chat_id
                    JOIN document_versions dv ON dv.id=cd.document_version_id
                    JOIN documents d ON d.id=dv.document_id
+                   LEFT JOIN document_representations dr ON dr.id=dv.active_representation_id
+                   LEFT JOIN LATERAL (
+                       SELECT project_id FROM project_documents
+                        WHERE document_id=d.id AND owner_id=d.owner_id
+                        ORDER BY (project_id=c.project_id) DESC, added_at DESC LIMIT 1
+                   ) library ON TRUE
                    LEFT JOIN LATERAL (
                        SELECT id,status,error_code FROM extraction_runs
                         WHERE document_version_id=dv.id AND scope='base_document'
@@ -210,11 +301,14 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                   ORDER BY d.id, dv.version_no DESC""",
             (chat_uuid,),
         )
+        evidence_states = self._load_evidence_states(chat_uuid)
+        version_ids = [self._uuid(item["version_id"]) for item in document_rows]
+        chart_extractions = self._load_chart_extractions_for_versions(chat_uuid, version_ids)
         for item in document_rows:
             version_id = item["version_id"]
             document_id = item["document_id"]
             extraction_status, extraction_error = self._extraction_state(item)
-            extraction_name = f"{version_id}.json"
+            extraction_name = self._reading_metadata(item)["extraction_name"]
             if self.extraction_root:
                 target_path = self.extraction_root / extraction_name
                 legacy_path = self.extraction_root / f"{document_id}.json"
@@ -222,6 +316,7 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                     legacy_path.replace(target_path)
             document = {
                 "id": str(document_id),
+                "project_id": str(item["library_project_id"]) if item.get("library_project_id") else None,
                 "version_id": str(version_id),
                 "file_name": item["file_name"],
                 "byte_size": int(item["byte_size"]),
@@ -229,14 +324,16 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                 "status": "stored",
                 "created_at": self._iso(item.get("created_at")),
                 "storage_name": item["storage_key"],
-                "extraction_name": extraction_name,
+                "content_type": item["content_type"],
+                "source_format": item["source_format"],
+                **self._reading_metadata(item),
                 "extraction_status": extraction_status,
                 "page_count": item["page_count"],
                 "numeric_evidence_count": int(item["evidence_count"] or 0),
                 "extraction_error": extraction_error,
             }
-            document["evidence_state"] = self._load_evidence_state(chat_uuid, document_id)
-            document["chart_extractions"] = self._load_chart_extractions(chat_uuid, version_id)
+            document["evidence_state"] = evidence_states.get(str(document_id), {"data_revision": 0, "items": {}, "event_count": 0})
+            document["chart_extractions"] = chart_extractions.get(str(version_id), [])
             session["documents"].append(document)
 
         message_rows = self._execute(
@@ -245,6 +342,19 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                    FROM messages WHERE chat_id=%s ORDER BY sequence_no""",
             (chat_uuid,),
         )
+        answer_revision_ids = [
+            self._uuid(item["current_answer_revision_id"])
+            for item in message_rows
+            if item["role"] == "assistant" and item.get("current_answer_revision_id")
+        ]
+        revision_rows = self._execute(
+            """SELECT id,revision_no,answer_status,question_context,operation,
+                        result,answer_text,assessment,input_data_revision,created_at
+                   FROM answer_revisions
+                  WHERE id = ANY(%s::uuid[]) AND chat_id=%s""",
+            (answer_revision_ids, chat_uuid),
+        ) if answer_revision_ids else []
+        revisions_by_id = {str(item["id"]): item for item in revision_rows}
         messages_by_id: dict[str, dict[str, Any]] = {}
         for item in message_rows:
             message = {
@@ -258,15 +368,8 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             }
             revision_id = item["current_answer_revision_id"]
             if item["role"] == "assistant" and revision_id:
-                revision_rows = self._execute(
-                    """SELECT id,revision_no,answer_status,question_context,operation,
-                                result,answer_text,assessment,input_data_revision,created_at
-                           FROM answer_revisions
-                          WHERE id=%s AND chat_id=%s""",
-                    (revision_id, chat_uuid),
-                )
-                if revision_rows:
-                    revision = revision_rows[0]
+                revision = revisions_by_id.get(str(revision_id))
+                if revision:
                     question_context = self._json_obj(revision["question_context"])
                     result = self._json_obj(revision["result"])
                     assessment = self._json_obj(revision["assessment"])
@@ -323,35 +426,40 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         return session
 
     def _load_chart_extractions(self, chat_id: UUID, version_id: UUID) -> list[dict[str, Any]]:
-        """Prefetched and on-demand chart reads, one latest record per region."""
+        """Compatibility wrapper for callers that load one document version."""
+        return self._load_chart_extractions_for_versions(chat_id, [version_id]).get(str(version_id), [])
+
+    def _load_chart_extractions_for_versions(self, chat_id: UUID, version_ids: list[UUID]) -> dict[str, list[dict[str, Any]]]:
+        """Load chart reads for all documents in a chat in two bounded queries."""
+        if not version_ids:
+            return {}
         rows = self._execute(
-            """SELECT er.config->'chart_record' AS chart_record
+            """SELECT er.document_version_id, er.config->'chart_record' AS chart_record
                  FROM extraction_runs er
                  JOIN chat_sources cs ON cs.extraction_run_id=er.id
-                WHERE cs.chat_id=%s AND er.document_version_id=%s
+                WHERE cs.chat_id=%s AND er.document_version_id = ANY(%s::uuid[])
                   AND er.scope='on_demand_chart' AND er.status='completed'
                   AND er.config ? 'chart_record'
-                ORDER BY er.run_no""",
-            (chat_id, version_id),
+                ORDER BY er.document_version_id, er.run_no""",
+            (chat_id, version_ids),
         )
-        records = [dict(row["chart_record"]) for row in rows]
         cached = self._execute(
-            """SELECT chart_record
+            """SELECT document_version_id, chart_record
                  FROM chart_read_cache
-                WHERE owner_id=%s AND chat_id=%s AND document_version_id=%s
-                ORDER BY updated_at""",
-            (self.owner_id, chat_id, version_id),
+                WHERE owner_id=%s AND chat_id=%s AND document_version_id = ANY(%s::uuid[])
+                ORDER BY document_version_id, updated_at""",
+            (self.owner_id, chat_id, version_ids),
         )
         # Cache rows are newer and also include terminal reads with no usable
         # evidence, which extraction_runs deliberately cannot represent.
-        by_region = {
-            (record.get("chart_region_key"), record.get("reader_version")): record
-            for record in records
-        }
+        by_version: dict[str, dict[tuple[Any, Any], dict[str, Any]]] = defaultdict(dict)
+        for row in rows:
+            record = dict(row["chart_record"])
+            by_version[str(row["document_version_id"])][(record.get("chart_region_key"), record.get("reader_version"))] = record
         for row in cached:
             record = dict(row["chart_record"])
-            by_region[(record.get("chart_region_key"), record.get("reader_version"))] = record
-        return list(by_region.values())
+            by_version[str(row["document_version_id"])][(record.get("chart_region_key"), record.get("reader_version"))] = record
+        return {version_id: list(records.values()) for version_id, records in by_version.items()}
 
     def persist_chart_cache(
         self,
@@ -433,6 +541,33 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                   ORDER BY sr.meta->>'evidence_key', rev.revision_no""",
             (chat_id, document_id),
         )
+        return self._build_evidence_state(rows)
+
+    def _load_evidence_states(self, chat_id: UUID) -> dict[str, dict[str, Any]]:
+        rows = self._execute(
+            """SELECT dv.document_id, ce.id AS chat_evidence_id,
+                        sr.meta->>'evidence_key' AS evidence_key,
+                        ce.current_revision_id,
+                        ee.raw_value::text AS original_value,
+                        rev.id AS revision_id, rev.revision_no, rev.action,
+                        rev.numeric_value::text AS numeric_value, rev.text_value,
+                        rev.reason, rev.created_at
+                   FROM chat_evidences ce
+                   JOIN chat_sources cs ON cs.id=ce.chat_source_id
+                   JOIN document_versions dv ON dv.id=cs.document_version_id
+                   JOIN extracted_evidences ee ON ee.id=ce.extracted_evidence_id
+                   JOIN source_regions sr ON sr.id=ee.source_region_id
+                   JOIN evidence_revisions rev ON rev.chat_evidence_id=ce.id
+                  WHERE ce.chat_id=%s
+                  ORDER BY dv.document_id, sr.meta->>'evidence_key', rev.revision_no""",
+            (chat_id,),
+        )
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            grouped[str(row["document_id"])].append(row)
+        return {document_id: self._build_evidence_state(items) for document_id, items in grouped.items()}
+
+    def _build_evidence_state(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         state = {"data_revision": 0, "items": {}, "event_count": 0}
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         metadata: dict[str, dict[str, Any]] = {}
@@ -702,8 +837,15 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             "ready": "ready",
             "failed": "failed",
         }.get(str(document.get("extraction_status") or "queued"), "uploaded")
+        source_format = str(document.get("source_format") or "pdf")
+        content_type = str(document.get("content_type") or ({
+            "pdf": "application/pdf",
+            "markdown": "text/markdown",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }.get(source_format, "application/pdf")))
         persisted_page_count = document.get("page_count")
-        if version_status == "failed" and not persisted_page_count:
+        if source_format == "pdf" and version_status == "failed" and not persisted_page_count:
             # Baseline schema requires a diagnostic page_count for failed
             # versions too; one is a conservative sentinel, not a claim that
             # extraction succeeded.
@@ -712,21 +854,22 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             """INSERT INTO documents (id,owner_id,title,created_at,updated_at,deleted_at)
                VALUES (%s,%s,%s,%s,%s,NULL)
                ON CONFLICT (id) DO UPDATE SET updated_at=EXCLUDED.updated_at""",
-            (document_id, self.owner_id, str(document.get("file_name") or "document.pdf"), document.get("created_at") or datetime.now(timezone.utc), datetime.now(timezone.utc)),
+            (document_id, self.owner_id, str(document.get("file_name") or "document"), document.get("created_at") or datetime.now(timezone.utc), datetime.now(timezone.utc)),
         )
         self._execute(
-            """INSERT INTO document_versions (id,document_id,version_no,file_name,storage_key,file_hash,byte_size,content_type,page_count,status)
-               VALUES (%s,%s,1,%s,%s,%s,%s,'application/pdf',%s,%s)
+            """INSERT INTO document_versions (id,document_id,version_no,file_name,storage_key,file_hash,byte_size,content_type,source_format,page_count,status)
+               VALUES (%s,%s,1,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (id) DO UPDATE SET storage_key=EXCLUDED.storage_key,
-                 file_hash=EXCLUDED.file_hash,byte_size=EXCLUDED.byte_size,page_count=EXCLUDED.page_count,status=EXCLUDED.status""",
-            (version_id, document_id, str(document.get("file_name") or "document.pdf"), str(document.get("storage_name") or f"{document_id}.pdf"), str(document.get("sha256") or "unknown"), int(document.get("byte_size") or 1), persisted_page_count, version_status),
+                 file_hash=EXCLUDED.file_hash,byte_size=EXCLUDED.byte_size,content_type=EXCLUDED.content_type,
+                 source_format=EXCLUDED.source_format,page_count=EXCLUDED.page_count,status=EXCLUDED.status""",
+            (version_id, document_id, str(document.get("file_name") or "document"), str(document.get("storage_name") or f"{document_id}{'.pdf' if source_format == 'pdf' else ''}"), str(document.get("sha256") or "unknown"), int(document.get("byte_size") or 1), content_type, source_format, persisted_page_count, version_status),
         )
         self._execute(
             """INSERT INTO extraction_runs
                       (id,document_version_id,run_no,status,extractor_name,contract_name,contract_version,scope,started_at)
-               VALUES (%s,%s,1,%s,'legacy_pdf_artifact','document-evidence',1,'base_document',now())
+               VALUES (%s,%s,1,%s,%s,'document-evidence',1,'base_document',now())
                ON CONFLICT (id) DO NOTHING""",
-            (run_id, version_id, "queued"),
+            (run_id, version_id, "queued", f"{source_format}_artifact"),
         )
         # Only a running reading can fail: a snapshot loaded before "Thử lại" (a long answer or brief) must
         # not fail the reading queued again since. A run left "running" by an old snapshot is harmless: with no
@@ -757,17 +900,283 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             (uuid5(chat_id, f"source:{run_id}"), chat_id, version_id, run_id),
         )
 
+    def persist_workbook_source_regions(
+        self,
+        *,
+        chat_id: UUID,
+        document_id: UUID,
+        document_version_id: UUID,
+        source_regions: list[dict[str, Any]],
+    ) -> int:
+        """Persist only XLSX cells cited by one completed answer.
+
+        The workbook manifest is prepared at upload. Cell values are materialized
+        only for a question/range, then stored as an immutable on-demand source run.
+        Stable cell IDs let later answers reuse the same source row.
+        """
+        regions = [item for item in source_regions if item.get("source_format") == "xlsx"]
+        if not regions:
+            return 0
+        version_id = self._uuid(document_version_id)
+        chat_uuid = self._uuid(chat_id)
+        document_uuid = self._uuid(document_id)
+        representation_ids = {self._uuid(item.get("representation_id")) for item in regions if item.get("representation_id")}
+        if len(representation_ids) != 1 or len(regions) != len([item for item in regions if item.get("representation_id")]):
+            raise ValueError("WORKBOOK_REPRESENTATION_MISMATCH")
+        representation_id = next(iter(representation_ids))
+
+        with self.transaction():
+            owned = self._execute(
+                """SELECT dv.id FROM document_versions dv
+                     JOIN documents d ON d.id=dv.document_id
+                     JOIN chat_documents cd ON cd.document_version_id=dv.id
+                    WHERE dv.id=%s AND d.id=%s AND cd.chat_id=%s
+                      AND d.owner_id=%s AND d.deleted_at IS NULL
+                    FOR UPDATE OF dv""",
+                (version_id, document_uuid, chat_uuid, self.owner_id),
+            )
+            if not owned:
+                raise PermissionError("DOCUMENT_NOT_FOUND")
+            representation = self._execute(
+                """SELECT id FROM document_representations
+                    WHERE id=%s AND document_version_id=%s AND status='ready'""",
+                (representation_id, version_id),
+            )
+            if not representation:
+                raise ValueError("WORKBOOK_REPRESENTATION_NOT_FOUND")
+
+            run_ids: set[UUID] = set()
+            new_regions: list[dict[str, Any]] = []
+            for region in regions:
+                if str(region.get("document_version_id")) != str(version_id):
+                    raise ValueError("WORKBOOK_SOURCE_VERSION_MISMATCH")
+                region_id = self._uuid(region.get("id"))
+                item_ref = str(region.get("item_ref") or "")
+                selector = region.get("selector") or {}
+                origins = region.get("origins") or []
+                if not item_ref or not isinstance(selector, dict) or not origins:
+                    raise ValueError("INVALID_WORKBOOK_SOURCE_REGION")
+                existing = self._execute(
+                    """SELECT sr.extraction_run_id, er.document_version_id,
+                              b.representation_id, b.item_ref
+                         FROM source_regions sr
+                         JOIN extraction_runs er ON er.id=sr.extraction_run_id
+                         LEFT JOIN source_region_bindings b ON b.source_region_id=sr.id
+                        WHERE sr.id=%s""",
+                    (region_id,),
+                )
+                if existing:
+                    row = existing[0]
+                    if (str(row["document_version_id"]) != str(version_id)
+                            or (row.get("representation_id") and str(row["representation_id"]) != str(representation_id))
+                            or (row.get("item_ref") and row["item_ref"] != item_ref)):
+                        raise ValueError("WORKBOOK_SOURCE_REGION_CONFLICT")
+                    run_id = self._uuid(row["extraction_run_id"])
+                    run_ids.add(run_id)
+                    if not row.get("representation_id"):
+                        self._execute(
+                            """INSERT INTO source_region_bindings
+                                 (source_region_id,extraction_run_id,document_version_id,representation_id,item_ref,selector,origins)
+                               VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb) ON CONFLICT DO NOTHING""",
+                            (region_id, run_id, version_id, representation_id, item_ref,
+                             self._json(selector), self._json(origins)),
+                        )
+                    continue
+                new_regions.append(region)
+
+            if new_regions:
+                run_id = uuid4()
+                region_ids = sorted(str(self._uuid(item["id"])) for item in new_regions)
+                input_hash = sha256(self._json(region_ids).encode("utf-8")).hexdigest()
+                trigger = {"source_format": "xlsx", "source_region_ids": region_ids, "reason": "answer_context"}
+                run_no = int(self._execute(
+                    "SELECT COALESCE(MAX(run_no),0)+1 AS value FROM extraction_runs WHERE document_version_id=%s",
+                    (version_id,),
+                )[0]["value"])
+                self._execute(
+                    """INSERT INTO extraction_runs
+                         (id,document_version_id,run_no,status,extractor_name,extractor_version,
+                          contract_name,contract_version,scope,trigger,input_sha256,tool_meta,
+                          config,started_at,completed_at)
+                       VALUES (%s,%s,%s,'running','xlsx_native_range_reader','xlsx-native-v1',
+                               'source-region',1,'on_demand_source',%s::jsonb,%s,%s::jsonb,
+                               %s::jsonb,now(),NULL)""",
+                    (run_id, version_id, run_no, self._json(trigger), input_hash,
+                     self._json({"source_format": "xlsx", "cell_count": len(new_regions)}),
+                     self._json({"representation_id": str(representation_id)})),
+                )
+                for region in new_regions:
+                    region_id = self._uuid(region["id"])
+                    item_ref = str(region["item_ref"])
+                    selector = region.get("selector") or {}
+                    origins = region.get("origins") or []
+                    meta = {
+                        "source_format": "xlsx", "representation_id": str(representation_id),
+                        "item_ref": item_ref, "selector": selector, "origins": origins,
+                        "label": region.get("label"),
+                    }
+                    for field in ("value", "display_value", "raw_value", "formula", "cached_value",
+                                  "number_format", "date_system", "merge_range", "merge_anchor",
+                                  "value_kind", "value_status"):
+                        if field in region:
+                            meta[field] = region[field]
+                    self._execute(
+                    """INSERT INTO source_regions
+                             (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                           VALUES (%s,%s,%s,NULL,NULL,'table_cell',%s::jsonb)""",
+                        (region_id, run_id, item_ref[:500], self._json(meta)),
+                    )
+                    self._execute(
+                        """INSERT INTO source_region_bindings
+                             (source_region_id,extraction_run_id,document_version_id,representation_id,item_ref,selector,origins)
+                           VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)""",
+                        (region_id, run_id, version_id, representation_id, item_ref,
+                         self._json(selector), self._json(origins)),
+                    )
+                self._execute(
+                    "UPDATE extraction_runs SET status='completed',completed_at=now() WHERE id=%s",
+                    (run_id,),
+                )
+                run_ids.add(run_id)
+
+            for run_id in run_ids:
+                self._ensure_chat_source(chat_uuid, version_id, run_id)
+        return len(regions)
+
+    def resolve_source_region(self, *, chat_id: UUID, document_version_id: UUID, source_region_id: UUID) -> dict[str, Any] | None:
+        """Resolve a persisted region only through a document linked to this chat and owner."""
+        rows = self._execute(
+            """SELECT sr.id,sr.region_type,sr.meta,
+                      b.representation_id,b.item_ref,b.selector,b.origins,er.document_version_id
+                 FROM source_regions sr
+                 JOIN extraction_runs er ON er.id=sr.extraction_run_id
+                 JOIN source_region_bindings b ON b.source_region_id=sr.id
+                 JOIN document_versions dv ON dv.id=b.document_version_id
+                 JOIN documents d ON d.id=dv.document_id
+                 JOIN chat_documents cd ON cd.document_version_id=dv.id
+                WHERE sr.id=%s AND b.document_version_id=%s AND cd.chat_id=%s
+                  AND d.owner_id=%s AND d.deleted_at IS NULL
+                  AND er.document_version_id=b.document_version_id""",
+            (self._uuid(source_region_id), self._uuid(document_version_id), self._uuid(chat_id), self.owner_id),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        text_value = next((meta.get(field) for field in ("display_value", "raw_value", "value") if meta.get(field) is not None), "")
+        return {
+            "schema_version": 1, "id": str(row["id"]),
+            "document_version_id": str(row["document_version_id"]),
+            "representation_id": str(row["representation_id"]), "item_ref": row["item_ref"],
+            "kind": row["region_type"], "selector": row["selector"], "origins": row["origins"],
+            # Dynamic workbook cells keep their typed value in metadata; full
+            # source text is served from the immutable R2 representation.
+            "text": str(text_value), "label": meta.get("label"),
+            **{field: meta[field] for field in ("source_format", "value", "display_value", "raw_value", "formula",
+                                                "cached_value", "number_format", "date_system", "merge_range",
+                                                "merge_anchor", "value_kind", "value_status") if field in meta},
+        }
+
+    def _persist_representation(self, version_id: UUID, run_id: UUID, document: dict[str, Any], artifact: dict[str, Any]) -> UUID:
+        info = artifact.get("representation") or {}
+        representation_id = UUID(str(info.get("id") or uuid5(version_id, f"representation:{document.get('source_format') or 'pdf'}:legacy")))
+        parser_name = str(info.get("parser_name") or "legacy-pdf")
+        parser_version = str(info.get("parser_version") or "legacy")
+        artifact_bytes = self._json(artifact).encode("utf-8")
+        artifact_sha = str(document.get("extraction_sha256") or sha256(artifact_bytes).hexdigest()).lower()
+        if len(artifact_sha) != 64:
+            artifact_sha = sha256(artifact_bytes).hexdigest()
+        artifact_name = str(document.get("extraction_name") or f"{version_id}.json")
+        storage_key = artifact_name if artifact_name.startswith("extractions/") else f"extractions/{Path(artifact_name).name}"
+        source_hash = str(document.get("sha256") or "")
+        if len(source_hash) != 64:
+            source_hash = "0" * 64
+        self._execute(
+            """INSERT INTO document_representations
+                  (id,document_version_id,extraction_run_id,representation_kind,parser_name,parser_version,
+                   options_sha256,input_sha256,generation,status,manifest,artifact_storage_key,artifact_sha256,completed_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,'ready',%s::jsonb,%s,%s,now())
+               ON CONFLICT (id) DO NOTHING""",
+            (representation_id, version_id, run_id, str(info.get("kind") or "legacy_pdf"), parser_name, parser_version,
+             "0" * 64, source_hash, self._json(artifact.get("manifest") or {}), storage_key, artifact_sha),
+        )
+        return representation_id
+
+    def _persist_source_region_bindings(self, version_id: UUID, run_id: UUID, representation_id: UUID,
+                                        document: dict[str, Any], artifact: dict[str, Any]) -> None:
+        source_regions = list(artifact.get("source_regions") or [])
+        if not source_regions and (artifact.get("pages") or artifact.get("paragraphs") or (artifact.get("evidence_batch") or {}).get("evidences")):
+            for paragraph in artifact.get("paragraphs") or []:
+                key = str(paragraph["paragraph_key"])
+                region_id = uuid5(run_id, f"region:{key}")
+                source_regions.append({
+                    "id": str(region_id), "item_ref": f"#/legacy_regions/{region_id}", "region_key": key, "kind": "paragraph",
+                    "selector": {"type": "whole_item"}, "text": paragraph.get("text") or "", "label": paragraph.get("label"),
+                    "origins": [{"type": "pdf_region", "page": paragraph.get("page_number"), "bbox": paragraph.get("bbox")}],
+                })
+            for item in (artifact.get("evidence_batch") or {}).get("evidences", []):
+                key = str(item["evidence_key"])
+                region_id = uuid5(run_id, f"region:{key}")
+                source_regions.append({
+                    "id": str(region_id), "item_ref": f"#/legacy_regions/{region_id}", "region_key": key, "kind": "table_cell" if item.get("source_type") == "table" else "paragraph",
+                    "selector": {"type": "whole_item"}, "text": item.get("raw_text") or "",
+                    "evidence_key": key, "source_region_key": item.get("source_region_key"),
+                    "method_label": item.get("method_label"), "table_locator": item.get("table_locator"),
+                    "paragraph_locator": item.get("paragraph_locator"), "chart_read": item.get("chart_read"),
+                    "origins": [{"type": "pdf_region", "page": item.get("page_number"), "bbox": item.get("bbox")}],
+                })
+        for item in source_regions:
+            region_id = UUID(str(item["id"]))
+            item_ref = str(item.get("item_ref") or f"#/regions/{region_id}")
+            origins = item.get("origins") or []
+            pdf_origin = next((origin for origin in origins if origin.get("type") == "pdf_region"), None)
+            page_number = pdf_origin.get("page") if pdf_origin else None
+            bbox = pdf_origin.get("bbox") if pdf_origin else None
+            kind = str(item.get("kind") or "other")
+            region_type = kind if kind in {"paragraph", "table", "table_cell", "chart", "chart_element", "image", "other"} else "paragraph"
+            region_key = str(item.get("region_key") or item_ref)[:500]
+            meta = {"representation_id": str(representation_id), "item_ref": item_ref,
+                    "selector": item.get("selector") or {"type": "whole_item"}, "origins": origins,
+                    "source_format": document.get("source_format") or "pdf", "label": item.get("label")}
+            for field in ("evidence_key", "source_region_key", "method_label", "table_locator",
+                          "paragraph_locator", "chart_read"):
+                if field in item and item[field] is not None:
+                    meta[field] = item[field]
+            self._execute(
+                """INSERT INTO source_regions
+                      (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                   VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb)
+                   ON CONFLICT DO NOTHING""",
+                (region_id, run_id, region_key, page_number, self._json(bbox) if bbox is not None else None,
+                 region_type, self._json(meta)),
+            )
+            persisted = self._execute("SELECT extraction_run_id FROM source_regions WHERE id=%s", (region_id,))
+            if not persisted:
+                raise ValueError("SOURCE_REGION_PERSIST_FAILED")
+            region_run_id = persisted[0]["extraction_run_id"]
+            self._execute(
+                """INSERT INTO source_region_bindings
+                     (source_region_id,extraction_run_id,document_version_id,representation_id,item_ref,selector,origins)
+                   VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)
+                   ON CONFLICT DO NOTHING""",
+                (region_id, region_run_id, version_id, representation_id, item_ref,
+                 self._json(item.get("selector") or {"type": "whole_item"}), self._json(origins)),
+            )
+
     def _complete_extraction(self, chat_id: UUID, version_id: UUID, run_id: UUID, document: dict[str, Any], artifact: dict[str, Any]) -> None:
+        representation_id = self._persist_representation(version_id, run_id, document, artifact)
+        self._persist_source_region_bindings(version_id, run_id, representation_id, document, artifact)
         existing = self._execute("SELECT 1 FROM extracted_evidences WHERE extraction_run_id=%s LIMIT 1", (run_id,))
         if not existing:
-            # The text of each paragraph, so a number read from it can be shown and checked in its sentence.
+            # Full paragraph text remains in the immutable R2 reading artifact;
+            # PostgreSQL only indexes its locator and typed facts.
             for paragraph in artifact.get("paragraphs") or []:
                 self._execute(
-                    """INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,extracted_text,meta)
-                       VALUES (%s,%s,%s,%s,%s::jsonb,'paragraph',%s,%s::jsonb)
+                    """INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                       VALUES (%s,%s,%s,%s,%s::jsonb,'paragraph',%s::jsonb)
                        ON CONFLICT (extraction_run_id,region_key) DO NOTHING""",
                     (uuid5(run_id, f"region:{paragraph['paragraph_key']}"), run_id, paragraph["paragraph_key"], int(paragraph["page_number"]),
-                     self._json(paragraph["bbox"]), paragraph["text"], self._json({"label": paragraph.get("label")})),
+                     self._json(paragraph["bbox"]), self._json({"label": paragraph.get("label")})),
                 )
             for item in (artifact.get("evidence_batch") or {}).get("evidences", []):
                 # One region per value. Two numbers in one text span used to
@@ -777,10 +1186,10 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                 region_id, evidence_id = uuid5(run_id, f"region:{region_key}"), uuid5(run_id, f"evidence:{item['evidence_key']}")
                 region_type = "table_cell" if item.get("source_type") == "table" else "chart_element" if item.get("source_type") == "chart" else "paragraph"
                 self._execute(
-                    """INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,extracted_text,meta)
-                       VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s::jsonb)
+                    """INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                       VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb)
                        ON CONFLICT (extraction_run_id,region_key) DO NOTHING""",
-                    (region_id, run_id, region_key, int(item["page_number"]), self._json(item.get("bbox")), region_type, item.get("raw_text"), self._json({"evidence_key": item["evidence_key"], "source_region_key": item.get("source_region_key"), "method_label": item.get("method_label"), "table_locator": item.get("table_locator"), "paragraph_locator": item.get("paragraph_locator"), "chart_read": item.get("chart_read")})),
+                    (region_id, run_id, region_key, int(item["page_number"]), self._json(item.get("bbox")), region_type, self._json({"evidence_key": item["evidence_key"], "source_region_key": item.get("source_region_key"), "method_label": item.get("method_label"), "table_locator": item.get("table_locator"), "paragraph_locator": item.get("paragraph_locator"), "chart_read": item.get("chart_read")})),
                 )
                 numeric = item.get("numeric_value")
                 method = str(item.get("extraction_method") or "text")
@@ -807,7 +1216,10 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                WHERE id=%s""",
             (run_id,),
         )
-        self._execute("UPDATE document_versions SET status='ready',page_count=%s WHERE id=%s", (int(document.get("page_count") or len(artifact.get("pages", [])) or 1), version_id))
+        page_count = document.get("page_count")
+        if str(document.get("source_format") or "pdf") == "pdf" and not page_count:
+            page_count = len(artifact.get("pages", [])) or 1
+        self._execute("UPDATE document_versions SET status='ready',page_count=%s,active_representation_id=%s WHERE id=%s", (page_count, representation_id, version_id))
         self._ensure_chat_source(chat_id, version_id, run_id)
         source_rows = self._execute(
             "SELECT id FROM chat_sources WHERE chat_id=%s AND extraction_run_id=%s",
@@ -941,8 +1353,8 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                     evidence_id = uuid5(run_id, f"evidence:{evidence_key}")
                     self._execute(
                         """INSERT INTO source_regions
-                               (id,extraction_run_id,region_key,page_number,bbox,region_type,extracted_text,meta)
-                           VALUES (%s,%s,%s,%s,%s::jsonb,'chart_element',%s,%s::jsonb)
+                               (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                           VALUES (%s,%s,%s,%s,%s::jsonb,'chart_element',%s::jsonb)
                            ON CONFLICT (id) DO NOTHING""",
                         (
                             region_id,
@@ -952,7 +1364,6 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                             evidence_key,
                             int(item["page_number"]),
                             self._json(item.get("bbox")),
-                            item.get("raw_text"),
                             self._json(
                                 {
                                     "evidence_key": evidence_key,

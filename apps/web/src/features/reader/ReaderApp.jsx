@@ -13,6 +13,7 @@ import { chartData, loadCharts, MAX_CHARTS, saveCharts } from "./charts.js";
 import { cellName, cellUnsure, selectionQuestions } from "./cells.js";
 import { scrollBehavior, valueWithUnit } from "./format.js";
 import { PdfStage } from "./PdfStage.jsx";
+import { SourceViewer } from "./SourceViewer.jsx";
 import { isOpenProblem, useDismissed } from "./dismissed.js";
 import { buildBriefing, readingCells } from "./reportChecks.js";
 import { setSoundEnabled, soundEnabled, unlockSound, useReadySignal } from "./signals.js";
@@ -106,9 +107,9 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const closePrompt = () => { setPromptClosed(true); try { sessionStorage.setItem(PROMPT_KEY, "1"); } catch { /* storage blocked */ } };
 
   const focusOn = useCallback((next) => {
-    setFocus(next?.page ? { ...next, nonce: Date.now() } : null);
+    setFocus(next?.page || next?.source_region_id || next?.origins?.length ? { ...next, nonce: Date.now() } : null);
     // On narrow screens the page sits above the notes: bring it into view.
-    if (next?.page && window.matchMedia?.("(max-width: 1000px)").matches) document.querySelector(".rd-stage-wrap")?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+    if ((next?.page || next?.source_region_id || next?.origins?.length) && window.matchMedia?.("(max-width: 1000px)").matches) document.querySelector(".rd-stage-wrap")?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   }, []);
   const clearFocus = useCallback(() => setFocus(null), []);
   useEffect(() => { setChartState({ report: selected?.id ?? null, list: selected ? loadCharts(selected.id) : [] }); setPeekKey(null); }, [selected?.id]);
@@ -141,9 +142,9 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   }, [reports.lost]);
 
   // One fetch of the numbers feeds both the briefing and the data panel.
-  const ready = selected?.extraction_status === "ready";
+  const pdfReady = selected?.extraction_status === "ready" && (selected?.source_format ?? "pdf") === "pdf";
   // A re-read changes the numbers, so its result count is part of the key.
-  const evidenceKey = ready ? `${selected.id}:${revision}:${selected.numeric_evidence_count ?? ""}:${selected.extraction_history?.length ?? 0}` : null;
+  const evidenceKey = pdfReady ? `${selected.id}:${revision}:${selected.numeric_evidence_count ?? ""}:${selected.extraction_history?.length ?? 0}` : null;
   useEffect(() => {
     if (!evidenceKey || evidence.key === evidenceKey) return;
     const reportId = selected?.id;
@@ -157,7 +158,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   }, [evidenceKey, selected?.id, selected?.sessionId]);
   // Load a saved AI overview when opening a report; generation is user-triggered.
   const [brief, setBrief] = useState({ key: null, status: "idle" });
-  const briefKey = ready ? `${selected.id}:${selected.extraction_history?.length ?? 0}` : null;
+  const briefKey = pdfReady ? `${selected.id}:${selected.extraction_history?.length ?? 0}` : null;
   const loadBrief = useCallback(async (key, report, generate = false) => {
     setBrief({ key, status: "loading" });
     try {
@@ -344,10 +345,11 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     uploadTo: (project) => pickFile(project),
     renameProject: setRenamingProject,
     deleteProject: confirmDeleteProject,
+    loadFolders: projects.loadFolders,
     createProject: account ? (name) => projects.create(name).then((project) => { toast({ text: `Đã tạo dự án ${project.name}` }); return project; }) : null,
   };
   const menuItems = [
-    { label: "Số liệu", onClick: () => setDataOpen(true), disabled: !ready },
+    { label: "Số liệu", onClick: () => setDataOpen(true), disabled: !pdfReady },
     { label: "Đổi tên", onClick: () => setRenaming(selected) },
     (canReread || selected?.can_retry) && { label: "Đọc lại", onClick: confirmReread },
     { label: "Xóa", danger: true, onClick: () => confirmDelete(selected) },
@@ -453,26 +455,27 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   return <div className={`rd-app${sidebarOpen ? " side-open" : ""}`}>
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => pickFile()}
-      projects={projects.available ? projects.projects : null} actions={user ? sidebarActions : null}
+      projects={projects.available ? projects.projects : null} projectFolders={projects.foldersByProject} actions={user ? sidebarActions : null}
       user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} />
-    <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { const project = uploadProject.current; uploadProject.current = null; upload(event.target.files?.[0], project); event.target.value = ""; }} />
+    <input ref={uploadRef} type="file" accept=".pdf,.md,.markdown,.docx,.xlsx,application/pdf,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(event) => { const project = uploadProject.current; uploadProject.current = null; upload(event.target.files?.[0], project); event.target.value = ""; }} />
     {!selected
       ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} account={account} onSignIn={openSignIn} />
       : <div className="rd-main"><main className="rd-work" id="main-content">
-        <div className="rd-stage-wrap"><PdfStage key={selected.id} report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
+        <div className="rd-stage-wrap">{(selected.source_format ?? "pdf") === "pdf" ? <PdfStage key={selected.id} report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
           openKey={openCell} onOpenCell={openCellCard} onCloseCard={closeCellCard} selection={selection} onSelect={selectCells} renderCard={renderCard}
           checks={openChecks} onDismissCheck={dismissProblem} peekKey={peekKey} onPeek={setPeekKey}
-          pick={swaps.pick} onPickHover={swaps.hover} onPickChoose={swaps.choose} onPickCancel={swaps.cancel} onAskSelection={selectionQuestionList.length ? askAboutSelection : null} askingSelection={askingSelection} onChartSelection={canChart ? drawChart : null} /></div>
+          pick={swaps.pick} onPickHover={swaps.hover} onPickChoose={swaps.choose} onPickCancel={swaps.cancel} onAskSelection={selectionQuestionList.length ? askAboutSelection : null} askingSelection={askingSelection} onChartSelection={canChart ? drawChart : null} />
+          : <SourceViewer key={selected.id} report={selected} focus={focus} onFocus={focusOn} onClearFocus={clearFocus} processing={processing} />}</div>
         <aside className="rd-notes" aria-label="Câu trả lời">
           <div className="rd-notes-scroll" ref={notesRef}>
             {processing && <ReadingCard report={selected} />}
             {selected.extraction_status === "failed" && <FailedCard report={selected} onRetry={canReread || selected.can_retry ? (report) => reports.reextract(report).catch((error) => toast({ kind: "error", text: error.message })) : null} />}
-            {ready && <BriefCard brief={brief.key === briefKey ? brief : { status: "idle" }} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => loadBrief(briefKey, selected, true)} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
+            {pdfReady && <BriefCard brief={brief.key === briefKey ? brief : { status: "idle" }} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => loadBrief(briefKey, selected, true)} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
             {conversation.notes.map((note) => <AnswerCard key={note.id} note={note} evidences={evidences} activeKey={focus?.key} onFocus={focusOn} onPeek={setPeekKey} onPick={swaps.start} pickBusy={Boolean(swaps.busy)} swap={swaps.swaps[note.id]}
               onUndoSwap={(id) => { swaps.undo(id); window.requestAnimationFrame(() => document.querySelector(`#note-${CSS.escape(id)} .rd-headline-value`)?.focus({ preventScroll: true })); }} onAsk={ask} onOpenData={() => setDataOpen(true)} onStop={stopAnswer} scanned={briefing?.scanned} onEdit={(text) => { setQuestion(text); askRef.current?.focus(); }} />)}
-            {ready && charts.map((chart) => <ChartCard key={chart.id} chart={chart} evidences={evidences} loading={evidence.loading || !evidence.data} activeKey={openCell ?? focus?.key} onPeek={setPeekKey}
+            {pdfReady && charts.map((chart) => <ChartCard key={chart.id} chart={chart} evidences={evidences} loading={evidence.loading || !evidence.data} activeKey={openCell ?? focus?.key} onPeek={setPeekKey}
               onOpenCell={openFromChart} onShowCells={showChartCells}
               onChange={(id, patch) => changeCharts((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)))} onRemove={removeChart} />)}
             {isGuest && openSignIn && !promptClosed && conversation.notes.some((note) => note.reply?.status === "completed") && <section className="rd-card rd-signin" aria-label="Đăng nhập">
@@ -485,7 +488,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
             suggestions={selectionSuggestions} suggestionsLabel="Gợi ý" />
         </aside>
       </main></div>}
-    <DataPanel open={dataOpen} data={evidence.data} loading={evidence.loading} basePath={selected ? `/api/v1/sessions/${selected.sessionId}/documents/${selected.id}` : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => setRevision((value) => value + 1)} />
+    {pdfReady && <DataPanel open={dataOpen} data={evidence.data} loading={evidence.loading} basePath={selected ? "/api/v1/sessions/" + selected.sessionId + "/documents/" + selected.id : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => setRevision((value) => value + 1)} />}
     {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" maxLength={120} initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
     {renaming && <RenameDialog report={renaming} onClose={() => setRenaming(null)} onSave={async (report, name) => { await reports.rename(report, name); toast({ text: "Đã đổi tên" }); }} />}
     <ConfirmDialog dialog={confirm} onClose={() => setConfirm(null)} />

@@ -12,6 +12,30 @@ def test_catalog_owner_match_accepts_json_string_and_uuid_forms():
     assert not PostgresRuntimeStore._owner_matches(str(uuid4()), owner)
 
 
+def test_native_region_uses_sql_null_for_absent_pdf_coordinates(monkeypatch):
+    """JSON null is a value and violates the existing bbox array constraint."""
+    store = PostgresRuntimeStore("postgresql://unused", uuid4())
+    run, version, representation, region = uuid4(), uuid4(), uuid4(), uuid4()
+    execute = _Recorder([("SELECT extraction_run_id FROM source_regions", [{"extraction_run_id": run}])])
+    monkeypatch.setattr(store, "_execute", execute)
+    store._persist_source_region_bindings(version, run, representation, {"source_format": "docx"}, {
+        "source_regions": [{"id": str(region), "kind": "paragraph", "text": "Doanh thu", "item_ref": "#/texts/1",
+                            "origins": [{"type": "docx_block", "paragraph_index": 1}], "selector": {"type": "whole_item"}}],
+    })
+    _, params = execute.statements("INSERT INTO source_regions")[0]
+    assert params[3] is None
+    assert params[4] is None
+
+
+def test_active_representation_metadata_keeps_real_artifact_pointer():
+    version, representation = uuid4(), uuid4()
+    metadata = PostgresRuntimeStore._reading_metadata({
+        "version_id": version, "representation_id": representation,
+        "artifact_storage_key": "extractions/immutable-run-name.json", "artifact_sha256": "a" * 64,
+    })
+    assert metadata == {"extraction_name": "immutable-run-name.json", "representation_id": str(representation), "extraction_sha256": "a" * 64}
+
+
 class _Recorder:
     """Record SQL; answer the few reads the code under test needs."""
 
@@ -30,7 +54,7 @@ class _Recorder:
 def test_two_numbers_in_one_text_span_keep_their_own_region(monkeypatch):
     """The region names one evidence_key; a shared region mixed the two values up."""
     store = PostgresRuntimeStore("postgresql://unused", uuid4())
-    execute = _Recorder()
+    execute = _Recorder([("SELECT extraction_run_id FROM source_regions", [{"extraction_run_id": "run"}])])
     monkeypatch.setattr(store, "_execute", execute)
     evidences = [
         {"evidence_key": key, "source_region_key": "page-1-span-0", "source_type": "text", "page_number": 1, "bbox": [0, 0, 1, 1], "raw_text": value, "numeric_value": value, "data_status": "valid", "extraction_method": "text"}
@@ -38,14 +62,17 @@ def test_two_numbers_in_one_text_span_keep_their_own_region(monkeypatch):
     ]
     store._complete_extraction(uuid4(), uuid4(), uuid4(), {"page_count": 1}, {"evidence_batch": {"evidences": evidences}})
     regions = execute.statements("INSERT INTO source_regions")
-    assert [params[2] for _, params in regions] == ["q1", "q2"]
-    assert len({params[0] for _, params in regions}) == 2
-    assert [params[2] for _, params in execute.statements("INSERT INTO extracted_evidences")] == [params[0] for _, params in regions]
+    regions_by_id = {}
+    for _, params in regions:
+        regions_by_id.setdefault(params[0], params)
+    assert [params[2] for params in regions_by_id.values()] == ["q1", "q2"]
+    assert all(params[2] == regions_by_id[params[0]][2] for _, params in regions)
+    assert [params[2] for _, params in execute.statements("INSERT INTO extracted_evidences")] == [params[0] for params in regions_by_id.values()]
 
 
-def test_paragraphs_are_saved_with_their_text_and_numbers_point_at_them(monkeypatch):
+def test_paragraph_text_stays_in_object_artifact_and_postgres_keeps_locator_only(monkeypatch):
     store = PostgresRuntimeStore("postgresql://unused", uuid4())
-    execute = _Recorder()
+    execute = _Recorder([("SELECT extraction_run_id FROM source_regions", [{"extraction_run_id": "run"}])])
     monkeypatch.setattr(store, "_execute", execute)
     locator = {"paragraph_key": "para-1-0-0", "start": 18, "end": 21}
     artifact = {
@@ -54,9 +81,34 @@ def test_paragraphs_are_saved_with_their_text_and_numbers_point_at_them(monkeypa
     }
     store._complete_extraction(uuid4(), uuid4(), uuid4(), {"page_count": 1}, artifact)
     regions = execute.statements("INSERT INTO source_regions")
-    assert [params[2] for _, params in regions] == ["para-1-0-0", "ev-1"]
-    assert "'paragraph'" in regions[0][0] and regions[0][1][5] == "Mục tiêu năm là 220 tỷ đồng."
-    assert json.loads(regions[1][1][7])["paragraph_locator"] == locator
+    regions_by_key = {}
+    for _, params in regions:
+        regions_by_key.setdefault(params[2], params)
+    paragraph = regions_by_key["para-1-0-0"]
+    evidence = regions_by_key["ev-1"]
+    assert paragraph[5] == "paragraph"
+    assert "extracted_text" not in regions[0][0]
+    assert json.loads(evidence[6])["paragraph_locator"] == locator
+    assert all(params[2] in {"para-1-0-0", "ev-1"} for _, params in regions)
+
+
+def test_resolved_workbook_source_uses_typed_value_metadata_without_source_text_column(monkeypatch):
+    store = PostgresRuntimeStore("postgresql://unused", uuid4())
+    source_id, version_id, chat_id = uuid4(), uuid4(), uuid4()
+    execute = _Recorder([("SELECT sr.id,sr.region_type,sr.meta", [{
+        "id": source_id, "region_type": "table_cell",
+        "meta": {"source_format": "xlsx", "display_value": "0", "value": "0", "value_status": "valid"},
+        "representation_id": uuid4(), "item_ref": "#/sheets/Q1/cells/A1",
+        "selector": {"type": "table_cell", "row": 1, "column": 1},
+        "origins": [{"type": "xlsx_cell", "sheet_name": "Q1", "cell": "A1"}],
+        "document_version_id": version_id,
+    }])])
+    monkeypatch.setattr(store, "_execute", execute)
+
+    result = store.resolve_source_region(chat_id=chat_id, document_version_id=version_id, source_region_id=source_id)
+
+    assert result["text"] == "0"
+    assert "extracted_text" not in execute.calls[0][0]
 
 
 def test_saving_an_old_snapshot_cannot_rename_or_restore_a_chat_or_document(monkeypatch):

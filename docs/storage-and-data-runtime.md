@@ -1,118 +1,112 @@
-# Lưu trữ runtime và khoảng trống dữ liệu
+# Lưu trữ và vòng đời dữ liệu
 
-## Kết luận ngắn
-> **Cloudflare R2 cutover (2026-11-19).** When `STORAGE_BACKEND=r2`, the
-> private R2 bucket is the durable object store for original PDFs and extraction
-> artifacts. `runtime/uploads` and `runtime/extracted` are only a disposable
-> cache used by PDF/OCR libraries. The server reloads a missing cache item from
-> R2 by its server-generated object key. MinIO is not part of this runtime.
->
-> Setup and readiness verification: [cloudflare-r2-setup.md](cloudflare-r2-setup.md).
+Tài liệu này mô tả ranh giới dữ liệu theo code hiện tại. PostgreSQL giữ dữ liệu quan hệ và dữ liệu cần truy vấn; Cloudflare R2 giữ tệp gốc cùng artifact đọc; thư mục runtime chỉ là cache tải lại được.
 
-Runtime có hai chế độ rõ ràng. JSON là adapter offline mặc định cho test; khi
-`PERSISTENCE_BACKEND=postgres`, session/document/extraction/evidence/message và
-answer metadata đi qua PostgreSQL transaction. PDF ở
-`runtime/uploads/{document_id}.pdf` và extraction artifact ở local filesystem
-trong P0; đây là giới hạn storage, không phải nguồn sự thật metadata.
+## Quy tắc nguồn sự thật
 
-Không dùng Redis làm source of truth cho session. Redis chỉ nên giữ cache, lock
-ngắn hạn hoặc queue/progress tạm thời. PostgreSQL phải là source of truth cho
-metadata, ownership, messages, evidence revisions, answer revisions, jobs và
-audit; object storage giữ PDF/artifact lớn.
-
-## Runtime hiện tại
-
-| Dữ liệu | Nơi lưu hiện tại | Tính bền vững | Rủi ro |
+| Dữ liệu | Nguồn sự thật | PostgreSQL giữ gì | Ghi chú |
 |---|---|---|---|
-| Session, documents, messages | PostgreSQL runtime hoặc `runtime/sessions.json` offline | PostgreSQL có FK/index/transaction; JSON chỉ cho một process | JSON không phù hợp nhiều process |
-| PDF gốc | `runtime/uploads/*.pdf` | bền trên local disk | chưa có object-store versioning/retention |
-| Text từng trang | `runtime/extracted/*.json` | bền trên local disk | chưa có extraction revision/query layout |
-| Retrieval trace | nhúng trong assistant message + log | bền cho session local | chưa có bảng audit/retention/PII policy |
-| AI response | structured answer trong message | bền local | chưa có answer revision/input snapshot domain cho chat demo |
-| P0 plan/calculation | `question_plan`, `calculation_result`, `answer_inputs` trong assistant message | bền local | cần tách thành job/answer revision/input rows khi cutover PostgreSQL |
-| Job extraction | FastAPI background task | chỉ sống trong process request | crash giữa job không có lease/retry/resume |
-| Cache/session UI | browser localStorage | chỉ phía trình duyệt | không phải authentication/session server |
+| PDF, DOCX, Markdown, XLSX gốc | R2 | `storage_key`, version, content type, kích thước, SHA-256, trạng thái | Không lưu binary trong PostgreSQL |
+| Nội dung đã đọc và cấu trúc theo định dạng | Artifact JSON trên R2 | Key/hash artifact, representation, parser/version, manifest, locator | Migration 0019 bỏ `source_regions.extracted_text`; artifact mới được ghi một lần vào key cuối trước khi DB đánh dấu ready |
+| Vùng nguồn | Artifact R2 cho nội dung; PostgreSQL cho định vị | page/bbox hoặc selector, item ref, origins, loại region | Không chép toàn văn region vào cột PostgreSQL |
+| Evidence số và trích dẫn được chọn | PostgreSQL revision graph + artifact R2 | raw numeric/text theo evidence, semantic, status, phương thức, revision và liên kết câu trả lời | Đây là các evidence đã chọn cần cho tính toán/kiểm tra; không phải bản sao toàn bộ tài liệu |
+| Ô XLSX được hỏi đến | Tệp XLSX gốc trên R2 | Locator, metadata của ô đã chọn, evidence/revision liên quan | Parser chỉ đọc vùng được câu hỏi cần; không chép toàn workbook vào DB |
+| Session, project, document version, message, answer | PostgreSQL khi `PERSISTENCE_BACKEND=postgres` | Quan hệ, chủ sở hữu, trạng thái, lịch sử | JSON local chỉ dùng adapter/offline mode |
+| Job, upload intent, attempt, sự kiện | PostgreSQL | Lease, retry, trạng thái và idempotency | Worker riêng xử lý job; Redis không phải nguồn sự thật |
+| Cache bytes/artifact | Máy chạy API/worker | Không lưu | `runtime/uploads` và `runtime/extracted` là bản cache tái tạo từ R2; không dùng để backup hay chia sẻ giữa nhiều máy |
 
-## Target production flow
+### Nội dung nào bị loại khỏi PostgreSQL
 
-```text
-Browser
-  -> API transaction PostgreSQL: session/chat/message/job/trace metadata
-  -> object storage: immutable PDF, page image, crop, extraction artifact
-  -> worker claims jobs with lease_token
-  -> provider/calculator
-  -> PostgreSQL answer_revision + inputs + scopes + audit
-  -> browser polls/SSE progress, then reads final revision
+Migration `0019_remove_source_text_payload` xóa cột `source_regions.extracted_text`. Code không ghi toàn văn vùng vào cột này nữa; sau khi migration chạy, nội dung vùng được lấy từ artifact R2 theo locator.
+
+`extracted_evidences.raw_text`, giá trị của các ô được truy vấn, nội dung câu trả lời và trích dẫn vẫn có thể xuất hiện trong PostgreSQL. Đó là payload của một evidence cụ thể hoặc bản chụp lịch sử cần thiết cho provenance/revision; migration 0019 không xóa các trường này. Nếu muốn bỏ cả những bản chụp evidence đã chọn, cần thiết kế lại cách dựng lại lịch sử và cách trả lời citation trước khi đổi schema.
+
+Migration xóa cột khỏi database đang chạy nhưng không xóa các bản sao nằm trong backup/PITR của Supabase; thời hạn lưu backup do nhà cung cấp cấu hình. Không chạy migration này trên DB production nếu chưa biết quy trình backup và thời hạn retention áp dụng.
+
+## Luồng upload và publish
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as FastAPI
+    participant D as PostgreSQL
+    participant R as R2
+    participant W as Worker
+    B->>A: Xin upload intent/presigned URL
+    A->>D: Tạo intent, attempt, staging key và job
+    A-->>B: Trả URL ký có hạn
+    B->>R: Upload bytes trực tiếp vào staging
+    B->>A: Hoàn tất upload
+    A->>D: Enqueue validation job
+    W->>R: Đọc staging, kiểm hash/kích thước/định dạng
+    W->>R: Publish object gốc vào final key
+    W->>D: Transaction tạo document/version và job đọc
+    W->>R: Đọc file gốc, tạo artifact đọc tại key cuối
+    W->>D: Lưu locator/evidence/representation rồi đánh dấu ready
 ```
 
-### PostgreSQL là nguồn sự thật
+Các điều kiện cần giữ:
 
-- `sessions/chats/messages` giữ lịch sử và thứ tự message.
-- `documents/document_versions` giữ version PDF bất biến và hash.
-- `extraction_runs/source_regions/extracted_evidences` giữ output extractor đã
-  hoàn tất; không update tại chỗ.
-- `chat_evidences/evidence_revisions` giữ working copy theo từng chat.
-- `answer_revisions/answer_inputs/answer_scopes` giữ kết quả, input snapshot và
-  toàn bộ scope có thể ảnh hưởng.
-- `jobs/job_events/request_keys/audit_events` giữ retry, idempotency và audit.
+1. Browser chỉ upload vào staging key do server ký; không tự chọn final key.
+2. Worker xác minh kích thước, SHA-256, MIME và định dạng thực tế trước khi publish metadata.
+3. Tệp gốc và artifact được ghi R2 trước khi PostgreSQL công bố trạng thái có thể đọc. Nếu lưu DB thất bại, có thể còn object mồ côi trên R2; cần đối soát/cleanup riêng, không được báo tài liệu sẵn sàng.
+4. PostgreSQL lưu reference tới object đã xác minh; mọi truy vấn đều lọc theo owner/chat và document version.
+5. Artifact nguồn đọc được tải lên đúng key cuối một lần. Không tạo bản sao tạm rồi copy thêm lần nữa sau transaction.
 
-### Redis chỉ là thành phần phụ
+## Luồng đọc và hỏi đáp
 
-Chỉ dùng Redis khi cần và không lưu dữ liệu duy nhất ở đó:
+1. API lấy metadata/version từ PostgreSQL.
+2. Khi cần đọc nội dung, adapter tải object/artifact từ R2 vào cache local nếu cache miss.
+3. Retrieval dùng artifact; citation giữ định danh và locator của vùng nguồn. XLSX chỉ materialize cell/range được hỏi đến.
+4. Evidence dạng số, revision chỉnh sửa và liên kết answer inputs được ghi trong PostgreSQL transaction.
+5. Khi mở citation, API kiểm tra quyền sở hữu rồi trả vùng nguồn từ artifact hoặc từ file gốc theo locator.
 
-- cache session summary hoặc retrieval cache có TTL;
-- distributed lock ngắn hạn cho cùng document/job;
-- pub/sub progress nếu polling PostgreSQL không đủ;
-- rate limit.
+API không được lấy nội dung tài liệu từ JSON local khi PostgreSQL đang bật. Nếu PostgreSQL báo không có record, phản hồi là not found; không khôi phục bản snapshot cũ từ RAM/JSON.
 
-Nếu Redis mất, hệ thống phải đọc lại từ PostgreSQL/object storage và không mất
-message, evidence revision hoặc answer revision.
+## Cache trên máy chạy dịch vụ
 
-## Trạng thái triển khai PostgreSQL
+Cache giúp giảm thời gian tải cùng một tệp nhiều lần trên **cùng máy**. Cache không phải persistent storage và không được chia sẻ tự động giữa các instance API/worker. Xóa cache không làm mất tệp gốc; lần đọc sau tải lại từ R2.
 
-Đã thêm runtime PostgreSQL/Supabase, Alembic migration `0001_initial_schema` và
-`0002_chat_documents`, typed settings, connectivity probe và
-`PostgresRuntimeStore`. Bật `PERSISTENCE_BACKEND=postgres` để API dùng PostgreSQL
-làm source of truth cho metadata/revision graph; không dual-write sang JSON.
-PDF/extraction artifact vẫn ghi local với storage key bất biến để chờ object
-storage adapter.
+Hiện code có cache theo đường dẫn runtime. TTL, giới hạn tổng dung lượng và chính sách dọn cache trên máy chạy dịch vụ chưa được xác nhận đầy đủ. Vì vậy khi chạy nhiều instance, không dựa vào cache để đồng bộ; khi chạy trên máy cá nhân, cache chiếm ổ đĩa của máy đó và cần theo dõi dung lượng.
 
-## Các chức năng dữ liệu còn thiếu so với scope
+## Archive, xóa và retention
 
-| Chức năng | Trạng thái | Việc cần triển khai |
+- Xóa tài liệu trong workspace hiện chủ yếu archive/soft-delete metadata để giữ lịch sử và liên kết. Không xem thao tác archive là hard delete object R2.
+- Cleanup guest có quy trình riêng; không đồng nghĩa mọi tài khoản thường đã có hard-delete protocol hoàn chỉnh.
+- Xóa vĩnh viễn phải phối hợp DB metadata, chat/evidence/answer foreign keys, artifact R2, tệp gốc, rendition, cache runtime và log/backup retention. Chỉ xóa object sau khi xác minh owner/version và có trạng thái cleanup có thể retry.
+- Với object mồ côi sau crash, cần đối soát theo registry/intent và tuổi object. Không xóa dựa trên prefix hoặc tên tệp đơn lẻ.
+
+## Migrations và triển khai
+
+Worktree có migrations 0017, 0018 và 0019. 0018 tạo representation/binding/rendition và hỗ trợ nguồn nhiều định dạng; 0019 loại cột toàn văn `source_regions.extracted_text`. Trạng thái schema của Supabase/RDS cụ thể phải đọc bằng Alembic trước khi deploy; file migration trong repo không chứng minh migration đã chạy trên môi trường thật.
+
+Chạy migration bằng lệnh dự án từ `services/backend` sau khi cấu hình `DATABASE_URL` đúng DB và xác nhận backup; xem `scripts/migrate.ps1` hoặc `scripts/migrate.sh`. Không dùng chuỗi `DATABASE_URL` từ log để chẩn đoán và không commit credentials.
+
+```powershell
+cd services/backend
+uv run alembic current
+uv run alembic heads
+uv run alembic upgrade head
+uv run alembic current
+```
+
+Nếu môi trường không dùng `uv`, chạy cùng lệnh `alembic` trong virtualenv đã cài dependencies. Kiểm tra `current` bằng `head` sau triển khai. Không rollback 0019 để khôi phục nội dung đã xóa; dùng bản backup trước migration nếu cần khôi phục.
+
+## Khoảng trống cần đóng trước khi tuyên bố production
+
+| Vấn đề | Tác động | Việc cần làm |
 |---|---|---|
-| Session/message persistence | Có | PostgreSQL runtime P0; JSON chỉ offline |
-| PDF immutable + hash | Có ở local | object storage key/version, checksum reconciliation |
-| Extraction text + numeric bbox | Có cho PDF text/layout table đơn giản | OCR, bảng phức tạp, extraction revision và retryable worker |
-| Retrieval + claim quote validation | Có | vector/hybrid index chỉ là index phụ, DB vẫn là truth |
-| Client text highlight | Có | persisted server `source_regions.bbox` cho layout/OCR còn thiếu |
-| Deterministic growth calculator | Có | mở rộng operation registry: sum, difference, pp, ranking, ties |
-| Evidence correction | Có trong domain/reference flow | nối vào uploaded-document chat và PostgreSQL revision transaction |
-| Answer revision/recalculation | Có trong domain fixture | nối worker thật, lease, stale fence, idempotency |
-| Job durability | Chưa hoàn tất | bảng jobs + `FOR UPDATE SKIP LOCKED`, heartbeat, retry, DLQ; hiện upload dùng FastAPI background task |
-| Ownership/authentication | Thiếu ở local demo | user/session auth, composite owner FK, 404 hidden access |
-| Idempotency cho upload/message | Thiếu ở local chat | `request_keys`, request hash, replay response |
-| Retention/deletion | Thiếu | purge job, object cleanup, legal hold/audit policy |
-| Observability | Một phần | structured audit table, metrics, provider latency/cost, redaction |
-| Multi-process consistency | Thiếu | PostgreSQL transaction; không dùng JSON catalog production |
+| Migration 0019 chưa xác nhận trên DB mục tiêu | Cột cũ vẫn còn dữ liệu trùng ở môi trường chưa migrate | Chạy migration có backup và xác minh schema/data sau chạy |
+| Object mồ côi sau lỗi giữa R2 và DB | Tốn dung lượng, registry không tham chiếu | Thêm job đối soát có dry-run, hash và điều kiện tuổi |
+| Cache local chưa có ngưỡng/TTL đã kiểm chứng | Đĩa server có thể tăng theo thời gian | Đặt quota/TTL và kiểm tra cleanup khi có worker đang dùng file |
+| Hard delete cho tài khoản thường chưa khép kín | Object và metadata có thể tồn tại sau thao tác xóa UI | Hoàn thiện state machine purge, retry và audit trước khi hứa xóa vĩnh viễn |
+| Backup/PITR | Cột drop không xóa snapshot lịch sử do nhà cung cấp giữ | Công bố retention và kiểm tra yêu cầu xóa theo chính sách DB |
 
-## Quy tắc chuyển từ local sang production
+## Kiểm tra chấp nhận
 
-1. Giữ API contract và `document_id/message_id` ổn định.
-2. Viết repository PostgreSQL phía sau cùng application ports; không đổi domain
-   rule để phù hợp với database.
-3. Migrate metadata trước, copy PDF/extraction artifact theo hash, rồi bật
-   read-after-write verification.
-4. Chạy dual-read chỉ trong migration window; không dual-write vô thời hạn.
-5. Chỉ bật worker production sau khi test migration trên database rỗng và có
-   fixture, cùng test crash/retry/stale lease.
-
-## Kiểm thử persistence bắt buộc
-
-- restart API sau upload/question: message và PDF vẫn đọc được;
-- hai request đồng thời cùng `Idempotency-Key`: chỉ một business effect;
-- hai editor dùng revision cũ: request sau nhận `409 revision_conflict`;
-- worker crash trước publish: retry không tạo answer revision trùng;
-- xóa document: metadata, object và extraction artifact được reconcile;
-- mất Redis: request đọc được từ PostgreSQL, không mất state;
-- hash PDF/extraction trước và sau migration không đổi.
+- Schema sau migration không còn `source_regions.extracted_text`; source region vẫn lưu locator và evidence numeric.
+- PDF/MD/DOCX/XLSX gốc và artifact vẫn mở được từ R2 khi runtime cache bị xóa.
+- Tài liệu chỉ chuyển sang `ready` khi object gốc và artifact tồn tại, hash/metadata đúng.
+- Truy vấn citation theo owner/version trả đúng vùng từ artifact/file nguồn; owner khác nhận 404.
+- Chỉnh một số vẫn ghi được giá trị gốc, giá trị sửa, revision và answer input; nội dung file không bị chép vào cache trình duyệt persistent.
+- Archive không báo xóa vĩnh viễn; purge được kiểm bằng DB rows và object key riêng.

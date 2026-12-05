@@ -1,5 +1,11 @@
 # Kế hoạch triển khai sau code review
 
+> Audit mới 05/12/2026: [Plan 22 — Bug, hiệu năng, dữ liệu, worker và UI](22-system-audit-and-improvement-plan.md). Phát hiện theo code/log; có task, dependency và tiêu chí nghiệm thu, chưa phải xác nhận đã sửa.
+
+> Bộ plan chi tiết: [19 — Migration](19-multi-format-migration-plan.md), [20 — Multi-type handling](20-multi-type-file-handling-plan.md), [21 — UI refining](21-multi-format-ui-refining-plan.md). Đã có vertical slice trong worktree; migration chưa apply và các cổng nghiệm thu chưa chạy.
+
+> Kế hoạch mới: [18 — Triển khai đa định dạng](18-multi-format-implementation-plan.md), kèm [thiết kế dữ liệu/API/viewer](../multi-format-design.md). Trạng thái: đã có vertical slice trong worktree; migration 0018 chưa apply và các gate runtime còn mở.
+
 ## 1. Mục đích
 
 Thư mục này chuyển kết quả review code hiện tại thành kế hoạch triển khai có thứ tự, đầu ra và exit gate. Đây là kế hoạch thực thi gần; roadmap sản phẩm tổng thể vẫn nằm ở `../delivery-roadmap.md`.

@@ -43,6 +43,16 @@ class FolderUpdateRequest(BaseModel):
         return value
 
 
+class FolderProjectMoveRequest(BaseModel):
+    project_id: UUID
+    expected_version: int = Field(ge=1)
+
+
+class ProjectDocumentMoveRequest(BaseModel):
+    project_id: UUID
+    expected_version: int | None = Field(default=None, ge=1)
+
+
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
@@ -221,7 +231,7 @@ def project_library(project_id: UUID, request: Request):
                  JOIN documents d ON d.id=pd.document_id AND d.owner_id=pd.owner_id AND d.deleted_at IS NULL
                  LEFT JOIN LATERAL (SELECT * FROM document_versions WHERE document_id=d.id ORDER BY version_no DESC LIMIT 1) dv ON TRUE
                  LEFT JOIN LATERAL (SELECT status FROM extraction_runs WHERE document_version_id=dv.id AND scope='base_document' ORDER BY run_no DESC LIMIT 1) er ON TRUE
-                 LEFT JOIN LATERAL (SELECT c.id,c.title FROM chats c JOIN chat_documents cd ON cd.chat_id=c.id JOIN document_versions linked ON linked.id=cd.document_version_id WHERE c.project_id=pd.project_id AND c.owner_id=pd.owner_id AND linked.document_id=d.id AND c.deleted_at IS NULL ORDER BY c.updated_at DESC LIMIT 1) c ON TRUE
+                 LEFT JOIN LATERAL (SELECT c.id,c.title FROM chats c JOIN chat_documents cd ON cd.chat_id=c.id JOIN document_versions linked ON linked.id=cd.document_version_id WHERE c.owner_id=pd.owner_id AND linked.document_id=d.id AND c.deleted_at IS NULL ORDER BY c.updated_at DESC LIMIT 1) c ON TRUE
                 WHERE pd.project_id=%s AND pd.owner_id=%s ORDER BY d.updated_at DESC""",
             (project_id, owner_id),
         ).fetchall()
@@ -277,6 +287,61 @@ def update_project_document(project_id: UUID, document_id: UUID, payload: Projec
     return {"document": dict(row)}
 
 
+@router.patch("/projects/{project_id}/documents/{document_id}/project")
+def move_project_document(project_id: UUID, document_id: UUID, payload: ProjectDocumentMoveRequest, request: Request):
+    """Move one document's library link to another project, placing it at the destination root."""
+    owner_id = owner_id_for_request(request)
+    with _connection() as connection:
+        # The normal path validates both owner-scoped projects, the document and its
+        # library link in one network round trip. Fall back to precise 404s only on error.
+        source = connection.execute(
+            """SELECT source.id AS source_project_id,target.id AS target_project_id,
+                      pd.document_id,pd.display_name,pd.sort_order,pd.archived_at,pd.version
+                 FROM projects source
+                 JOIN projects target ON target.id=%s AND target.owner_id=%s AND target.deleted_at IS NULL
+                 JOIN documents d ON d.id=%s AND d.owner_id=%s AND d.deleted_at IS NULL
+                 JOIN project_documents pd ON pd.project_id=source.id AND pd.document_id=d.id AND pd.owner_id=source.owner_id
+                WHERE source.id=%s AND source.owner_id=%s AND source.deleted_at IS NULL
+                FOR UPDATE OF d,pd""",
+            (payload.project_id, owner_id, document_id, owner_id, project_id, owner_id),
+        ).fetchone()
+        if source is None:
+            document = connection.execute(
+                "SELECT id FROM documents WHERE id=%s AND owner_id=%s AND deleted_at IS NULL",
+                (document_id, owner_id),
+            ).fetchone()
+            if document is None:
+                raise user_error(404, "DOCUMENT_NOT_FOUND")
+            _project(connection, project_id, owner_id)
+            _project(connection, payload.project_id, owner_id)
+            raise user_error(404, "PROJECT_DOCUMENT_NOT_FOUND")
+        if project_id == payload.project_id:
+            return {"document_id": str(document_id), "project_id": str(project_id), "moved": False}
+        if payload.expected_version is not None and int(source["version"]) != payload.expected_version:
+            raise user_error(409, "PROJECT_DOCUMENT_REVISION_CONFLICT")
+        connection.execute(
+            """WITH inserted AS (
+                   INSERT INTO project_documents
+                       (owner_id,project_id,document_id,folder_id,display_name,sort_order,archived_at,version)
+                   VALUES (%s,%s,%s,NULL,%s,%s,%s,%s)
+                   ON CONFLICT (project_id,document_id) DO UPDATE
+                     SET folder_id=NULL,display_name=EXCLUDED.display_name,sort_order=EXCLUDED.sort_order,
+                         archived_at=EXCLUDED.archived_at,version=project_documents.version+1
+                   RETURNING 1
+               ), removed AS (
+                   DELETE FROM project_documents WHERE owner_id=%s AND project_id=%s AND document_id=%s
+                   RETURNING 1
+               ), touched AS (
+                   UPDATE projects SET updated_at=now() WHERE id=ANY(%s) AND owner_id=%s
+                   RETURNING id
+               ) SELECT (SELECT count(*) FROM inserted) AS inserted,
+                        (SELECT count(*) FROM removed) AS removed""",
+            (owner_id, payload.project_id, document_id, source["display_name"], source["sort_order"], source["archived_at"], int(source["version"]) + 1,
+             owner_id, project_id, document_id, [project_id, payload.project_id], owner_id),
+        )
+    return {"document_id": str(document_id), "source_project_id": str(project_id), "project_id": str(payload.project_id), "moved": True}
+
+
 @router.get("/projects/{project_id}/folders")
 def list_folders(project_id: UUID, request: Request):
     owner_id = owner_id_for_request(request)
@@ -329,6 +394,81 @@ def update_folder(folder_id: UUID, payload: FolderUpdateRequest, request: Reques
         if row is None:
             raise user_error(409, "FOLDER_REVISION_CONFLICT")
     return {"folder": dict(row)}
+
+
+@router.patch("/folders/{folder_id}/project")
+def move_folder_to_project(folder_id: UUID, payload: FolderProjectMoveRequest, request: Request):
+    """Move a folder and its subtree, preserving library links in one transaction."""
+    owner_id = owner_id_for_request(request)
+    try:
+        with _connection() as connection:
+            current = connection.execute(
+                "SELECT id,project_id,name,normalized_name,version FROM folders WHERE id=%s AND owner_id=%s AND deleted_at IS NULL FOR UPDATE",
+                (folder_id, owner_id),
+            ).fetchone()
+            if current is None:
+                raise user_error(404, "FOLDER_NOT_FOUND")
+            if int(current["version"]) != payload.expected_version:
+                raise user_error(409, "FOLDER_REVISION_CONFLICT")
+            target = _project(connection, payload.project_id, owner_id)
+            source_project_id = current["project_id"]
+            if source_project_id == payload.project_id:
+                return {"folder_id": str(folder_id), "project_id": str(payload.project_id), "folders_moved": 0, "documents_moved": 0}
+
+            collision = connection.execute(
+                "SELECT 1 FROM folders WHERE project_id=%s AND owner_id=%s AND parent_id IS NULL AND normalized_name=%s AND deleted_at IS NULL",
+                (payload.project_id, owner_id, current["normalized_name"]),
+            ).fetchone()
+            if collision:
+                raise user_error(409, "FOLDER_NAME_CONFLICT")
+
+            subtree = connection.execute(
+                """WITH RECURSIVE descendants(id) AS (
+                       SELECT id FROM folders WHERE id=%s AND owner_id=%s AND deleted_at IS NULL
+                       UNION ALL
+                       SELECT child.id FROM folders child JOIN descendants parent ON child.parent_id=parent.id
+                        WHERE child.owner_id=%s AND child.deleted_at IS NULL
+                   ) SELECT id FROM descendants""",
+                (folder_id, owner_id, owner_id),
+            ).fetchall()
+            folder_ids = [row["id"] for row in subtree]
+            if not folder_ids:
+                raise user_error(404, "FOLDER_NOT_FOUND")
+            connection.execute("SELECT id FROM folders WHERE id=ANY(%s) ORDER BY id FOR UPDATE", (folder_ids,)).fetchall()
+
+            # Constraints are deferred by migration 0017 so the whole subtree can
+            # change project in one transaction without exposing an invalid tree.
+            connection.execute(
+                "UPDATE folders SET project_id=%s,version=version+1,updated_at=now() WHERE id=ANY(%s) AND owner_id=%s",
+                (payload.project_id, folder_ids, owner_id),
+            )
+            linked = connection.execute(
+                "SELECT count(*)::int AS count FROM project_documents WHERE project_id=%s AND owner_id=%s AND folder_id=ANY(%s)",
+                (source_project_id, owner_id, folder_ids),
+            ).fetchone()["count"]
+            connection.execute(
+                """INSERT INTO project_documents (owner_id,project_id,document_id,folder_id,display_name,sort_order,archived_at,version)
+                   SELECT owner_id,%s,document_id,folder_id,display_name,sort_order,archived_at,version+1
+                     FROM project_documents WHERE project_id=%s AND owner_id=%s AND folder_id=ANY(%s)
+                   ON CONFLICT (project_id,document_id) DO UPDATE
+                     SET folder_id=EXCLUDED.folder_id,
+                         display_name=EXCLUDED.display_name,
+                         sort_order=EXCLUDED.sort_order,
+                         archived_at=EXCLUDED.archived_at,
+                         version=project_documents.version+1""",
+                (payload.project_id, source_project_id, owner_id, folder_ids),
+            )
+            connection.execute(
+                "DELETE FROM project_documents WHERE project_id=%s AND owner_id=%s AND folder_id=ANY(%s)",
+                (source_project_id, owner_id, folder_ids),
+            )
+            connection.execute("UPDATE projects SET updated_at=now() WHERE id=ANY(%s)", ([source_project_id, payload.project_id],))
+    except psycopg.errors.UniqueViolation as error:
+        raise user_error(409, "FOLDER_NAME_CONFLICT") from error
+    return {
+        "folder_id": str(folder_id), "project_id": str(target["id"]),
+        "folders_moved": len(folder_ids), "documents_moved": int(linked),
+    }
 
 
 @router.delete("/folders/{folder_id}")

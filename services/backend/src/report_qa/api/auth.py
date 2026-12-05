@@ -229,9 +229,8 @@ def _create_session(connection: Any, user_id: UUID, *, revoke_token: str | None 
 
 
 def _connection(*, autocommit: bool = False):
-    import psycopg
-    from psycopg.rows import dict_row
-    return psycopg.connect(_dsn(), row_factory=dict_row, autocommit=autocommit)
+    from report_qa.infrastructure.postgres.connections import connection
+    return connection(_dsn(), autocommit=autocommit)
 
 
 def _user_from_request(request: Request) -> dict[str, Any] | None:
