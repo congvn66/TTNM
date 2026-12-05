@@ -439,4 +439,6 @@ Trong luồng hỏi đáp Excel, tối đa ba vùng do bộ chọn nguồn đề
 
 Client phải dùng `next_offset` từ response, bỏ qua response cũ khi đổi tài liệu, và định vị citation bằng `source_region_id` thay vì đoán page/chunk size. Markdown/DOCX được hiển thị thành nội dung reflow; locator lần lượt là dòng/block hoặc ô bảng, không giả lập trang PDF. XLSX dùng sheet và địa chỉ ô. PDF tiếp tục dùng PdfStage và bbox/page hiện có.
 
+Answer mới trả quote để UI hiển thị ngay. PostgreSQL chỉ lưu locator của citation trong lịch sử và response idempotency; khi người dùng mở citation, UI gọi `GET .../source-regions/{source_region_id}` để lấy nội dung theo phiên bản. Vì vậy citation trong lịch sử hoặc response replay có thể không mang trường `quote` hoặc `text`; client phải dựa vào ID/locator để mở nguồn.
+
 Lỗi chuẩn: `404 DOCUMENT_NOT_FOUND` hoặc `SOURCE_REGION_NOT_FOUND`, `409 EXTRACTION_NOT_READY`, `415 SOURCE_FORMAT_NOT_SUPPORTED`, `422 INVALID_CELL_RANGE`/`XLSX_RANGE_LIMIT`. Client giữ câu hỏi/nội dung đang xem, hiển thị cách thử lại khi phù hợp, và không diễn giải lỗi nguồn thành câu trả lời rỗng.

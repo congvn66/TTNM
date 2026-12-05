@@ -5,7 +5,7 @@
 Các mục upload/extraction cũ bên dưới mô tả lịch sử phát triển; quy tắc hiện hành là:
 
 - File gốc và artifact đọc đầy đủ nằm trong R2. PostgreSQL giữ metadata, version/hash, locator vùng nguồn, evidence có cấu trúc và lịch sử câu trả lời.
-- Migration `0019_remove_source_text_payload` bỏ `source_regions.extracted_text`. Nội dung đầy đủ của paragraph/page được đọc từ artifact R2; các `raw_text` thuộc từng evidence và citation snapshot vẫn được giữ để kiểm tra câu trả lời/lịch sử sửa.
+- Migrations `0019–0020` bỏ `source_regions.extracted_text`, `extracted_evidences.raw_text`, text nguồn trong revision `initialize`, payload cell XLSX trong metadata và quote/text payload lồng trong answer result, assessment và response idempotency. Citation văn bản được resolve từ artifact/file R2 theo locator; revision có text chỉ lưu nội dung do người dùng sửa. Nội dung câu trả lời hội thoại được giữ nguyên.
 - Worker ghi artifact tại key cuối trong R2 trước khi PostgreSQL publish trạng thái `ready`. Không có bản upload thứ hai sau khi DB commit. Nếu DB commit lỗi, object có thể mồ côi và phải được đối soát/cleanup riêng.
 - Khi dùng R2, `runtime/uploads` và `runtime/extracted` là cache cục bộ có thể tạo lại; không phải persistence hoặc cache dùng chung giữa worker/API instance.
 - File migration trong repository không chứng minh DB Supabase đã chạy migration. Kiểm tra Alembic revision trên đúng môi trường trước khi deploy.

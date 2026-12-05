@@ -1,6 +1,6 @@
 # Thiết kế mở rộng tài liệu đa định dạng
 
-> Bản cập nhật 05/12/2026: worktree có migration 0017–0019; 0019 loại bỏ toàn văn region khỏi bảng PostgreSQL `source_regions`. Trạng thái áp dụng trên DB mục tiêu chưa được xác minh trong đợt này. Chi tiết còn lại: [migration](PLAN/19-multi-format-migration-plan.md), [multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [UI refining](PLAN/21-multi-format-ui-refining-plan.md).
+> Bản cập nhật 05/12/2026: branch có migrations 0017–0020. Migration 0019 loại bỏ toàn văn source region; 0020 đưa text evidence và cell XLSX về tham chiếu artifact/file R2. Migration chưa được áp dụng lên DB mục tiêu. Chi tiết: [migration](PLAN/19-multi-format-migration-plan.md), [multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [UI refining](PLAN/21-multi-format-ui-refining-plan.md).
 
 
 Ngày 04/12/2026. Trạng thái: **vertical slice có trong worktree; rollout chưa hoàn tất**. Phạm vi: PDF hiện có, bổ sung `.md`, `.markdown`, `.docx`, `.xlsx`. Kế hoạch: [Plan 18](PLAN/18-multi-format-implementation-plan.md).
@@ -103,7 +103,7 @@ Region identity dựa version + canonical block/cell position; hai ô cùng số
 
 ## 5. SourceRegion và citation thống nhất
 
-Contract hiện có trong code: SourceRegion/citation envelope ở adapter và API, migrations `0018_multi_format_representations` và `0019_remove_source_text_payload`, cùng JSON Schema cho SourceRegion, citation và representation descriptor trong `services/backend/src/report_qa/resources`. Schema được validate ở response/context bounded và lúc tạo citation; chưa có OpenAPI schema cho toàn bộ payload, validator cho mọi PDF legacy hoặc xác nhận migration trên database mục tiêu.
+Contract hiện có trong code: SourceRegion/citation envelope ở adapter và API, migrations `0018_multi_format_representations`, `0019_remove_source_text_payload`, `0020_evidence_text_references`, cùng JSON Schema cho SourceRegion, citation và representation descriptor trong `services/backend/src/report_qa/resources`. Schema được validate ở response/context bounded và lúc tạo citation; chưa có OpenAPI schema cho toàn bộ payload, validator cho mọi PDF legacy hoặc xác nhận migration trên database mục tiêu.
 
 Citation trả cho UI gồm `schema_version`, `source_region_id`, `document_version_id`, `source_format`, `quote` và thông tin điều hướng đã resolve như `representation_id`, `item_ref`, `selector`, `origins`. `evidence_revision_id` hiện để null cho câu trả lời native; nối số native vào correction/revision graph vẫn là phần còn thiếu. Model chỉ chọn ID được server cấp, không tự gửi locator để quyết định quyền hoặc vị trí:
 

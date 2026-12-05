@@ -1,7 +1,9 @@
 import json
+from contextlib import nullcontext
 from uuid import uuid4
 
 from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
+from report_qa.infrastructure.postgres.revision_store import citation_references, strip_source_citation_payload
 
 
 def test_catalog_owner_match_accepts_json_string_and_uuid_forms():
@@ -10,6 +12,82 @@ def test_catalog_owner_match_accepts_json_string_and_uuid_forms():
     assert PostgresRuntimeStore._owner_matches(str(owner), owner)
     assert PostgresRuntimeStore._owner_matches(owner, str(owner))
     assert not PostgresRuntimeStore._owner_matches(str(uuid4()), owner)
+
+
+def test_persisted_citation_keeps_locator_and_drops_duplicated_source_payload():
+    citation = {
+        "source_region_id": str(uuid4()), "document_version_id": str(uuid4()),
+        "source_format": "xlsx", "item_ref": "#/sheets/Q1/cells/A1",
+        "origins": [{"type": "xlsx_cell", "sheet_name": "Q1", "cell": "A1"}],
+        "quote": "source excerpt", "text": "source excerpt", "value": "source excerpt",
+        "formula": "=A1", "cached_value": "3",
+    }
+    persisted = citation_references([citation])[0]
+    assert persisted["source_region_id"] == citation["source_region_id"]
+    assert persisted["origins"] == citation["origins"]
+    assert not ({"quote", "text", "value", "formula", "cached_value"} & persisted.keys())
+
+
+def test_legacy_pdf_citation_without_region_id_keeps_page_bbox_but_drops_quote():
+    citation = {"kind": "text", "page": 4, "bbox": [0.1, 0.2, 0.3, 0.4], "quote": "copied paragraph", "match": "exact"}
+
+    persisted = citation_references([citation])[0]
+
+    assert persisted == {"kind": "text", "page": 4, "bbox": [0.1, 0.2, 0.3, 0.4], "match": "exact"}
+
+
+def test_source_payload_is_removed_recursively_only_inside_citations():
+    value = {
+        "claims": [
+            {
+                "text": "Answer prose remains in PostgreSQL",
+                "citations": [{
+                    "source_region_id": "region-1",
+                    "locator": {"page": 2},
+                    "quote": "source excerpt",
+                    "source": {"text": "nested excerpt", "bbox": [1, 2, 3, 4]},
+                }],
+            }
+        ]
+    }
+
+    persisted = strip_source_citation_payload(value)
+
+    assert persisted["claims"][0]["text"] == "Answer prose remains in PostgreSQL"
+    assert persisted["claims"][0]["citations"][0] == {
+        "source_region_id": "region-1",
+        "locator": {"page": 2},
+        "source": {"bbox": [1, 2, 3, 4]},
+    }
+
+
+def test_nested_legacy_page_citation_is_sanitized_without_source_region_id():
+    result = {
+        "structured_answer": {
+            "claims": [{"text": "Claim stays", "citations": [
+                {"page": 3, "bbox": [0, 0, 1, 1], "quote": "source quote"},
+            ]}],
+        }
+    }
+
+    persisted = strip_source_citation_payload(result)
+
+    assert persisted["structured_answer"]["claims"][0]["text"] == "Claim stays"
+    assert persisted["structured_answer"]["claims"][0]["citations"] == [{"page": 3, "bbox": [0, 0, 1, 1]}]
+
+
+def test_idempotency_response_sanitization_keeps_answer_and_citation_locator():
+    response = {
+        "assistant_message": {
+            "body": "Revenue increased in the reported period.",
+            "citations": [{"source_region_id": "region-2", "quote": "Revenue increased", "page": 2}],
+        }
+    }
+
+    persisted = strip_source_citation_payload(response)
+
+    assert persisted["assistant_message"]["body"] == "Revenue increased in the reported period."
+    assert persisted["assistant_message"]["citations"] == [{"source_region_id": "region-2", "page": 2}]
 
 
 def test_native_region_uses_sql_null_for_absent_pdf_coordinates(monkeypatch):
@@ -68,6 +146,7 @@ def test_two_numbers_in_one_text_span_keep_their_own_region(monkeypatch):
     assert [params[2] for params in regions_by_id.values()] == ["q1", "q2"]
     assert all(params[2] == regions_by_id[params[0]][2] for _, params in regions)
     assert [params[2] for _, params in execute.statements("INSERT INTO extracted_evidences")] == [params[0] for params in regions_by_id.values()]
+    assert all("raw_text" not in sql for sql, _ in execute.statements("INSERT INTO extracted_evidences"))
 
 
 def test_paragraph_text_stays_in_object_artifact_and_postgres_keeps_locator_only(monkeypatch):
@@ -92,12 +171,12 @@ def test_paragraph_text_stays_in_object_artifact_and_postgres_keeps_locator_only
     assert all(params[2] in {"para-1-0-0", "ev-1"} for _, params in regions)
 
 
-def test_resolved_workbook_source_uses_typed_value_metadata_without_source_text_column(monkeypatch):
+def test_resolved_workbook_source_returns_locator_without_copying_cell_text(monkeypatch):
     store = PostgresRuntimeStore("postgresql://unused", uuid4())
     source_id, version_id, chat_id = uuid4(), uuid4(), uuid4()
     execute = _Recorder([("SELECT sr.id,sr.region_type,sr.meta", [{
         "id": source_id, "region_type": "table_cell",
-        "meta": {"source_format": "xlsx", "display_value": "0", "value": "0", "value_status": "valid"},
+        "meta": {"source_format": "xlsx", "value_kind": "number", "value_status": "valid"},
         "representation_id": uuid4(), "item_ref": "#/sheets/Q1/cells/A1",
         "selector": {"type": "table_cell", "row": 1, "column": 1},
         "origins": [{"type": "xlsx_cell", "sheet_name": "Q1", "cell": "A1"}],
@@ -107,8 +186,59 @@ def test_resolved_workbook_source_uses_typed_value_metadata_without_source_text_
 
     result = store.resolve_source_region(chat_id=chat_id, document_version_id=version_id, source_region_id=source_id)
 
-    assert result["text"] == "0"
+    assert result["text"] == ""
+    assert result["origins"][0]["cell"] == "A1"
     assert "extracted_text" not in execute.calls[0][0]
+
+
+def test_workbook_region_persists_locator_and_not_cell_payload(monkeypatch):
+    store = PostgresRuntimeStore("postgresql://unused", uuid4())
+    source_id, version_id, representation_id = uuid4(), uuid4(), uuid4()
+    execute = _Recorder([
+        ("SELECT dv.id FROM document_versions", [{"id": version_id}]),
+        ("SELECT id FROM document_representations", [{"id": representation_id}]),
+        ("SELECT COALESCE(MAX(run_no)", [{"value": 1}]),
+    ])
+    monkeypatch.setattr(store, "_execute", execute)
+    monkeypatch.setattr(store, "transaction", lambda: nullcontext())
+    store.persist_workbook_source_regions(
+        chat_id=uuid4(), document_id=uuid4(), document_version_id=version_id,
+        source_regions=[{
+            "id": str(source_id), "source_format": "xlsx", "item_ref": "#/sheets/Q1/cells/A1",
+            "document_version_id": str(version_id), "representation_id": str(representation_id),
+            "selector": {"type": "table_cell", "row": 1, "column": 1},
+            "origins": [{"type": "xlsx_cell", "sheet_name": "Q1", "cell": "A1"}],
+            "value": "SECRET-CELL-CONTENT", "display_value": "SECRET-CELL-CONTENT",
+            "raw_value": "SECRET-CELL-CONTENT", "formula": "=A1", "cached_value": "3",
+            "value_kind": "text", "value_status": "valid", "number_format": "General",
+        }],
+    )
+    inserts = execute.statements("INSERT INTO source_regions")
+    assert inserts
+    assert all("SECRET-CELL-CONTENT" not in repr(params) for _, params in inserts)
+    meta = json.loads(inserts[0][1][-1])
+    assert "item_ref" in meta and "value" not in meta and "raw_value" not in meta
+
+
+def test_initial_text_revision_keeps_source_reference_without_copying_source_text(monkeypatch):
+    from report_qa.infrastructure.postgres.revision_store import PostgresRevisionStore
+
+    store = PostgresRevisionStore("postgresql://unused")
+    owner_id, chat_id, source_id, evidence_id = uuid4(), uuid4(), uuid4(), uuid4()
+    execute = _Recorder([
+        ("SELECT ee.id AS extracted_id", [{
+            "extracted_id": evidence_id, "extraction_run_id": uuid4(), "value_kind": "text",
+            "raw_value": None, "semantic": {}, "data_status": "valid", "evidence_key": "text-1",
+        }]),
+        ("SELECT ce.current_revision_id", []),
+    ])
+    monkeypatch.setattr(store, "_execute", execute)
+    store.initialize_chat_evidence(owner_id, chat_id, source_id)
+    evidence_select = execute.statements("SELECT ee.id AS extracted_id")[0][0]
+    revision_insert = execute.statements("INSERT INTO evidence_revisions")[0]
+    assert "ee.raw_text" not in evidence_select
+    assert "NULL" in revision_insert[0]
+    assert len(revision_insert[1]) == 7
 
 
 def test_saving_an_old_snapshot_cannot_rename_or_restore_a_chat_or_document(monkeypatch):

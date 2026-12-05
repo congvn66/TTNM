@@ -330,8 +330,8 @@ Can co `bbox_schema_version` trong `meta` neu sau nay doi quy uoc toa do.
 #### `extracted_evidences`
 
 - Một fact/statement có cấu trúc từ một region nguồn.
-- `raw_value` và `raw_text` loại trừ nhau theo `value_kind`; đây là payload của từng evidence, không phải bản sao toàn văn tài liệu.
-- Migration `0019` chỉ loại bỏ toàn văn region khỏi PostgreSQL; không xóa `raw_text` của evidence, `text_value` của revision hay giá trị ô XLSX đã được truy vấn. Các trường đó vẫn cần cho citation/lịch sử và được lưu theo từng evidence.
+- `raw_value` giữ giá trị số gốc để tính toán. Văn bản nguồn được resolve từ artifact qua `source_region_id` và representation; không có cột `raw_text` trong PostgreSQL sau migration `0020`.
+- `evidence_revisions.text_value` chỉ chứa giá trị văn bản do người dùng tạo/sửa; revision `initialize` không sao chép nội dung nguồn.
 - `data_status=missing|error` thì cả giá trị raw đều null; chẩn đoán nằm trong `semantic/meta`, không đặt giá trị giả.
 - `extraction_method` phan biet direct label, axis estimation, table, text, OCR va none.
 - `confidence` chi la metadata cua extractor, khong tu dong bien thanh verified.
@@ -801,9 +801,9 @@ Worker đọc object final, tự tính SHA-256 và parse giới hạn trang. Ch�
 
 Day la acceptance scenario bat buoc cho DB integration va E2E test.
 
-## 25. Bổ sung cho tài liệu đa định dạng (migration 0018–0019)
+## 25. Bổ sung cho tài liệu đa định dạng (migration 0018–0020)
 
-Phần này mở rộng baseline, không sửa `initial-schema.sql` và không thay lịch sử PDF. Migration `0018_multi_format_representations` bổ sung representation/binding/rendition. Migration `0019_remove_source_text_payload` bỏ cột toàn văn `source_regions.extracted_text`; phải apply cả hai revision còn thiếu lên từng database trước khi deploy code tương ứng. Trạng thái file migration trong repo không chứng minh schema Supabase đã được cập nhật.
+Phần này mở rộng baseline, không sửa `initial-schema.sql` và không thay lịch sử PDF. Migration `0018_multi_format_representations` bổ sung representation/binding/rendition; `0019` bỏ toàn văn source region; `0020` bỏ text evidence source, text snapshot khởi tạo và nội dung ô XLSX trong metadata. Phải apply các revision còn thiếu lên từng database trước khi deploy code tương ứng. File migration trong repo không chứng minh schema Supabase đã được cập nhật.
 
 ### 25.1 `document_versions` và `document_representations`
 
@@ -829,10 +829,10 @@ Registry cho artifact dựng để xem: `representation_id`, loại rendition, g
 - Guest-expiry cleanup lưu key original, readings, representations và renditions trước khi xóa row; sau đó xóa binding/rendition, gỡ active pointer, xóa representation, rồi source regions/runs/versions. Đây chưa phải hard-delete chung cho tài khoản thường; worker `purge_resource` chưa có handler.
 - Migration thêm 3 bảng so với schema đầy đủ qua 0015. `domain/schema.py` theo dõi 26 bảng lõi (23 bảng baseline cộng 3 bảng mới); bảng vận hành upload/worker trong migrations riêng không thuộc inventory lõi này.
 
-### 25.5 Ranh giới nội dung sau migration 0019
+### 25.5 Ranh giới nội dung sau migration 0019–0020
 
 - R2 là nơi lưu PDF/DOCX/Markdown/XLSX gốc và artifact đọc hoàn chỉnh. Artifact chứa các trang/paragraphs, source regions, manifest và nội dung trích xuất cần thiết để dựng reader hoặc truy hồi lại nguồn.
-- PostgreSQL lưu metadata/version/hash, vị trí nguồn, trạng thái xử lý, evidence dạng dữ liệu có cấu trúc và lịch sử chỉnh sửa. Cột `source_regions.extracted_text` bị drop; writer không được đưa toàn văn region vào PostgreSQL.
-- `extracted_evidences.raw_text`, giá trị ô XLSX được materialize khi có câu hỏi, và trích dẫn/answer revision vẫn được lưu theo từng evidence hoặc câu trả lời. Đây là dữ liệu nguồn đã chọn để giữ provenance/revision, không phải bản sao đầy đủ của artifact.
-- Migration 0019 xóa giá trị hiện có trong cột đã drop khỏi bảng live. Alembic không xóa lịch sử trong backup/PITR của nhà cung cấp; chính sách retention của Supabase vẫn áp dụng.
+- PostgreSQL lưu metadata/version/hash, locator, trạng thái xử lý, giá trị số có cấu trúc và lịch sử chỉnh sửa. Cột `source_regions.extracted_text` và `extracted_evidences.raw_text` bị drop.
+- Giá trị ô XLSX/công thức không được chép vào JSON metadata PostgreSQL; citation đọc lại ô từ workbook R2 theo sheet/cell locator. `evidence_revisions.text_value` chỉ lưu text override do người dùng sửa, không lưu bản khởi tạo trùng nguồn. Citation trong answer assessment chỉ giữ locator và ID, bỏ quote/text/cell payload.
+- Answer/message history vẫn lưu câu hỏi và câu trả lời đã gửi. Citation payload được loại bỏ đệ quy khỏi answer result, assessment và response idempotency; client dùng ID/locator để đọc nguồn theo yêu cầu. Migrations 0019–0020 xóa payload nguồn duplicate khỏi các cột/JSON đã nêu trên database khi được apply; Alembic không xóa bản sao trong backup/PITR của nhà cung cấp.
 - Runtime cache dưới `runtime/uploads` và `runtime/extracted` là bản tải xuống/tái tạo khi dùng R2; không được coi là nơi lưu bền hoặc nguồn sự thật.

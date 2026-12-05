@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID, uuid4, uuid5
 
-from .revision_store import PostgresRevisionStore
+from .revision_store import PostgresRevisionStore, citation_references, strip_source_citation_payload
 from report_qa.config import DEFAULT_PROJECT_NAMES
 
 
@@ -815,7 +815,7 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                 """INSERT INTO request_keys (owner_id,route,key,request_hash,response,expires_at)
                    VALUES (%s,%s,%s,%s,%s::jsonb,now()+interval '24 hours')
                    ON CONFLICT (owner_id,route,key) DO UPDATE SET request_hash=EXCLUDED.request_hash,response=EXCLUDED.response,expires_at=EXCLUDED.expires_at""",
-                (self.owner_id, route, key, item.get("request_hash", ""), self._json(item.get("response", {}))),
+                (self.owner_id, route, key, item.get("request_hash", ""), self._json(strip_source_citation_payload(item.get("response", {})))),
             )
 
     def _sync_document(self, chat_id: UUID, document: dict[str, Any]) -> tuple[UUID, UUID]:
@@ -911,8 +911,9 @@ class PostgresRuntimeStore(PostgresRevisionStore):
         """Persist only XLSX cells cited by one completed answer.
 
         The workbook manifest is prepared at upload. Cell values are materialized
-        only for a question/range, then stored as an immutable on-demand source run.
-        Stable cell IDs let later answers reuse the same source row.
+        only for a question/range; PostgreSQL stores the immutable locator and
+        source run, while the values remain in the workbook on R2. Stable cell
+        IDs let later answers reuse the same source row.
         """
         regions = [item for item in source_regions if item.get("source_format") == "xlsx"]
         if not regions:
@@ -1015,8 +1016,9 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                         "item_ref": item_ref, "selector": selector, "origins": origins,
                         "label": region.get("label"),
                     }
-                    for field in ("value", "display_value", "raw_value", "formula", "cached_value",
-                                  "number_format", "date_system", "merge_range", "merge_anchor",
+                    # Values and formulas remain in the immutable workbook on R2.
+                    # PostgreSQL stores cell locators and presentation metadata only.
+                    for field in ("number_format", "date_system", "merge_range", "merge_anchor",
                                   "value_kind", "value_status"):
                         if field in region:
                             meta[field] = region[field]
@@ -1063,17 +1065,14 @@ class PostgresRuntimeStore(PostgresRevisionStore):
             return None
         row = rows[0]
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-        text_value = next((meta.get(field) for field in ("display_value", "raw_value", "value") if meta.get(field) is not None), "")
         return {
             "schema_version": 1, "id": str(row["id"]),
             "document_version_id": str(row["document_version_id"]),
             "representation_id": str(row["representation_id"]), "item_ref": row["item_ref"],
             "kind": row["region_type"], "selector": row["selector"], "origins": row["origins"],
-            # Dynamic workbook cells keep their typed value in metadata; full
-            # source text is served from the immutable R2 representation.
-            "text": str(text_value), "label": meta.get("label"),
-            **{field: meta[field] for field in ("source_format", "value", "display_value", "raw_value", "formula",
-                                                "cached_value", "number_format", "date_system", "merge_range",
+            # Cell content is resolved from the workbook in R2 by this locator.
+            "text": "", "label": meta.get("label"),
+            **{field: meta[field] for field in ("source_format", "number_format", "date_system", "merge_range",
                                                 "merge_anchor", "value_kind", "value_status") if field in meta},
         }
 
@@ -1204,10 +1203,10 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                     raise ValueError("INVALID_EVIDENCE_VALUE_KIND")
                 data_status = str(item.get("data_status") or "valid")
                 self._execute(
-                    """INSERT INTO extracted_evidences (id,extraction_run_id,source_region_id,value_kind,raw_value,raw_text,semantic,data_status,extraction_method,confidence)
-                       VALUES (%s,%s,%s,%s,%s::numeric,%s,%s::jsonb,%s,%s,%s)
+                    """INSERT INTO extracted_evidences (id,extraction_run_id,source_region_id,value_kind,raw_value,semantic,data_status,extraction_method,confidence)
+                       VALUES (%s,%s,%s,%s,%s::numeric,%s::jsonb,%s,%s,%s)
                        ON CONFLICT (id) DO NOTHING""",
-                    (evidence_id, run_id, region_id, value_kind, numeric if value_kind == "number" else None, item.get("raw_text") if value_kind == "text" else None, self._json(item.get("semantic") or {}), data_status, self._db_method(item.get("extraction_method", "text")), item.get("confidence")),
+                    (evidence_id, run_id, region_id, value_kind, numeric if value_kind == "number" else None, self._json(item.get("semantic") or {}), data_status, self._db_method(item.get("extraction_method", "text")), item.get("confidence")),
                 )
         # Extraction payload rows are immutable after completion, so mark the
         # run completed only after all regions/evidences have been inserted.
@@ -1384,9 +1383,9 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                         raise ValueError("INVALID_CHART_DATA_STATUS")
                     self._execute(
                         """INSERT INTO extracted_evidences
-                               (id,extraction_run_id,source_region_id,value_kind,raw_value,raw_text,
+                               (id,extraction_run_id,source_region_id,value_kind,raw_value,
                                 semantic,data_status,extraction_method,confidence)
-                           VALUES (%s,%s,%s,'number',%s::numeric,NULL,%s::jsonb,%s,%s,%s)
+                           VALUES (%s,%s,%s,'number',%s::numeric,%s::jsonb,%s,%s,%s)
                            ON CONFLICT (id) DO NOTHING""",
                         (
                             evidence_id,
@@ -1487,11 +1486,11 @@ class PostgresRuntimeStore(PostgresRevisionStore):
                 "mode": assistant.get("mode"),
                 "trace_id": assistant.get("trace_id"),
                 "trace": assistant.get("trace", []),
-                "citations": assistant.get("citations", []),
+                "citations": citation_references(assistant.get("citations", [])),
             }
             result = {
-                "structured_answer": assistant.get("structured_answer"),
-                "calculation_result": assistant.get("calculation_result"),
+                "structured_answer": strip_source_citation_payload(assistant.get("structured_answer")),
+                "calculation_result": strip_source_citation_payload(assistant.get("calculation_result")),
                 "answer_inputs": assistant.get("answer_inputs", []),
             }
             if exists:

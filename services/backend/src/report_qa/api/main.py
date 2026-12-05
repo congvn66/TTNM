@@ -1610,6 +1610,24 @@ def read_document_source_region(session_id: str, document_id: str, source_region
             source_region_id=source_region_id,
         )
         if persisted is not None:
+            cell_origin = next(
+                (item for item in persisted.get("origins", []) if item.get("type") == "xlsx_cell"),
+                None,
+            )
+            if cell_origin and cell_origin.get("sheet_name") and cell_origin.get("cell"):
+                # Cell values live in the workbook on R2; PostgreSQL stores only
+                # the citation locator and metadata needed to authorize the read.
+                try:
+                    window = read_xlsx_range(
+                        cache_document(document["storage_name"]),
+                        str(document.get("version_id") or document_id),
+                        str(cell_origin["sheet_name"]),
+                        str(cell_origin["cell"]),
+                    )
+                except FileFormatError as exc:
+                    raise user_error(404, "SOURCE_REGION_NOT_FOUND") from exc
+                if window.get("cells"):
+                    return {**persisted, **window["cells"][0], "id": str(source_region_id), "source_offset": None}
             return persisted
 
     # Workbook cells are read only for the question or range being viewed, so

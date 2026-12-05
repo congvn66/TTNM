@@ -7,19 +7,19 @@ Tài liệu này mô tả ranh giới dữ liệu theo code hiện tại. Postgr
 | Dữ liệu | Nguồn sự thật | PostgreSQL giữ gì | Ghi chú |
 |---|---|---|---|
 | PDF, DOCX, Markdown, XLSX gốc | R2 | `storage_key`, version, content type, kích thước, SHA-256, trạng thái | Không lưu binary trong PostgreSQL |
-| Nội dung đã đọc và cấu trúc theo định dạng | Artifact JSON trên R2 | Key/hash artifact, representation, parser/version, manifest, locator | Migration 0019 bỏ `source_regions.extracted_text`; artifact mới được ghi một lần vào key cuối trước khi DB đánh dấu ready |
+| Nội dung đã đọc và cấu trúc theo định dạng | Artifact JSON trên R2 | Key/hash artifact, representation, parser/version, manifest, locator | Migrations 0019–0020 bỏ toàn văn vùng và payload evidence text khỏi PostgreSQL |
 | Vùng nguồn | Artifact R2 cho nội dung; PostgreSQL cho định vị | page/bbox hoặc selector, item ref, origins, loại region | Không chép toàn văn region vào cột PostgreSQL |
-| Evidence số và trích dẫn được chọn | PostgreSQL revision graph + artifact R2 | raw numeric/text theo evidence, semantic, status, phương thức, revision và liên kết câu trả lời | Đây là các evidence đã chọn cần cho tính toán/kiểm tra; không phải bản sao toàn bộ tài liệu |
-| Ô XLSX được hỏi đến | Tệp XLSX gốc trên R2 | Locator, metadata của ô đã chọn, evidence/revision liên quan | Parser chỉ đọc vùng được câu hỏi cần; không chép toàn workbook vào DB |
+| Evidence số và trích dẫn được chọn | PostgreSQL revision graph + artifact R2 | raw numeric, semantic, status, phương thức, revision và liên kết câu trả lời | Giá trị số giữ để tính toán; văn bản nguồn được resolve từ artifact qua source locator |
+| Ô XLSX được hỏi đến | Tệp XLSX gốc trên R2 | Locator, định dạng hiển thị, trạng thái ô và evidence/revision số | Giá trị, công thức và cached value được đọc từ R2 khi cần; không lưu payload ô trong metadata PostgreSQL |
 | Session, project, document version, message, answer | PostgreSQL khi `PERSISTENCE_BACKEND=postgres` | Quan hệ, chủ sở hữu, trạng thái, lịch sử | JSON local chỉ dùng adapter/offline mode |
 | Job, upload intent, attempt, sự kiện | PostgreSQL | Lease, retry, trạng thái và idempotency | Worker riêng xử lý job; Redis không phải nguồn sự thật |
 | Cache bytes/artifact | Máy chạy API/worker | Không lưu | `runtime/uploads` và `runtime/extracted` là bản cache tái tạo từ R2; không dùng để backup hay chia sẻ giữa nhiều máy |
 
 ### Nội dung nào bị loại khỏi PostgreSQL
 
-Migration `0019_remove_source_text_payload` xóa cột `source_regions.extracted_text`. Code không ghi toàn văn vùng vào cột này nữa; sau khi migration chạy, nội dung vùng được lấy từ artifact R2 theo locator.
+Migration `0019_remove_source_text_payload` xóa cột `source_regions.extracted_text`. Migration `0020_evidence_text_refs` bỏ `extracted_evidences.raw_text`, xóa payload khỏi JSON metadata của ô XLSX, và xóa giá trị nguồn đã chép trong các revision `initialize`. Nội dung vùng/cell được lấy từ artifact hoặc file gốc trên R2 theo locator và phiên bản.
 
-`extracted_evidences.raw_text`, giá trị của các ô được truy vấn, nội dung câu trả lời và trích dẫn vẫn có thể xuất hiện trong PostgreSQL. Đó là payload của một evidence cụ thể hoặc bản chụp lịch sử cần thiết cho provenance/revision; migration 0019 không xóa các trường này. Nếu muốn bỏ cả những bản chụp evidence đã chọn, cần thiết kế lại cách dựng lại lịch sử và cách trả lời citation trước khi đổi schema.
+Giá trị số đã đọc, chỉnh sửa do người dùng tạo, câu hỏi/câu trả lời và revision do người dùng thay đổi vẫn được lưu trong PostgreSQL. Đây là dữ liệu cần cho tính toán và lịch sử nghiệp vụ. Citation trong answer result, assessment và response idempotency chỉ lưu ID/locator; quote, text, giá trị cell và công thức được resolve theo yêu cầu từ R2. Câu trả lời đã gửi vẫn là bản ghi hội thoại bất biến.
 
 Migration xóa cột khỏi database đang chạy nhưng không xóa các bản sao nằm trong backup/PITR của Supabase; thời hạn lưu backup do nhà cung cấp cấu hình. Không chạy migration này trên DB production nếu chưa biết quy trình backup và thời hạn retention áp dụng.
 
@@ -78,7 +78,7 @@ Hiện code có cache theo đường dẫn runtime. TTL, giới hạn tổng dun
 
 ## Migrations và triển khai
 
-Worktree có migrations 0017, 0018 và 0019. 0018 tạo representation/binding/rendition và hỗ trợ nguồn nhiều định dạng; 0019 loại cột toàn văn `source_regions.extracted_text`. Trạng thái schema của Supabase/RDS cụ thể phải đọc bằng Alembic trước khi deploy; file migration trong repo không chứng minh migration đã chạy trên môi trường thật.
+Branch có migrations 0017–0020. 0018 tạo representation/binding/rendition, 0019 bỏ toàn văn `source_regions.extracted_text`, 0020 chuyển evidence text sang source reference và dọn payload cell/citation XLSX. Trước khi apply 0020 trên DB thật, chạy preflight read-only để kiểm tra từng text evidence có mặt khớp trong artifact R2 theo SHA-256. Trạng thái schema Supabase/RDS phải đọc bằng Alembic; file migration trong repo không chứng minh schema đã cập nhật trên môi trường thật.
 
 Chạy migration bằng lệnh dự án từ `services/backend` sau khi cấu hình `DATABASE_URL` đúng DB và xác nhận backup; xem `scripts/migrate.ps1` hoặc `scripts/migrate.sh`. Không dùng chuỗi `DATABASE_URL` từ log để chẩn đoán và không commit credentials.
 
@@ -89,6 +89,16 @@ uv run alembic heads
 uv run alembic upgrade head
 uv run alembic current
 ```
+
+Preflight trước khi migration xóa text nguồn:
+
+```powershell
+$env:PERSISTENCE_BACKEND = "postgres"
+$env:STORAGE_BACKEND = "r2"
+python scripts/preflight_evidence_text_migration.py
+```
+
+Script chỉ đọc PostgreSQL và R2, tải artifact vào thư mục tạm rồi xóa sau khi chạy. Nó kiểm tra evidence key, nội dung text khớp, SHA-256 và metadata kích thước object; lỗi sẽ dừng và không sửa dữ liệu. Chỉ chạy `alembic upgrade head` khi preflight báo `PREFLIGHT OK`.
 
 Nếu môi trường không dùng `uv`, chạy cùng lệnh `alembic` trong virtualenv đã cài dependencies. Kiểm tra `current` bằng `head` sau triển khai. Không rollback 0019 để khôi phục nội dung đã xóa; dùng bản backup trước migration nếu cần khôi phục.
 

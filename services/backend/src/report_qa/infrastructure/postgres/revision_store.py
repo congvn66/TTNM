@@ -15,6 +15,40 @@ from uuid import UUID, uuid4
 from .connections import connection as database_connection
 
 
+_SOURCE_CITATION_PAYLOAD_FIELDS = {
+    "quote", "text", "raw_text", "source_text", "excerpt", "value", "display_value",
+    "raw_value", "formula", "cached_value",
+}
+
+
+def strip_source_citation_payload(value: Any, *, inside_citation: bool = False) -> Any:
+    """Recursively remove copied source text/value fields from citation objects."""
+    if isinstance(value, dict):
+        inside_citation = inside_citation or "source_region_id" in value
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if inside_citation and key in _SOURCE_CITATION_PAYLOAD_FIELDS:
+                continue
+            result[key] = strip_source_citation_payload(
+                item,
+                inside_citation=inside_citation or key.casefold() == "citations",
+            )
+        return result
+    if isinstance(value, list):
+        return [strip_source_citation_payload(item, inside_citation=inside_citation) for item in value]
+    return value
+
+
+def citation_references(citations: Any) -> list[dict[str, Any]]:
+    """Persist citation locators without copying their source payload into PostgreSQL."""
+    if not isinstance(citations, list):
+        return []
+    # The legacy PDF citation shape is {page,bbox,quote}; it has no
+    # source_region_id, so start in citation context instead of relying on ID.
+    return [strip_source_citation_payload(citation, inside_citation=True)
+            for citation in citations if isinstance(citation, dict)]
+
+
 class PostgresRevisionStore:
     def __init__(self, database_url: str) -> None:
         import psycopg
@@ -106,9 +140,8 @@ class PostgresRevisionStore:
             value_kind = str(item.get("value_kind") or ("number" if numeric is not None or source_type in {"table", "chart"} else "text"))
             data_status = str(item.get("data_status") or "valid")
             raw_value = numeric if value_kind == "number" else None
-            raw_text = item.get("raw_text") if value_kind == "text" else None
-            self._execute("""INSERT INTO extracted_evidences (id,extraction_run_id,source_region_id,value_kind,raw_value,raw_text,semantic,data_status,extraction_method,confidence)
-                           VALUES (%s,%s,%s,%s,%s::numeric,%s,%s::jsonb,%s,%s,%s)""", (evidence_id, run_id, region_id, value_kind, raw_value, raw_text, self._json(item["semantic"]), data_status, self._db_method(item["extraction_method"]), item.get("confidence")))
+            self._execute("""INSERT INTO extracted_evidences (id,extraction_run_id,source_region_id,value_kind,raw_value,semantic,data_status,extraction_method,confidence)
+                           VALUES (%s,%s,%s,%s,%s::numeric,%s::jsonb,%s,%s,%s)""", (evidence_id, run_id, region_id, value_kind, raw_value, self._json(item["semantic"]), data_status, self._db_method(item["extraction_method"]), item.get("confidence")))
         return run_id
 
     def attach_source(self, owner_id: UUID, chat_id: UUID, document_version_id: UUID, extraction_run_id: UUID) -> UUID:
@@ -123,7 +156,7 @@ class PostgresRevisionStore:
         """Create immutable initial working copies, once per chat/source fact."""
         rows = self._execute(
             """SELECT ee.id AS extracted_id, ee.extraction_run_id, ee.value_kind, ee.raw_value::text AS raw_value,
-                      ee.raw_text, ee.semantic, ee.data_status, sr.meta->>'evidence_key' AS evidence_key
+                      ee.semantic, ee.data_status, sr.meta->>'evidence_key' AS evidence_key
                  FROM chat_sources cs JOIN chats c ON c.id=cs.chat_id
                  JOIN extracted_evidences ee ON ee.extraction_run_id=cs.extraction_run_id
                  JOIN source_regions sr ON sr.id=ee.source_region_id
@@ -140,7 +173,7 @@ class PostgresRevisionStore:
             self._execute("""INSERT INTO chat_evidences (id,chat_id,chat_source_id,extracted_evidence_id,extraction_run_id)
                            VALUES (%s,%s,%s,%s,%s)""", (chat_evidence_id, chat_id, chat_source_id, row["extracted_id"], row["extraction_run_id"]))
             self._execute("""INSERT INTO evidence_revisions (id,chat_id,chat_evidence_id,revision_no,value_kind,numeric_value,text_value,semantic,data_status,verification_status,action)
-                           VALUES (%s,%s,%s,1,%s,%s::numeric,%s,%s::jsonb,%s,'unverified','initialize')""", (revision_id, chat_id, chat_evidence_id, row["value_kind"], row["raw_value"], row["raw_text"], self._json(row["semantic"]), row["data_status"]))
+                           VALUES (%s,%s,%s,1,%s,%s::numeric,NULL,%s::jsonb,%s,'unverified','initialize')""", (revision_id, chat_id, chat_evidence_id, row["value_kind"], row["raw_value"], self._json(row["semantic"]), row["data_status"]))
             self._execute("UPDATE chat_evidences SET current_revision_id=%s WHERE id=%s", (revision_id, chat_evidence_id))
             result[str(row["evidence_key"])] = revision_id
         return result
@@ -154,8 +187,10 @@ class PostgresRevisionStore:
         user_id, assistant_id, revision_id = uuid4(), uuid4(), uuid4()
         self._execute("INSERT INTO messages (id,chat_id,role,content,sequence_no,status) VALUES (%s,%s,'user',%s,%s,'accepted')", (user_id, chat_id, question, sequence))
         self._execute("INSERT INTO messages (id,chat_id,role,content,reply_to_message_id,sequence_no,status) VALUES (%s,%s,'assistant',%s,%s,%s,'completed')", (assistant_id, chat_id, answer_text, user_id, sequence + 1))
+        assessment = {"trace_id": answer.get("trace_id"), "citations": citation_references(answer.get("citations", []))}
+        result = strip_source_citation_payload(answer.get("calculation_result") or answer.get("structured_answer", {}))
         self._execute("""INSERT INTO answer_revisions (id,chat_id,message_id,revision_no,answer_status,question_context,operation,result,answer_text,assessment,input_data_revision)
-                       VALUES (%s,%s,%s,1,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s::jsonb,%s)""", (revision_id, chat_id, assistant_id, status, self._json(answer.get("question_plan", {})), self._json((answer.get("question_plan") or {}).get("operation")), self._json(answer.get("calculation_result") or answer.get("structured_answer", {})), answer_text, self._json({"trace_id": answer.get("trace_id"), "citations": answer.get("citations", [])}), chat[0]["data_revision"]))
+                       VALUES (%s,%s,%s,1,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s::jsonb,%s)""", (revision_id, chat_id, assistant_id, status, self._json(answer.get("question_plan", {})), self._json((answer.get("question_plan") or {}).get("operation")), self._json(result), answer_text, self._json(assessment), chat[0]["data_revision"]))
         self._execute("UPDATE messages SET current_answer_revision_id=%s WHERE id=%s", (revision_id, assistant_id))
         for index, evidence_revision_id in enumerate(evidence_revision_ids):
             self._execute("INSERT INTO answer_inputs (answer_revision_id,evidence_revision_id,chat_id,role,param_key) VALUES (%s,%s,%s,'operand',%s)", (revision_id, evidence_revision_id, chat_id, f"operand_{index + 1}"))
@@ -165,7 +200,7 @@ class PostgresRevisionStore:
     def put_idempotency_response(self, owner_id: UUID, route: str, key: str, request_hash: str, response: dict[str, Any]) -> None:
         self._execute("""INSERT INTO request_keys (owner_id,route,key,request_hash,response,expires_at)
                        VALUES (%s,%s,%s,%s,%s::jsonb,now() + interval '24 hours')
-                       ON CONFLICT (owner_id,route,key) DO UPDATE SET request_hash=EXCLUDED.request_hash,response=EXCLUDED.response""", (owner_id, route, key, request_hash, self._json(response)))
+                       ON CONFLICT (owner_id,route,key) DO UPDATE SET request_hash=EXCLUDED.request_hash,response=EXCLUDED.response""", (owner_id, route, key, request_hash, self._json(strip_source_citation_payload(response))))
 
     def get_idempotency_response(self, owner_id: UUID, route: str, key: str, request_hash: str) -> dict[str, Any] | None:
         rows = self._execute("SELECT request_hash,response FROM request_keys WHERE owner_id=%s AND route=%s AND key=%s AND expires_at > now()", (owner_id, route, key))
