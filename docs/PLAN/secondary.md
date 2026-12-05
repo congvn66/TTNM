@@ -157,7 +157,7 @@ Rà soát checkout `aaron/saturday-work` ngày 29/11/2026. Đường dẫn backe
 |---|---|---|---|
 | P0.1 | worker/runner.py:complete_answer_job, run; infrastructure/postgres/job_queue.py:can_publish, succeed | Guard, lưu answer và ack job riêng transaction | PublishAnswer service dùng một connection/CAS |
 | P0.2 | infrastructure/postgres/runtime_store.py:INSERT answer_revisions/answer_inputs; docs/initial-schema.sql:answer_scopes | Có input_data_revision hằng 0, chưa ghi scopes runtime tương ứng | Snapshot builder, dependency resolver, legacy provenance policy |
-| P0.3 | worker/runner.py:_heartbeat_loop dùng os._exit(75) | Hủy task có thể làm chết process, restart tùy launcher | Supervisor nhất quán Windows/Linux, child process task nặng |
+| P0.3 | worker/runner.py:_heartbeat_loop dùng os._exit(75) | Đã thêm supervisor tách answer/background lane bằng process và restart lane bị hủy; chưa smoke test với queue thật trên Windows/Linux | Smoke test process lifecycle, graceful shutdown và reclaim lease; xem kết quả đợt 1 tại [Plan 22](22-system-audit-and-improvement-plan.md#10-báo-cáo-triển-khai-đợt-1) |
 | P0.4 | infrastructure/integrations.py và queue claim/heartbeat | Health chưa chứng minh có consumer đúng kind | Worker heartbeat/capability/lane readiness |
 | P1.2/P1.3 | api/main.py, runtime_store.py:_sync_document/session sync | Snapshot cũ có thể ghi metadata/status cũ; list rộng | Command repository, guarded updates và cursor queries |
 | P1.4 | Planner/assistant/provider adapters | Context/semantics chưa thống nhất mọi branch | QuestionPlan có version, manifest và golden tests |

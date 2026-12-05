@@ -35,7 +35,7 @@ const renderApp = () => render(<ThemeProvider><ReaderApp /></ThemeProvider>);
 it("opens on the home screen with the drop zone, the sample and the reports in the sidebar", async () => {
   api();
   renderApp();
-  expect(await screen.findByText("Kéo tệp PDF vào đây")).toBeTruthy();
+  expect(await screen.findByText("Kéo tài liệu vào đây")).toBeTruthy();
   expect(screen.getByText("Xem báo cáo mẫu")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Bao-cao" }));
   expect(await screen.findByText(/Báo cáo doanh thu quý 2\/2026/)).toBeTruthy();

@@ -422,3 +422,23 @@ Lỗi được trả theo FastAPI envelope hiện hành `detail:{code,message}`.
 `OBJECT_STORAGE_UNAVAILABLE`. Owner không sở hữu upload nhận 404 để không tiết
 lộ sự tồn tại của resource. Signed URL hết hạn có thể yêu cầu renew nếu intent
 còn trạng thái `created`; complete replay không được tạo document/job trùng.
+
+## 17. Đọc nguồn đa định dạng
+
+Các response đọc PDF gốc, SourceRegion và cửa sổ Excel đặt `Cache-Control: private, no-store`, `Pragma: no-cache` và `Vary: Cookie, Authorization`. UI chỉ dùng bộ nhớ trình duyệt giới hạn theo cửa sổ; không lưu nội dung nguồn trong localStorage/sessionStorage. Đây là chính sách triển khai hiện tại; ETag/private revalidation ở đề xuất tổng quát chưa được bật.
+
+Các route nguồn yêu cầu cùng quyền sở hữu session/document như route tài liệu. `source_region_id` chỉ định vị trong đúng `document_version_id`; client không tự gửi đường dẫn storage hay locator có quyền.
+
+| Method | Endpoint | Hành vi |
+|---|---|---|
+| GET | `/api/v1/sessions/{session_id}/documents/{document_id}/source?offset=0&limit=40` | Trả manifest/outline và một cửa sổ SourceRegion. `limit` tối đa 64; phần SourceRegion của response tối đa xấp xỉ 768 KiB, nhưng không cắt một region/citation ở giữa. `next_offset` là offset thực tế của trang sau, không suy ra bằng `offset + limit`. Outline giới hạn 200 mục và có `outline_truncated`. |
+| GET | `/api/v1/sessions/{session_id}/documents/{document_id}/source-regions/{source_region_id}` | Resolve citation trong artifact đúng phiên bản. Với Markdown/DOCX có `source_offset` để mở cửa sổ quanh đoạn; với XLSX, vùng chỉ xuất hiện sau khi đã đọc theo câu hỏi và có thể không có offset tuần tự. |
+| GET | `/api/v1/sessions/{session_id}/documents/{document_id}/sheets/{sheet_name}/range?cell_range=A1:P32` | Đọc một vùng workbook theo yêu cầu; giới hạn 64 hàng × 16 cột. Giữ riêng giá trị gốc, công thức và kết quả đã lưu. Không chạy lại công thức Excel. |
+
+Trong luồng hỏi đáp Excel, tối đa ba vùng do bộ chọn nguồn đề xuất được đọc; context gửi model bị giới hạn 256 ô và 48.000 ký tự JSON. Ô trống thuần được bỏ khỏi prompt. Nếu ô/vùng bị lược vì ngân sách hoặc nội dung một ô vượt giới hạn, trace đánh dấu coverage và câu trả lời phải nêu rằng chỉ dựa trên phần đã gửi; không được kết luận toàn sheet.
+
+Client phải dùng `next_offset` từ response, bỏ qua response cũ khi đổi tài liệu, và định vị citation bằng `source_region_id` thay vì đoán page/chunk size. Markdown/DOCX được hiển thị thành nội dung reflow; locator lần lượt là dòng/block hoặc ô bảng, không giả lập trang PDF. XLSX dùng sheet và địa chỉ ô. PDF tiếp tục dùng PdfStage và bbox/page hiện có.
+
+Answer mới trả quote để UI hiển thị ngay. PostgreSQL chỉ lưu locator của citation trong lịch sử và response idempotency; khi người dùng mở citation, UI gọi `GET .../source-regions/{source_region_id}` để lấy nội dung theo phiên bản. Vì vậy citation trong lịch sử hoặc response replay có thể không mang trường `quote` hoặc `text`; client phải dựa vào ID/locator để mở nguồn.
+
+Lỗi chuẩn: `404 DOCUMENT_NOT_FOUND` hoặc `SOURCE_REGION_NOT_FOUND`, `409 EXTRACTION_NOT_READY`, `415 SOURCE_FORMAT_NOT_SUPPORTED`, `422 INVALID_CELL_RANGE`/`XLSX_RANGE_LIMIT`. Client giữ câu hỏi/nội dung đang xem, hiển thị cách thử lại khi phù hợp, và không diễn giải lỗi nguồn thành câu trả lời rỗng.

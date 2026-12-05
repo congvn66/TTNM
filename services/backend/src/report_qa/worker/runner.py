@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import multiprocessing
 import os
 import signal
 import threading
@@ -41,6 +42,14 @@ from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
 
 logger = logging.getLogger("report_qa.worker")
 STOP = False
+CANCELLED_EXIT_CODE = 75
+HEARTBEAT_SECONDS = 10
+SUPPORTED_JOB_KINDS = (
+    "answer_question",
+    "extract_document",
+    "prefetch_chart",
+    "validate_uploaded_object",
+)
 # Expired guests are removed this often, between jobs, by whichever worker gets the lock.
 CLEANUP_EVERY_SECONDS = 3600
 
@@ -167,11 +176,9 @@ def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_
     save_session(session, owner_id)
 
 
-# A reading is one long library call that cannot be stopped from inside, so a
-# worker whose job is cancelled exits with this code and start_worker.sh starts
-# it again: the cancelled job stops holding a worker within HEARTBEAT_SECONDS.
-CANCELLED_EXIT_CODE = 75
-HEARTBEAT_SECONDS = 10
+# A running library call cannot always be interrupted. The CLI therefore runs
+# the answer and background lanes in separate processes; this exit only reaps
+# the process that owns the cancelled job, never the other lane.
 
 
 def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, stop: threading.Event, lease_lost: threading.Event | None = None) -> None:
@@ -205,6 +212,7 @@ def run(
     worker_id: str | None = None,
     once: bool = False,
     kinds_override: list[str] | None = None,
+    stop_event: Any | None = None,
 ) -> None:
     if settings.persistence_backend != "postgres":
         raise RuntimeError("worker requires PERSISTENCE_BACKEND=postgres")
@@ -220,12 +228,15 @@ def run(
     kinds = kinds_override
     if kinds is None:
         kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()] or None
-    advertised_kinds = kinds or ["extract_document", "answer_question", "recalculate_answer", "purge_resource", "validate_uploaded_object", "prefetch_chart"]
+    advertised_kinds = kinds or list(SUPPORTED_JOB_KINDS)
+    unsupported = sorted(set(advertised_kinds) - set(SUPPORTED_JOB_KINDS))
+    if unsupported:
+        raise ValueError(f"unsupported worker job kinds: {', '.join(unsupported)}")
     reconnect_delay = max(1.0, poll_seconds)
     next_cleanup = 0.0
     next_upload_cleanup = 0.0
     next_worker_heartbeat = 0.0
-    while not STOP:
+    while not STOP and not (stop_event and stop_event.is_set()):
         if hasattr(queue, "heartbeat_worker") and time.monotonic() >= next_worker_heartbeat:
             next_worker_heartbeat = time.monotonic() + 10
             try:
@@ -254,13 +265,19 @@ def run(
             logger.error("queue unavailable; retrying in %.1fs error=%s", reconnect_delay, type(exc).__name__)
             if once:
                 raise
-            time.sleep(min(30.0, reconnect_delay))
+            if stop_event:
+                stop_event.wait(min(30.0, reconnect_delay))
+            else:
+                time.sleep(min(30.0, reconnect_delay))
             reconnect_delay = min(30.0, reconnect_delay * 2)
             continue
         if job is None:
             if once:
                 return
-            time.sleep(poll_seconds)
+            if stop_event:
+                stop_event.wait(poll_seconds)
+            else:
+                time.sleep(poll_seconds)
             continue
         job_id = UUID(job["id"])
         lease_token = UUID(job["lease_token"])
@@ -348,6 +365,62 @@ def run(
             heartbeat.join(timeout=1)
 
 
+def _run_worker_lane(poll_seconds: float, worker_id: str, kinds: list[str], stop_event: Any) -> None:
+    global STOP
+    STOP = False
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    run(poll_seconds=poll_seconds, worker_id=worker_id, kinds_override=kinds, stop_event=stop_event)
+
+
+def _supervise_worker_lanes(poll_seconds: float) -> None:
+    """Run answer and document work in separate restartable OS processes."""
+    context = multiprocessing.get_context("spawn")
+    stop_event = context.Event()
+    base_id = os.getenv("SOURCELENS_WORKER_ID") or f"worker-{os.getpid()}"
+    lane_specs = [
+        (f"{base_id}-answers", ["answer_question"]),
+        (f"{base_id}-background", ["extract_document", "validate_uploaded_object", "prefetch_chart"]),
+    ]
+    processes = []
+    restart_after: dict[str, float] = {}
+
+    def start_lane(worker_id: str, kinds: list[str]):
+        process = context.Process(
+            target=_run_worker_lane,
+            args=(poll_seconds, worker_id, kinds, stop_event),
+            name=worker_id,
+            daemon=False,
+        )
+        process.start()
+        logger.info("worker lane started worker_id=%s pid=%s kinds=%s", worker_id, process.pid, ",".join(kinds))
+        return process
+
+    for worker_id, kinds in lane_specs:
+        processes.append((worker_id, kinds, start_lane(worker_id, kinds)))
+    try:
+        while not STOP:
+            for index, (worker_id, kinds, process) in enumerate(processes):
+                if process.is_alive():
+                    continue
+                process.join()
+                now = time.monotonic()
+                if now < restart_after.get(worker_id, 0):
+                    continue
+                logger.error("worker lane exited worker_id=%s exit_code=%s; restarting", worker_id, process.exitcode)
+                processes[index] = (worker_id, kinds, start_lane(worker_id, kinds))
+                restart_after[worker_id] = now + 1.0
+            time.sleep(0.25)
+    finally:
+        stop_event.set()
+        for _worker_id, _kinds, process in processes:
+            process.join(timeout=15)
+            if process.is_alive():
+                logger.warning("terminating worker lane after shutdown timeout pid=%s", process.pid)
+                process.terminate()
+                process.join(timeout=5)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the durable PostgreSQL worker.")
     parser.add_argument("--once", action="store_true", help="Claim at most one job, useful for smoke tests.")
@@ -361,32 +434,9 @@ def main() -> None:
         run(poll_seconds=poll_seconds, once=args.once)
         return
 
-    # Keep interactive answers independent from long extraction/DePlot jobs.
-    # Deployments may still opt into explicit one-lane workers through
-    # SOURCELENS_WORKER_KINDS.
-    base_id = os.getenv("SOURCELENS_WORKER_ID") or f"worker-{os.getpid()}"
-    answer_thread = threading.Thread(
-        target=run,
-        kwargs={
-            "poll_seconds": poll_seconds,
-            "worker_id": f"{base_id}-answers",
-            "kinds_override": ["answer_question"],
-        },
-        name="answer-worker",
-        daemon=True,
-    )
-    answer_thread.start()
-    run(
-        poll_seconds=poll_seconds,
-        worker_id=f"{base_id}-background",
-        kinds_override=[
-            "extract_document",
-            "recalculate_answer",
-            "purge_resource",
-            "validate_uploaded_object",
-            "prefetch_chart",
-        ],
-    )
+    # Cancellation reaps only the child which owns that job. It must not kill
+    # the answer/document lane sibling as it did when lanes shared a process.
+    _supervise_worker_lanes(poll_seconds)
 
 
 if __name__ == "__main__":

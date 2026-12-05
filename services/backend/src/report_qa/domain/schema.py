@@ -1,4 +1,4 @@
-"""Machine-readable inventory of the 23 data-design tables.
+"""Machine-readable inventory of core tables in the base and multi-format schema.
 
 This is deliberately metadata, not an ORM model. It lets code/tests assert
 ownership and append-only policy before a SQLAlchemy mapping is introduced.
@@ -24,9 +24,12 @@ TABLES: tuple[TableSpec, ...] = (
     TableSpec("projects", "library", requires_owner_scope=True),
     TableSpec("documents", "library", requires_owner_scope=True),
     TableSpec("document_versions", "library", requires_owner_scope=True),
+    TableSpec("document_representations", "extraction", requires_owner_scope=True),
+    TableSpec("document_renditions", "extraction", requires_owner_scope=True),
     TableSpec("project_documents", "library", requires_owner_scope=True),
     TableSpec("extraction_runs", "extraction", requires_owner_scope=True),
     TableSpec("source_regions", "extraction", append_only=True, requires_owner_scope=True),
+    TableSpec("source_region_bindings", "extraction", append_only=True, requires_owner_scope=True),
     TableSpec("extracted_evidences", "extraction", append_only=True, requires_owner_scope=True),
     TableSpec("chats", "conversation", requires_owner_scope=True),
     TableSpec("chat_sources", "conversation", requires_owner_scope=True),
@@ -48,7 +51,7 @@ def table_names() -> tuple[str, ...]:
     return tuple(item.name for item in TABLES)
 
 
-def validate_table_inventory(expected_count: int = 23) -> None:
+def validate_table_inventory(expected_count: int = 26) -> None:
     names = table_names()
     if len(names) != expected_count or len(set(names)) != len(names):
         raise RuntimeError("data-design table inventory is incomplete or duplicated")

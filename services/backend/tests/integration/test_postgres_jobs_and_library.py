@@ -169,6 +169,57 @@ def test_moving_a_chat_moves_its_reports_out_of_the_old_project_and_the_old_proj
     assert library.archive_project(old, None)["status"] == "archived"
 
 
+def test_moving_a_folder_moves_its_subtree_and_library_documents_atomically(monkeypatch):
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    old = UUID(library.create_project(library.ProjectCreateRequest(name=f"Nguồn {uuid4()}"), None)["project"]["id"])
+    target = UUID(library.create_project(library.ProjectCreateRequest(name=f"Đích {uuid4()}"), None)["project"]["id"])
+    root = library.create_folder(old, library.FolderCreateRequest(name="Báo cáo"), None)["folder"]
+    child = library.create_folder(old, library.FolderCreateRequest(name="Quý 1", parent_id=root["id"]), None)["folder"]
+    session = _save(owner, _session(owner, status="ready", project_id=str(old)))
+    document_id = UUID(session["documents"][0]["id"])
+    library.update_project_document(
+        old, document_id,
+        library.ProjectDocumentUpdateRequest(folder_id=UUID(child["id"]), expected_version=1), None,
+    )
+
+    result = library.move_folder_to_project(
+        UUID(root["id"]), library.FolderProjectMoveRequest(project_id=target, expected_version=1), None,
+    )
+
+    assert result["folders_moved"] == 2
+    assert result["documents_moved"] == 1
+    moved = {row["id"]: row for row in _q("SELECT id,project_id,parent_id FROM folders WHERE id=ANY(%s)", ([UUID(root["id"]), UUID(child["id"])],))}
+    assert moved[UUID(root["id"])] == {"id": UUID(root["id"]), "project_id": target, "parent_id": None}
+    assert moved[UUID(child["id"])] == {"id": UUID(child["id"]), "project_id": target, "parent_id": UUID(root["id"])}
+    assert _q("SELECT project_id,folder_id FROM project_documents WHERE document_id=%s", (document_id,)) == [
+        {"project_id": target, "folder_id": UUID(child["id"])},
+    ]
+
+
+def test_moving_a_document_updates_its_project_library_membership(monkeypatch):
+    from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
+
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    source = UUID(library.create_project(library.ProjectCreateRequest(name=f"Nguá»“n {uuid4()}"), None)["project"]["id"])
+    target = UUID(library.create_project(library.ProjectCreateRequest(name=f"ÄÃ­ch {uuid4()}"), None)["project"]["id"])
+    session = _save(owner, _session(owner, status="ready", project_id=str(source)))
+    document_id = UUID(session["documents"][0]["id"])
+
+    result = library.move_project_document(
+        source, document_id, library.ProjectDocumentMoveRequest(project_id=target), None,
+    )
+
+    assert result["moved"] is True
+    assert _q("SELECT project_id,folder_id FROM project_documents WHERE document_id=%s", (document_id,)) == [
+        {"project_id": target, "folder_id": None},
+    ]
+    catalog = PostgresRuntimeStore(DATABASE_URL, owner).load_catalog()
+    report = next(document for chat in catalog["sessions"].values() for document in chat["documents"] if document["id"] == str(document_id))
+    assert report["project_id"] == str(target)
+
+
 def test_a_project_whose_reports_are_deleted_can_be_deleted(monkeypatch):
     owner = _owner()
     library = _library(monkeypatch, owner)

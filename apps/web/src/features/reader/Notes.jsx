@@ -286,8 +286,14 @@ function SourcesDetails({ answer, id, activeKey, onFocus, scanned, edited = [], 
   return <details className="rd-sources" onToggle={(event) => { if (event.currentTarget.open) { const node = event.currentTarget; window.requestAnimationFrame(() => node.scrollIntoView({ block: "nearest", behavior: scrollBehavior() })); } }}>
     <summary>{label}{pages.length ? ` · tr. ${pages.join(", ")}` : ""}</summary>
     {rows.length > 0 && <ul className="rd-source-list">{rows.map((row) => <li key={row.key}><button type="button" className={activeKey === row.key ? "active" : ""} onClick={() => onFocus(row)}><span>Trang {row.page} · {row.label || "số trong bảng"}</span><b>{row.value}</b></button></li>)}</ul>}
-    {quotes.map((quote, index) => <button type="button" key={index} className="rd-quote" onClick={() => onFocus({ page: quote.page, boxes: quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>“{quote.quote}”
-      <small>Trang {quote.page}{scanned ? " · bản scan" : ""}{correctedIn(quote.quote).map((item) => ` · ${item.printed} đã sửa thành ${item.value}`).join("")}</small></button>)}
+    {quotes.map((quote, index) => {
+      const native = Boolean(quote.source_region_id);
+      const location = quote.label || (quote.page ? `Trang ${quote.page}` : "Vị trí trong tài liệu");
+      return <button type="button" key={index} className={`rd-quote${activeKey === quote.source_region_id ? " active" : ""}`} onClick={() => onFocus(native
+        ? { source_region_id: quote.source_region_id, origins: quote.origins ?? [], selector: quote.selector, quote: quote.quote, label: location, key: quote.source_region_id }
+        : { page: quote.page, boxes: quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>“{quote.quote}”
+        <small>{location}{!native && scanned ? " · bản scan" : ""}{correctedIn(quote.quote).map((item) => ` · ${item.printed} đã sửa thành ${item.value}`).join("")}</small></button>;
+    })}
     {formulas.map((formula, index) => <div key={index} className="rd-formula"><span>Cách tính</span>{formula.substitution && <p>{formula.substitution}</p>}<ResultValue formula={formula} /></div>)}
   </details>;
 }

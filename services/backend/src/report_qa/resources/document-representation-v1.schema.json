@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sourcelens.local/contracts/document-representation-v1.schema.json",
+  "title": "SourceLens document representation descriptor v1",
+  "description": "Public descriptor for a versioned parse/index result; the original file remains immutable and stored separately.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "kind", "parser_name", "parser_version"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "format": "uuid"},
+    "document_version_id": {"type": "string", "format": "uuid"},
+    "kind": {"enum": ["legacy_pdf", "docling_json", "indexed_native"]},
+    "parser_name": {"type": "string", "minLength": 1, "maxLength": 128},
+    "parser_version": {"type": "string", "minLength": 1, "maxLength": 128},
+    "status": {"enum": ["queued", "processing", "ready", "failed", "retired"]},
+    "manifest": {"type": "object"},
+    "artifact_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "error_code": {"type": ["string", "null"], "maxLength": 128}
+  }
+}

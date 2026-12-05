@@ -7,8 +7,8 @@ steps, each committed on its own:
    sessions, but only while the row is still a guest and its time is up.
    From then on sign-up, sign-in and uploads refuse it, so nothing can
    move its reports to an account or add new ones.
-2. Purge. One transaction writes the list of the guest's files (each PDF and
-   every reading) on the user row and deletes every other row it owns,
+2. Purge. One transaction writes the list of the guest's files (originals,
+   representations, renditions and readings) on the user row and deletes every other row it owns,
    children first. Then the files are deleted from object storage and from
    this machine's disk, and last the user row. So no row ever points at a
    deleted file, and a failure after the rows are gone retries the files from
@@ -65,6 +65,13 @@ PURGE_STATEMENTS = (
     "DELETE FROM document_versions WHERE document_id IN (SELECT id FROM documents WHERE owner_id=%s)",
     "DELETE FROM documents WHERE owner_id=%s",
 )
+MULTI_FORMAT_PURGE_STATEMENTS = (
+    "DELETE FROM source_region_bindings WHERE document_version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.owner_id=%s)",
+    "DELETE FROM document_renditions WHERE document_version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.owner_id=%s)",
+    # document_versions points back to its active representation with RESTRICT.
+    "UPDATE document_versions SET active_representation_id=NULL WHERE document_id IN (SELECT id FROM documents WHERE owner_id=%s)",
+    "DELETE FROM document_representations WHERE document_version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.owner_id=%s)",
+)
 # Folders reference their parent (RESTRICT): delete leaves until none is left.
 _DELETE_LEAF_FOLDERS = """DELETE FROM folders f WHERE f.owner_id=%s
                           AND NOT EXISTS (SELECT 1 FROM folders c WHERE c.parent_id=f.id)"""
@@ -72,7 +79,7 @@ _DELETE_LEAF_FOLDERS = """DELETE FROM folders f WHERE f.owner_id=%s
 
 @dataclass(frozen=True, slots=True)
 class LocalCopies:
-    """This machine's copies of a document: the PDF, the readings and the number logs."""
+    """This machine's disposable copies of a document and its derived artifacts."""
 
     uploads: Path
     extractions: Path
@@ -92,15 +99,39 @@ def guest_documents(connection: Any, guest_id: Any) -> list[dict[str, str]]:
     return [{key: str(value) for key, value in row.items()} for row in rows]
 
 
-def stored_keys(storage: Any, document: dict[str, str]) -> list[str]:
-    """Every object-storage key of one document: its PDF and each reading.
+def _multi_format_schema_ready(connection: Any) -> bool:
+    row = connection.execute(
+        """SELECT to_regclass('public.document_representations') AS representations,
+                  to_regclass('public.document_renditions') AS renditions,
+                  to_regclass('public.source_region_bindings') AS bindings"""
+    ).fetchone()
+    return bool(row and row["representations"] and row["renditions"] and row["bindings"])
+
+
+def stored_keys(connection: Any, storage: Any, document: dict[str, str]) -> list[str]:
+    """Every object key owned by one version: original, readings and derivatives.
 
     A reading is uploaded as extractions/{document id}.{run id}.json (one per
-    reading, re-reads included) and again under the version's name.
+    reading, re-reads included) and again under the version's name. The
+    representation and rendition tables are the authoritative registry for
+    their additional immutable objects.
     """
     keys = [document["storage_key"], f"extractions/{document['version_id']}.json"]
     keys += storage.list_keys(f"extractions/{document['document_id']}.")
-    return list(dict.fromkeys(keys))
+    if _multi_format_schema_ready(connection):
+        representations = connection.execute(
+            "SELECT artifact_storage_key FROM document_representations WHERE document_version_id=%s",
+            (document["version_id"],),
+        ).fetchall()
+        renditions = connection.execute(
+            "SELECT storage_key FROM document_renditions WHERE document_version_id=%s",
+            (document["version_id"],),
+        ).fetchall()
+        keys.extend(row["artifact_storage_key"] for row in representations if row["artifact_storage_key"])
+        keys.extend(row["storage_key"] for row in renditions if row["storage_key"])
+    # Validate keys before they are persisted as a retry list. A corrupt row
+    # must fail the purge rather than cause deletion outside the storage namespace.
+    return list(dict.fromkeys(validate_object_key(str(key)) for key in keys if key))
 
 
 def claim_expired_guests(connection: Any, limit: int = BATCH) -> list[Any]:
@@ -126,7 +157,7 @@ def _delete_rows(connection: Any, storage: Any, guest_id: Any) -> list[dict[str,
     with connection.transaction():
         # Revision and reading rows are immutable (triggers); migration 0013 lets them go while this is on.
         connection.execute("SET LOCAL app.guest_purge = 'on'")
-        files = [{**document, "keys": stored_keys(storage, document)} for document in guest_documents(connection, guest_id)]
+        files = [{**document, "keys": stored_keys(connection, storage, document)} for document in guest_documents(connection, guest_id)]
         uploads = connection.execute(
             """SELECT a.staging_key,a.final_key FROM upload_attempts a JOIN upload_intents i ON i.id=a.upload_id WHERE i.owner_id=%s""",
             (guest_id,),
@@ -135,7 +166,12 @@ def _delete_rows(connection: Any, storage: Any, guest_id: Any) -> list[dict[str,
         if upload_keys:
             files.append({"keys": upload_keys})
         connection.execute("UPDATE users SET guest_cleanup_files=%s::jsonb WHERE id=%s", (json.dumps(files), guest_id))
-        for statement in PURGE_STATEMENTS:
+        statements = PURGE_STATEMENTS
+        if _multi_format_schema_ready(connection):
+            statements = (*statements[:statements.index(f"DELETE FROM source_regions WHERE {_IN_RUNS}")],
+                          *MULTI_FORMAT_PURGE_STATEMENTS,
+                          *statements[statements.index(f"DELETE FROM source_regions WHERE {_IN_RUNS}"):])
+        for statement in statements:
             connection.execute(statement, (guest_id,))
         while connection.execute(_DELETE_LEAF_FOLDERS, (guest_id,)).rowcount:
             pass

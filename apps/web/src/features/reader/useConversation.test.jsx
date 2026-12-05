@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
-import { clearQueryCache } from "../../shared/api/queryCache.js";
+import { clearQueryCache, queryClient } from "../../shared/api/queryCache.js";
 import { useConversation } from "./useConversation.js";
 import { friendlyError } from "./Notes.jsx";
 
@@ -31,6 +31,17 @@ function server({ messages = [], post, getDelay = null } = {}) {
 
 beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { clearQueryCache(); requestMock.mockReset(); vi.restoreAllMocks(); });
+
+it("shows a cached conversation immediately while a stale copy refreshes in the background", async () => {
+  let finish;
+  queryClient.setQueryData(["account", "person", "conversation", "s", "doc"], [user("q", "Doanh thu?")], { updatedAt: Date.now() - 20_000 });
+  server({ messages: [user("q", "Doanh thu?"), { id: "a", role: "assistant", document_id: "doc", body: "120" }], getDelay: () => new Promise((resolve) => { finish = resolve; }) });
+  const { result } = renderHook(() => useConversation(report, "person"));
+  expect(result.current.notes[0].question.body).toBe("Doanh thu?");
+  expect(result.current.loading).toBe(false);
+  await act(async () => { finish(); });
+  await waitFor(() => expect(result.current.notes[0].reply?.body).toBe("120"));
+});
 
 it("sends a question asked before the conversation loaded once, not twice (G2-4)", async () => {
   let loadNow;
@@ -91,14 +102,19 @@ it("says the server failed, not the network, when the server answers other reque
 
 it("keeps a failed question after a reload, and retries it with the same key (D2-12)", async () => {
   const state = server({ post: async () => { throw Object.assign(new Error("Hệ thống đang quá tải."), { status: 502, code: "AI_PROVIDER_UNAVAILABLE", detail: { provider_http_status: 429 } }); } });
-  const first = renderHook(() => useConversation(report));
+  const first = renderHook(() => useConversation(report, "account-a"));
   await waitFor(() => expect(first.result.current.loadedId).toBe("doc"));
   await act(async () => { await first.result.current.ask("Doanh thu?"); });
   const failed = first.result.current.pending[0];
   expect(friendlyError(failed.errorObject)).toBe("Hệ thống đang quá tải.");
   first.unmount();
 
-  const second = renderHook(() => useConversation(report));
+  const otherAccount = renderHook(() => useConversation(report, "account-b"));
+  await waitFor(() => expect(otherAccount.result.current.loadedId).toBe("doc"));
+  expect(otherAccount.result.current.pending).toHaveLength(0);
+  otherAccount.unmount();
+
+  const second = renderHook(() => useConversation(report, "account-a"));
   await waitFor(() => expect(second.result.current.pending.map((item) => [item.question, item.status])).toEqual([["Doanh thu?", "failed"]]));
   await act(async () => { await second.result.current.ask("Doanh thu?", second.result.current.pending[0].id); });
   expect(state.posts).toEqual([failed.key, failed.key]);

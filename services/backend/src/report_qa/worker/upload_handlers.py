@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from report_qa.api.object_storage_runtime import object_storage
+from report_qa.application.file_formats import FileFormatError, MAX_DOCUMENT_BYTES, inspect_document
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository, UploadRepositoryError
 
@@ -72,7 +73,26 @@ def _measure_pdf(path: Path, expected_size: int) -> tuple[str, int, int]:
     return digest.hexdigest(), size, page_count
 
 
-def _publish_upload(intent: dict[str, Any], *, sha256_hex: str, size: int, page_count: int, trace_id: str, job: dict[str, Any], queue: Any, lease_token: UUID) -> dict[str, Any]:
+def _measure_document(path: Path, intent: dict[str, Any]) -> tuple[str, int, dict[str, Any]]:
+    """Hash then inspect the immutable object using its registered parser."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_DOCUMENT_BYTES:
+                raise UploadValidationTerminal("DOCUMENT_TOO_LARGE")
+            digest.update(chunk)
+    if size != int(intent["expected_size"]):
+        raise UploadValidationTerminal("UPLOAD_SIZE_MISMATCH")
+    try:
+        inspected = inspect_document(path, str(intent["file_name"]), str(intent["declared_content_type"]))
+    except FileFormatError as exc:
+        raise UploadValidationTerminal(exc.code) from exc
+    return digest.hexdigest(), size, inspected
+
+
+def _publish_upload(intent: dict[str, Any], *, sha256_hex: str, size: int, page_count: int | None, trace_id: str, job: dict[str, Any], queue: Any, lease_token: UUID) -> dict[str, Any]:
     # Import the compatibility edge only at execution time. It provides the
     # existing document mapper and extraction enqueue transaction; this worker
     # does not create an alternate persistence schema.
@@ -101,6 +121,8 @@ def _publish_upload(intent: dict[str, Any], *, sha256_hex: str, size: int, page_
         "created_at": now,
         "file_url": f"/api/v1/sessions/{chat_id}/documents/{document_id}/file",
         "storage_name": storage_key,
+        "source_format": intent["source_format"],
+        "content_type": intent["declared_content_type"],
         "extraction_status": "queued",
         "page_count": page_count,
         "numeric_evidence_count": 0,
@@ -145,17 +167,18 @@ def validate_uploaded_object(payload: dict[str, Any], *, job: dict[str, Any], qu
     if not queue.can_publish(job_id=job_id, lease_token=lease_token, input_data_revision=None):
         raise UploadValidationTerminal("UPLOAD_VALIDATION_LEASE_LOST")
 
-    fd, raw_path = tempfile.mkstemp(prefix="sourcelens-upload-", suffix=".pdf")
+    suffix = Path(str(intent["file_name"])).suffix or ".bin"
+    fd, raw_path = tempfile.mkstemp(prefix="sourcelens-upload-", suffix=suffix)
     os.close(fd)
     path = Path(raw_path)
     try:
         object_storage.download_file(attempt["final_key"], path)
-        sha256_hex, size, page_count = _measure_pdf(path, int(intent["expected_size"]))
+        sha256_hex, size, metadata = _measure_document(path, intent)
         if intent.get("client_sha256") and sha256_hex.lower() != intent["client_sha256"].lower():
             raise UploadValidationTerminal("UPLOAD_HASH_MISMATCH")
         intent["_final_key"] = attempt["final_key"]
         intent["_trace_id"] = str(payload.get("trace_id") or "")
-        return _publish_upload(intent, sha256_hex=sha256_hex, size=size, page_count=page_count, trace_id=str(payload.get("trace_id") or ""), job=job, queue=queue, lease_token=lease_token)
+        return _publish_upload(intent, sha256_hex=sha256_hex, size=size, page_count=metadata.get("page_count"), trace_id=str(payload.get("trace_id") or ""), job=job, queue=queue, lease_token=lease_token)
     except UploadValidationTerminal as exc:
         repository.record_validation_failure(upload_id=upload_id, error_code=exc.code, retryable=False)
         try:

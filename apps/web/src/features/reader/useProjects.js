@@ -19,6 +19,7 @@ const NO_PROJECTS = [404, 405, 503];
 export function useProjects({ user = null, enabled = true } = {}) {
   const scope = user?.id ?? "public";
   const [projects, setProjects] = useState([]);
+  const [foldersByProject, setFoldersByProject] = useState({});
   const [available, setAvailable] = useState(false);
   // Only the latest load may change the list: a late reply (e.g. for an account just signed out
   // of) must not show that account's projects.
@@ -26,7 +27,7 @@ export function useProjects({ user = null, enabled = true } = {}) {
 
   const load = useCallback(async ({ force = false } = {}) => {
     const ticket = ++latest.current;
-    if (!enabled || !user) { setProjects([]); setAvailable(false); return []; }
+    if (!enabled || !user) { setProjects([]); setFoldersByProject({}); setAvailable(false); return []; }
     try {
       const list = await queryCache(["account", scope, "projects"], async (signal) => (await request("/api/v1/projects", { signal })).projects ?? [], { staleTime: 5000, gcTime: 600000, force });
       if (ticket === latest.current) { setProjects(list); setAvailable(true); }
@@ -60,7 +61,31 @@ export function useProjects({ user = null, enabled = true } = {}) {
     refresh().catch(() => {});
   }, [refresh]);
 
-  return { projects, available, reload: refresh, create, rename, remove };
+  const loadFolders = useCallback(async (project, { force = false } = {}) => {
+    const result = await queryCache(["account", scope, "library", project.id], async (signal) => request(`/api/v1/projects/${project.id}/library`, { signal }), { staleTime: 30000, gcTime: 600000, force });
+    setFoldersByProject((current) => ({ ...current, [project.id]: result.folders ?? [] }));
+    return result.folders ?? [];
+  }, [scope]);
+
+  const moveFolder = useCallback(async (folder, targetProject) => {
+    const sourceProject = folder.project_id ?? folder.projectId;
+    if (!sourceProject || sourceProject === targetProject.id) return;
+    await request(`/api/v1/folders/${folder.id}/project`, {
+      method: "PATCH", headers: JSON_HEADERS,
+      body: JSON.stringify({ project_id: targetProject.id, expected_version: folder.version ?? 1 }),
+    });
+    invalidateQueries(["account", scope, "library", sourceProject]);
+    invalidateQueries(["account", scope, "library", targetProject.id]);
+    const source = projects.find((item) => item.id === sourceProject);
+    await Promise.allSettled([
+      ...(source ? [loadFolders(source, { force: true })] : []),
+      loadFolders(targetProject, { force: true }),
+    ]);
+    refresh().catch(() => {});
+    return targetProject;
+  }, [loadFolders, projects, refresh, scope]);
+
+  return { projects, available, foldersByProject, loadFolders, moveFolder, reload: refresh, create, rename, remove };
 }
 
 /**

@@ -14,6 +14,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from report_qa.application.file_formats import FORMATS, FileFormatError, MAX_DOCUMENT_BYTES, verify_declared_format
 from report_qa.config import settings
 from report_qa.infrastructure.object_storage import ObjectStorageError
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
@@ -29,6 +30,19 @@ _MESSAGES = {
     "DIRECT_UPLOAD_UNAVAILABLE": "Tải trực tiếp chưa được bật cho môi trường này.",
     "UPLOAD_WORKER_UNAVAILABLE": "Dịch vụ xác minh tệp chưa sẵn sàng. Tệp chưa được gửi đi.",
     "PDF_REQUIRED": "Chỉ nhận tệp PDF.",
+    "UNSUPPORTED_FILE_TYPE": "Định dạng chưa được hỗ trợ. Hãy chọn PDF, Markdown, DOCX hoặc XLSX.",
+    "FILE_TYPE_MISMATCH": "Phần mở rộng và loại nội dung của tệp không khớp.",
+    "INVALID_OFFICE_DOCUMENT": "Tệp Office không đúng cấu trúc hoặc đã bị hỏng.",
+    "EMPTY_DOCUMENT": "Tệp không có nội dung.",
+    "DOCUMENT_TOO_LARGE": "Tệp lớn hơn 100 MiB.",
+    "INVALID_DOCX": "Không đọc được tài liệu Word này.",
+    "INVALID_XLSX": "Không đọc được bảng tính Excel này.",
+    "MARKDOWN_NOT_UTF8": "Tệp Markdown phải được mã hóa UTF-8.",
+    "MARKDOWN_BINARY_CONTENT": "Tệp Markdown chứa dữ liệu không phải văn bản.",
+    "DOCUMENT_EXPANSION_LIMIT": "Tệp nén có nội dung giải nén vượt giới hạn an toàn.",
+    "DOCUMENT_BLOCK_LIMIT": "Tài liệu có quá nhiều thành phần để xử lý an toàn.",
+    "XLSX_SHEET_LIMIT": "Bảng tính có quá nhiều sheet.",
+    "XLSX_DIMENSION_LIMIT": "Phạm vi bảng tính vượt giới hạn xử lý.",
     "EMPTY_PDF": "Tệp PDF đang trống.",
     "PDF_TOO_LARGE": "Tệp vượt quá giới hạn 100 MiB.",
     "UPLOAD_HASH_INVALID": "Mã kiểm tra tệp không hợp lệ.",
@@ -57,7 +71,7 @@ _MESSAGES = {
 class UploadCreateRequest(BaseModel):
     file_name: str = Field(min_length=1, max_length=255)
     byte_size: int = Field(gt=0)
-    content_type: str = Field(default="application/pdf", max_length=100)
+    content_type: str = Field(default="application/octet-stream", max_length=100)
     client_sha256: str | None = Field(default=None, max_length=64)
     target_chat_id: UUID | None = None
     folder_id: UUID | None = None
@@ -91,14 +105,17 @@ def _error(exc: UploadRepositoryError) -> HTTPException:
     return HTTPException(status_code=exc.status, detail={"code": exc.code, "message": _MESSAGES.get(exc.code, "Không thể xử lý lần tải lên.")})
 
 
-def _safe_name(value: str) -> str:
+def _safe_name(value: str, content_type: str) -> tuple[str, str, str]:
     name = _filename_controls.sub("", value.replace("\\", "/").split("/")[-1]).strip()
-    if not name.lower().endswith(".pdf"):
-        name += ".pdf"
+    spec = verify_declared_format(name, content_type)
+    extension = next((item for item in spec.extensions if name.casefold().endswith(item)), None)
+    if extension is None:
+        raise FileFormatError("UNSUPPORTED_FILE_TYPE")
     if len(name) > 255:
-        stem = name[:-4][:251].rstrip()
-        name = f"{stem}.pdf"
-    return name
+        suffix = extension
+        stem = name[:-len(suffix)][:255-len(suffix)].rstrip()
+        name = f"{stem}{suffix}"
+    return name, spec.key, spec.canonical_content_type
 
 
 def _upload_response(intent: dict[str, Any], attempt: dict[str, Any], *, include_url: bool = True) -> dict[str, Any]:
@@ -106,14 +123,15 @@ def _upload_response(intent: dict[str, Any], attempt: dict[str, Any], *, include
         "upload_id": intent["id"], "document_id": intent["document_id"], "status": intent["status"],
         "phase": "uploading" if intent["status"] == "created" else intent["status"],
         "attempt_no": int(attempt["attempt_no"]), "intent_expires_at": intent["intent_expires_at"],
-        "limits": {"max_bytes": 100 * 1024 * 1024},
+        "source_format": intent["source_format"],
+        "limits": {"max_bytes": MAX_DOCUMENT_BYTES},
     }
     if include_url and intent["status"] == "created":
         try:
             result["upload"] = {
                 "method": "PUT",
-                "url": object_storage.presign_put(attempt["staging_key"], content_type="application/pdf", expires_seconds=300),
-                "headers": {"Content-Type": "application/pdf"},
+                "url": object_storage.presign_put(attempt["staging_key"], content_type=intent["declared_content_type"], expires_seconds=300),
+                "headers": {"Content-Type": intent["declared_content_type"]},
                 "expires_at": attempt["signed_expires_at"].astimezone().isoformat() if hasattr(attempt["signed_expires_at"], "astimezone") else attempt["signed_expires_at"],
             }
         except ObjectStorageError as exc:
@@ -124,16 +142,19 @@ def _upload_response(intent: dict[str, Any], attempt: dict[str, Any], *, include
 def _create(*, owner_id: UUID, project_id: UUID, session_id: UUID | None, payload: UploadCreateRequest, key: str) -> dict[str, Any]:
     _available()
     try:
+        safe_name, _source_format, content_type = _safe_name(payload.file_name, payload.content_type)
         intent, attempt = _repo().create(
             owner_id=owner_id, project_id=project_id, session_id=session_id, target_chat_id=payload.target_chat_id,
-            folder_id=payload.folder_id, file_name=_safe_name(payload.file_name), byte_size=payload.byte_size,
-            content_type=payload.content_type, client_sha256=payload.client_sha256, idempotency_key=key,
+            folder_id=payload.folder_id, file_name=safe_name, byte_size=payload.byte_size,
+            content_type=content_type, client_sha256=payload.client_sha256, idempotency_key=key,
         )
         if intent["status"] == "created" and attempt["signed_expires_at"] <= datetime.now(timezone.utc):
             intent, attempt = _repo().renew(owner_id=owner_id, upload_id=UUID(intent["id"]))
         return _upload_response(intent, attempt)
     except UploadRepositoryError as exc:
         raise _error(exc) from exc
+    except FileFormatError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": _MESSAGES.get(exc.code, "Định dạng tệp không hợp lệ.")}) from exc
 
 
 def _no_store(response: Response) -> None:
@@ -155,31 +176,35 @@ def upload_capability(response: Response) -> dict[str, Any]:
     return {
         "enabled": enabled,
         "status": "available" if enabled else "waiting_for_validation_worker" if configured else "disabled",
-        "max_bytes": 100 * 1024 * 1024,
+        "max_bytes": MAX_DOCUMENT_BYTES,
+        "supported_formats": [{"key": item.key, "label": item.label, "extensions": list(item.extensions), "content_types": list(item.content_types)} for item in FORMATS.values()],
     }
 
 
-@router.post("/api/v1/projects/{project_id}/uploads", status_code=status.HTTP_201_CREATED, summary="Start a direct PDF upload")
+@router.post("/api/v1/projects/{project_id}/uploads", status_code=status.HTTP_201_CREATED, summary="Start a direct upload for a supported document")
 def create_project_upload(project_id: UUID, payload: UploadCreateRequest, request: Request, response: Response, idempotency_key: str = Header(alias="Idempotency-Key")) -> dict[str, Any]:
     _no_store(response)
     return _create(owner_id=owner_id_for_request(request), project_id=project_id, session_id=None, payload=payload, key=idempotency_key)
 
 
-@router.post("/api/v1/sessions/{session_id}/uploads", status_code=status.HTTP_201_CREATED, summary="Start a direct PDF upload into a session")
+@router.post("/api/v1/sessions/{session_id}/uploads", status_code=status.HTTP_201_CREATED, summary="Start a direct upload into a session")
 def create_session_upload(session_id: UUID, payload: UploadCreateRequest, request: Request, response: Response, idempotency_key: str = Header(alias="Idempotency-Key")) -> dict[str, Any]:
     _no_store(response)
     _available()
     try:
+        safe_name, _source_format, content_type = _safe_name(payload.file_name, payload.content_type)
         intent, attempt = _repo().create(
             owner_id=owner_id_for_request(request), project_id=UUID(int=0), session_id=session_id, target_chat_id=None,
-            folder_id=payload.folder_id, file_name=_safe_name(payload.file_name), byte_size=payload.byte_size,
-            content_type=payload.content_type, client_sha256=payload.client_sha256, idempotency_key=idempotency_key,
+            folder_id=payload.folder_id, file_name=safe_name, byte_size=payload.byte_size,
+            content_type=content_type, client_sha256=payload.client_sha256, idempotency_key=idempotency_key,
         )
         if intent["status"] == "created" and attempt["signed_expires_at"] <= datetime.now(timezone.utc):
             intent, attempt = _repo().renew(owner_id=owner_id_for_request(request), upload_id=UUID(intent["id"]))
         return _upload_response(intent, attempt)
     except UploadRepositoryError as exc:
         raise _error(exc) from exc
+    except FileFormatError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": _MESSAGES.get(exc.code, "Định dạng tệp không hợp lệ.")}) from exc
 
 
 @router.post("/api/v1/uploads/{upload_id}/renew", summary="Renew an expired direct-upload URL")
