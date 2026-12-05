@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Iterator, Sequence
 from uuid import UUID, uuid4
+from .connections import connection as database_connection
 
 
 class PostgresRevisionStore:
@@ -28,7 +29,7 @@ class PostgresRevisionStore:
         if self._connection is not None:
             yield self
             return
-        with self._psycopg.connect(self._dsn, row_factory=self._row_factory) as connection:
+        with database_connection(self._dsn) as connection:
             self._connection = connection
             try:
                 yield self
@@ -97,8 +98,8 @@ class PostgresRevisionStore:
         self._execute("UPDATE document_versions SET status='ready', page_count=%s WHERE id=%s", (page_count, document_version_id))
         for item in evidence_batch.get("evidences", []):
             region_id, evidence_id = uuid4(), uuid4()
-            self._execute("""INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,extracted_text,meta)
-                           VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s::jsonb)""", (region_id, run_id, item["source_region_key"], item["page_number"], self._json(item["bbox"]), "table_cell" if item["source_type"] == "table" else "chart_element" if item["source_type"] == "chart" else "paragraph", item.get("raw_text"), self._json({"evidence_key": item["evidence_key"], "method_label": item["method_label"], "table_locator": item.get("table_locator"), "chart_read": item.get("chart_read")})))
+            self._execute("""INSERT INTO source_regions (id,extraction_run_id,region_key,page_number,bbox,region_type,meta)
+                           VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb)""", (region_id, run_id, item["source_region_key"], item["page_number"], self._json(item["bbox"]), "table_cell" if item["source_type"] == "table" else "chart_element" if item["source_type"] == "chart" else "paragraph", self._json({"evidence_key": item["evidence_key"], "method_label": item["method_label"], "table_locator": item.get("table_locator"), "chart_read": item.get("chart_read")})))
             numeric = item.get("numeric_value")
             method = str(item.get("extraction_method") or "text")
             source_type = str(item.get("source_type") or "text")

@@ -14,10 +14,11 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from decimal import Decimal
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +35,10 @@ from report_qa.api.ai_provider import chart_reader_backend
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
 from report_qa.application.deplot_reading import DeplotChartReader, parse_table
+from report_qa.application.file_formats import FileFormatError, MAX_DOCUMENT_BYTES, MAX_PDF_PAGES, inspect_document, verify_declared_format
+from report_qa.application.native_document import build_native_representation, read_xlsx_range
+from report_qa.application.native_answer import answer_native_document
+from report_qa.application.source_contract import validate_document_representation, validate_source_region
 from report_qa.application.p0_pipeline import calculation_answer, execute_calculation, resolve_evidence
 from report_qa.application.question_planner import build_catalog, plan_question
 from report_qa.application.text_safety import storable
@@ -74,11 +79,14 @@ from .number_state import ReadingNotCurrent, apply_event, edit_event, replay, ru
 from .object_storage_runtime import (
     ObjectStorageError,
     cache_pdf,
+    cache_document,
+    document_storage_key,
     object_storage,
     pdf_storage_key,
     read_extraction,
     persist_extraction_cache,
     persist_pdf_cache,
+    persist_document_cache,
     storage_health,
     uses_remote_object_storage,
 )
@@ -288,7 +296,6 @@ def favicon() -> Response:
 # Read extractor/chart-reader settings from .env too, before they are used.
 _load_local_env()
 MAX_PDF_BYTES = 100 * 1024 * 1024
-MAX_PDF_PAGES = 500
 MAX_FILE_NAME_CHARS = 255
 # Control and text-direction characters: U+202E alone can show "fdp.exe" as
 # "exe.pdf" in the document list.
@@ -441,7 +448,7 @@ class SessionUpdateRequest(StorableRequest):
 
 
 class DocumentUpdateRequest(StorableRequest):
-    """Rename the display name of a stored PDF without replacing its bytes."""
+    """Rename a document's display name without replacing its original bytes."""
 
     file_name: str = Field(min_length=1, max_length=255)
 
@@ -624,18 +631,65 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
 def get_session(session_id: str, owner_id: str | UUID | None = None) -> dict[str, Any]:
     if postgres_runtime:
         try:
-            loaded = _runtime_for_owner(owner_id or LOCAL_OWNER_ID).load_session(UUID(session_id))
-        except (ValueError, TypeError):
-            loaded = None
+            session_uuid = UUID(session_id)
+        except (ValueError, TypeError, AttributeError):
+            raise user_error(404, "SESSION_NOT_FOUND") from None
+        try:
+            loaded = _runtime_for_owner(owner_id or LOCAL_OWNER_ID).load_session(session_uuid)
+        except Exception as exc:
+            if _is_postgres_connection_error(exc):
+                flow_log("POSTGRES_READ_FAILED", operation="session", error=type(exc).__name__)
+                raise user_error(503, "DATABASE_UNAVAILABLE") from exc
+            raise
         if loaded is not None:
-            catalog["sessions"][session_id] = loaded
+            catalog["sessions"][str(session_uuid)] = loaded
             return loaded
+        # PostgreSQL is authoritative in this mode. A stale process-local
+        # snapshot must never resurrect an archived/deleted or inaccessible chat.
+        cache_key = str(session_uuid)
+        cached = catalog["sessions"].get(cache_key)
+        if cached is not None and cached.get("owner_id") == str(owner_id or LOCAL_OWNER_ID):
+            catalog["sessions"].pop(cache_key, None)
+        raise user_error(404, "SESSION_NOT_FOUND")
     session = catalog["sessions"].get(session_id)
     if session is None or session.get("owner_id") != str(owner_id or LOCAL_OWNER_ID):
         raise user_error(404, "SESSION_NOT_FOUND")
     session.setdefault("documents", [])
     session.setdefault("messages", [])
     return session
+
+
+def _is_postgres_connection_error(error: Exception) -> bool:
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    return isinstance(error, (psycopg.OperationalError, psycopg.InterfaceError))
+
+
+def get_document(session_id: str, document_id: str, owner_id: str | UUID | None = None) -> dict[str, Any]:
+    """Resolve one document inside an owner-scoped chat without hydrating chat state."""
+    owner = owner_id or LOCAL_OWNER_ID
+    if postgres_runtime:
+        try:
+            session_uuid, document_uuid = UUID(session_id), UUID(document_id)
+        except (ValueError, TypeError, AttributeError):
+            raise user_error(404, "DOCUMENT_NOT_FOUND") from None
+        try:
+            document = _runtime_for_owner(owner).load_document_metadata(session_uuid, document_uuid)
+        except Exception as exc:
+            if _is_postgres_connection_error(exc):
+                flow_log("POSTGRES_READ_FAILED", operation="document_metadata", error=type(exc).__name__)
+                raise user_error(503, "DATABASE_UNAVAILABLE") from exc
+            raise
+        if document is None:
+            raise user_error(404, "DOCUMENT_NOT_FOUND")
+        return document
+    session = get_session(session_id, owner)
+    document = next((item for item in session.get("documents", []) if item["id"] == document_id), None)
+    if document is None:
+        raise user_error(404, "DOCUMENT_NOT_FOUND")
+    return document
 
 
 def clean_file_name(name: str) -> str:
@@ -649,27 +703,56 @@ def clean_file_name(name: str) -> str:
     return stem[: MAX_FILE_NAME_CHARS - len(extension) - 1].rstrip() + "." + extension
 
 
-def extract_pdf_pages(path: Any, document_id: str, document_version_id: str) -> dict[str, Any]:
-    """Read the PDF into a new artifact, extracted/<document id>.<run id>.json.
+def extract_pdf_pages(path: Any, document_id: str, document_version_id: str, source_format: str = "pdf", *, artifact_name: str | None = None) -> dict[str, Any]:
+    """Build the immutable reading representation for one supported source format.
 
     Each reading has its own artifact file; it is never moved or overwritten,
     so a request still reading an earlier one keeps a whole file.
     """
     extraction_name = None
     try:
-        artifact = storable(extract_pdf_artifact(path, document_version_id))
+        if source_format == "pdf":
+            artifact = storable(extract_pdf_artifact(path, document_version_id))
+            parser_name = "docling-pdf"
+            parser_version = str(artifact.get("extractor_version") or "docling-unknown")
+        else:
+            artifact = build_native_representation(Path(path), source_format, document_version_id)
+            parser_name = str(artifact["representation"]["parser_name"])
+            parser_version = str(artifact["representation"]["parser_version"])
+        # The persistence layer identifies every immutable read by an extraction run.
+        # Native formats do not produce numeric evidence batches, but still need a
+        # stable run id so the representation and its source-region bindings can be
+        # committed under the same revision graph as PDF readings.
+        extraction_run_id = str((artifact.get("evidence_batch") or {}).get("extraction_run_id") or uuid4())
+        artifact.setdefault("evidence_batch", {"extraction_run_id": extraction_run_id, "evidences": [], "warnings": []})
+        artifact["evidence_batch"].setdefault("extraction_run_id", extraction_run_id)
+        artifact.setdefault("source_format", source_format)
+        artifact.setdefault("representation", {
+            "id": str(uuid5(UUID(str(document_version_id)), f"representation:{source_format}:{parser_version}")),
+            "kind": "docling_json" if source_format == "pdf" else "indexed_native",
+            "parser_name": parser_name,
+            "parser_version": parser_version,
+        })
+        validate_document_representation(artifact["representation"])
         EXTRACTION_ROOT.mkdir(parents=True, exist_ok=True)
-        extraction_name = f"{document_id}.{run_id_of(artifact)}.json"
+        # With PostgreSQL, the immutable artifact key is known before publication.
+        # Upload it once under its final key before the DB transaction can mark
+        # the reading ready; do not publish a temporary key then copy after commit.
+        extraction_name = artifact_name or f"{document_id}.{run_id_of(artifact)}.json"
         target = extraction_path(extraction_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+        artifact_bytes = json.dumps(artifact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        temporary.write_bytes(artifact_bytes)
         os.replace(temporary, target)
         persist_extraction_cache(extraction_name, target)
         return {
             "status": "ready",
             "extraction_name": extraction_name,
-            "page_count": len(artifact["pages"]),
-            "numeric_evidence_count": len(artifact["evidence_batch"]["evidences"]),
+            "page_count": len(artifact["pages"]) if source_format == "pdf" else None,
+            "numeric_evidence_count": len((artifact.get("evidence_batch") or {}).get("evidences") or []),
+            "artifact_sha256": sha256(artifact_bytes).hexdigest(),
+            "representation_id": artifact["representation"]["id"],
             "error": None,
         }
     except ModuleNotFoundError as exc:
@@ -677,61 +760,50 @@ def extract_pdf_pages(path: Any, document_id: str, document_version_id: str) -> 
         # package instead of a bare "ModuleNotFoundError".
         return {"status": "failed", "page_count": None, "numeric_evidence_count": 0, "error": f"MISSING_DEPENDENCY:{exc.name}"}
     except Exception as exc:
-        logger.exception("PDF extraction failed for document %s (%s)", document_id, extraction_name)
+        logger.exception("document preparation failed for document %s format=%s (%s)", document_id, source_format, extraction_name)
         return {"status": "failed", "page_count": None, "numeric_evidence_count": 0, "error": type(exc).__name__}
 
 
-def persist_pdf(file: UploadFile, session: dict[str, Any], trace_id: str | None = None, *, store=None) -> dict[str, Any]:
-    """Store an uploaded PDF. Blocking (disk, pypdf, R2, database): call it from a sync endpoint, which runs in the thread pool.
-
-    ``store(record)`` saves the session with the new document (default:
-    save_session). When it fails the document is taken out of the session
-    and its stored PDF is deleted, so no PDF is left without its row.
-    """
-    # Browsers may send a client path; only its last part is the name.
-    name = clean_file_name(re.split(r"[\\/]", file.filename or "unnamed.pdf")[-1])
-    if not name.lower().endswith(".pdf"):
-        raise user_error(422, "PDF_REQUIRED")
+def persist_document(file: UploadFile, session: dict[str, Any], trace_id: str | None = None, *, store=None) -> dict[str, Any]:
+    """Validate and store a PDF, Markdown, DOCX or XLSX upload before queueing its preparation."""
+    name = clean_file_name(re.split(r"[\\/]", file.filename or "unnamed")[-1])
+    try:
+        file_format = verify_declared_format(name, file.content_type)
+    except FileFormatError as exc:
+        raise user_error(422, exc.code) from exc
     document_id = str(uuid4())
-    storage_name = pdf_storage_key(document_id) if uses_remote_object_storage() else f"{document_id}.pdf"
+    suffix = Path(name).suffix.casefold()
+    storage_name = document_storage_key(document_id, name) if uses_remote_object_storage() else f"{document_id}{suffix}"
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     final_path = document_path(storage_name)
-    temporary_path = final_path.with_suffix(".uploading")
+    temporary_path = final_path.with_suffix(final_path.suffix + ".uploading")
     final_path.parent.mkdir(parents=True, exist_ok=True)
     digest = sha256()
     byte_size = 0
-    first_chunk = True
     try:
         with temporary_path.open("wb") as output:
             while chunk := file.file.read(1024 * 1024):
-                if first_chunk and not chunk.startswith(b"%PDF-"):
-                    raise user_error(422, "INVALID_PDF")
-                first_chunk = False
                 byte_size += len(chunk)
-                if byte_size > MAX_PDF_BYTES:
-                    raise user_error(413, "PDF_TOO_LARGE", max_mib=MAX_PDF_BYTES // (1024 * 1024))
+                if byte_size > MAX_DOCUMENT_BYTES:
+                    raise user_error(413, "DOCUMENT_TOO_LARGE", max_mib=MAX_DOCUMENT_BYTES // (1024 * 1024))
                 digest.update(chunk)
                 output.write(chunk)
-        if first_chunk:
-            raise user_error(422, "EMPTY_PDF")
+        if byte_size <= 0:
+            raise user_error(422, "EMPTY_DOCUMENT")
         os.replace(temporary_path, final_path)
     except Exception:
         temporary_path.unlink(missing_ok=True)
         raise
     try:
-        page_count = len(PdfReader(str(final_path), strict=False).pages)
-    except FileNotDecryptedError as exc:
+        metadata = inspect_document(final_path, name, file_format.canonical_content_type)
+    except FileFormatError as exc:
         final_path.unlink(missing_ok=True)
-        raise user_error(422, "PDF_ENCRYPTED") from exc
-    except Exception as exc:
-        final_path.unlink(missing_ok=True)
-        raise user_error(422, "INVALID_PDF") from exc
-    if page_count > MAX_PDF_PAGES:
-        final_path.unlink(missing_ok=True)
-        raise user_error(413, "PDF_TOO_MANY_PAGES", max_pages=MAX_PDF_PAGES)
+        status_code = 413 if "LIMIT" in exc.code or "TOO_LARGE" in exc.code or exc.code == "PDF_TOO_MANY_PAGES" else 422
+        fields = {"max_pages": MAX_PDF_PAGES} if exc.code == "PDF_TOO_MANY_PAGES" else {}
+        raise user_error(status_code, exc.code, **fields) from exc
     now = utc_now()
     try:
-        persist_pdf_cache(storage_name, final_path)
+        persist_document_cache(storage_name, final_path, file_format.canonical_content_type)
     except ObjectStorageError as exc:
         final_path.unlink(missing_ok=True)
         raise user_error(503, "OBJECT_STORAGE_UNAVAILABLE") from exc
@@ -745,8 +817,13 @@ def persist_pdf(file: UploadFile, session: dict[str, Any], trace_id: str | None 
         "created_at": now,
         "file_url": f"/api/v1/sessions/{session['id']}/documents/{document_id}/file",
         "storage_name": storage_name,
+        "source_format": file_format.key,
+        "content_type": file_format.canonical_content_type,
+        "extraction_status": "queued",
+        "page_count": metadata.get("page_count"),
+        "numeric_evidence_count": 0,
+        "extraction_error": None,
     }
-    record.update({"extraction_status": "queued", "page_count": page_count, "numeric_evidence_count": 0, "extraction_error": None})
     with catalog_lock:
         session["documents"].append(record)
         session["updated_at"] = now
@@ -760,18 +837,14 @@ def persist_pdf(file: UploadFile, session: dict[str, Any], trace_id: str | None 
             try:
                 object_storage.delete_file(storage_name)
             except Exception:
-                logger.exception("could not delete the PDF of an upload that was not saved: %s", storage_name)
+                logger.exception("could not delete the object whose database save failed: %s", storage_name)
         raise
-    flow_log(
-        "DOCUMENT_STORED",
-        trace_id=trace_id,
-        session_id=session["id"],
-        document_id=document_id,
-        byte_size=byte_size,
-        sha256=record["sha256"],
-        extraction_status="queued",
-    )
+    flow_log("DOCUMENT_STORED", trace_id=trace_id, session_id=session["id"], document_id=document_id,
+             source_format=file_format.key, byte_size=byte_size, sha256=record["sha256"], extraction_status="queued")
     return public_document(record)
+
+
+persist_pdf = persist_document
 
 
 def complete_document_extraction(session_id: str, document_id: str, trace_id: str | None = None, owner_id: str | UUID | None = None, *, publish_guard=None) -> None:
@@ -799,12 +872,15 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     with catalog_lock:
         document.update(extraction_status="processing", extraction_error=None)
     save_session(session, owner)
-    extraction = extract_pdf_pages(cache_pdf(document["storage_name"]), document_id, document_id)
+    source_format = str(document.get("source_format") or "pdf")
+    version_id = str(document.get("version_id") or document_id)
+    extraction_name = f"{version_id}.json" if postgres_runtime else None
+    extraction = extract_pdf_pages(cache_document(document["storage_name"]), document_id, version_id, source_format, artifact_name=extraction_name)
     artifact = _load_extraction_artifact(extraction["extraction_name"]) if extraction["status"] == "ready" else None
     if publish_guard is not None and not publish_guard():
         raise RuntimeError("STALE_OR_CANCELLED_JOB")
     with catalog_lock:
-        document.update({"extraction_status": extraction["status"], "page_count": extraction["page_count"], "numeric_evidence_count": extraction["numeric_evidence_count"], "extraction_error": extraction["error"]})
+        document.update({"extraction_status": extraction["status"], "page_count": extraction["page_count"], "numeric_evidence_count": extraction["numeric_evidence_count"], "extraction_error": extraction["error"], "extraction_sha256": extraction.get("artifact_sha256"), "representation_id": extraction.get("representation_id")})
         if artifact is not None:
             _publish_reading(document, extraction["extraction_name"], artifact)
         _carry_over_edits(document, artifact)
@@ -813,12 +889,6 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
         session["updated_at"] = utc_now()
     try:
         save_session(session, owner)
-        # PostgreSQL names a reading after its document version and renames the local file during
-        # save_catalog; R2 still has it under the worker's first name. Store it under the final name
-        # too, or an API on another machine (cache_extraction) cannot download it.
-        final_name = document.get("extraction_name")
-        if artifact is not None and final_name and final_name != extraction["extraction_name"] and extraction_path(final_name).exists():
-            persist_extraction_cache(final_name, extraction_path(final_name))
     except Exception:
         with catalog_lock:
             document.update(extraction_status="failed", extraction_error="EXTRACTION_PUBLISH_FAILED")
@@ -839,47 +909,7 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     if extraction["status"] != "ready":
         # The worker must retry/fail the job instead of acknowledging success.
         raise RuntimeError(f"EXTRACTION_FAILED:{extraction['error']}")
-    if durable_job_queue and artifact is not None and chart_reader_backend() in {"deplot", "gemini"}:
-        version_id = str(document.get("version_id") or document["id"])
-        store = _runtime_for_owner(owner)
-        for region in artifact.get("chart_regions") or []:
-            region_key = str(region.get("chart_region_key") or "")
-            if not region_key:
-                continue
-            job = durable_job_queue.enqueue(
-                owner_id=UUID(str(owner)),
-                chat_id=UUID(session_id),
-                kind="prefetch_chart",
-                dedup_key=f"chart-prefetch:{version_id}:{region_key}:v{CHART_READER_VERSION}",
-                payload={
-                    "session_id": session_id,
-                    "document_id": document_id,
-                    "chart_region_key": region_key,
-                    "trace_id": trace_id,
-                    "owner_id": str(owner),
-                },
-                max_attempts=2,
-            )
-            if job.get("status") in {"queued", "running"}:
-                store.persist_chart_cache(
-                    chat_id=UUID(session_id),
-                    document_version_id=UUID(version_id),
-                    chart_region_key=region_key,
-                    reader_version=CHART_READER_VERSION,
-                    chart_record={
-                        "status": "processing",
-                        "reader_version": CHART_READER_VERSION,
-                        "chart_region_key": region_key,
-                        "reader_backend": chart_reader_backend(),
-                        "created_at": utc_now(),
-                        "evidence_batch": {
-                            "evidences": [],
-                            "warnings": [{"message": "Biểu đồ đang được xử lý nền. Hãy thử lại sau."}],
-                        },
-                    },
-                )
-            flow_log("CHART_PREFETCH_QUEUED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=region_key)
-
+    # Chart regions are read on demand when a question needs them; do not enqueue work for every chart.
 
 def prefetch_document_chart(
     session_id: str,
@@ -1202,7 +1232,7 @@ def _upload_into(session: dict[str, Any], owner_id: UUID, request: Request, back
     job = jobs[0] if jobs else None
     if not durable_job_queue:
         background_tasks.add_task(_extract_in_background, session_id, document["id"], trace_id)
-    persistence = {"binary_retained": True, "max_bytes": MAX_PDF_BYTES, "max_pages": MAX_PDF_PAGES}
+    persistence = {"binary_retained": True, "max_bytes": MAX_DOCUMENT_BYTES, "max_pages": MAX_PDF_PAGES, "source_format": document.get("source_format", "pdf")}
     if durable_job_queue:
         persistence["execution"] = "postgres_queue"
     return {"session_id": session_id, "document": document, "job": job, "persistence": persistence}
@@ -1211,7 +1241,7 @@ def _upload_into(session: dict[str, Any], owner_id: UUID, request: Request, back
 @app.patch(
     "/api/v1/sessions/{session_id}/documents/{document_id}",
     tags=["sessions"],
-    summary="Rename a PDF in its analysis session",
+    summary="Rename a document in its analysis session",
     responses=OPENAPI_COMMON_ERRORS,
 )
 def update_session_document(session_id: str, document_id: str, payload: DocumentUpdateRequest, request: Request) -> dict[str, Any]:
@@ -1225,8 +1255,12 @@ def update_session_document(session_id: str, document_id: str, payload: Document
         raise user_error(422, "DOCUMENT_NAME_INVALID")
     if any(part in file_name for part in ("/", "\\")):
         raise user_error(422, "DOCUMENT_NAME_SLASH")
-    if not file_name.lower().endswith(".pdf"):
-        file_name = clean_file_name(f"{file_name}.pdf")
+    original_extension = Path(str(document.get("file_name") or "")).suffix.casefold()
+    requested_extension = Path(file_name).suffix.casefold()
+    if requested_extension and requested_extension != original_extension:
+        raise user_error(422, "DOCUMENT_EXTENSION_IMMUTABLE")
+    if not requested_extension and original_extension:
+        file_name = clean_file_name(f"{file_name}{original_extension}")
     if postgres_runtime:
         if not _runtime_for_owner(owner_id).rename_document(session_id, document_id, file_name):
             raise user_error(404, "DOCUMENT_NOT_FOUND")
@@ -1485,20 +1519,138 @@ def _retry_failed_reading(session_id: str, document_id: str, owner_id: UUID, tra
 @app.get(
     "/api/v1/sessions/{session_id}/documents/{document_id}/file",
     tags=["sessions"],
-    summary="Stream the immutable PDF",
-    description="Ownership check -> kiem tra storage path -> tra binary PDF inline cho PDF reader. Endpoint nay khong sua metadata.",
-    response_description="Binary application/pdf.",
+    summary="Stream the immutable original document",
+    description="Ownership check -> server-owned object key -> stream the original with its verified content type. Read-only.",
     responses=OPENAPI_COMMON_ERRORS,
 )
 def read_session_document_file(session_id: str, document_id: str, request: Request) -> FileResponse:
-    session = get_session(session_id, owner_id_for_request(request))
-    document = next((item for item in session["documents"] if item["id"] == document_id), None)
-    if document is None:
-        raise user_error(404, "DOCUMENT_NOT_FOUND")
-    path = cache_pdf(document["storage_name"])
+    document = get_document(session_id, document_id, owner_id_for_request(request))
+    path = cache_document(document["storage_name"])
     if not path.exists():
         raise user_error(404, "DOCUMENT_FILE_MISSING")
-    return FileResponse(path, media_type="application/pdf", filename=document["file_name"], content_disposition_type="inline")
+    return FileResponse(
+        path,
+        media_type=document.get("content_type") or "application/pdf",
+        filename=document["file_name"],
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, no-store", "Pragma": "no-cache", "Vary": "Cookie, Authorization"},
+    )
+
+
+SOURCE_PAGE_MAX_ITEMS = 64
+SOURCE_PAGE_MAX_BYTES = 768 * 1024
+
+
+def _bounded_source_page(source_regions: list[dict[str, Any]], offset: int, requested_limit: int) -> tuple[list[dict[str, Any]], int | None]:
+    """Return a bounded page without cutting a source region or citation quote."""
+    end = min(len(source_regions), offset + min(requested_limit, SOURCE_PAGE_MAX_ITEMS))
+    page: list[dict[str, Any]] = []
+    byte_count = 0
+    for region in source_regions[offset:end]:
+        encoded_size = len(json.dumps(region, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if page and byte_count + encoded_size > SOURCE_PAGE_MAX_BYTES:
+            break
+        page.append(region)
+        byte_count += encoded_size
+    next_offset = offset + len(page)
+    return page, next_offset if next_offset < len(source_regions) else None
+
+
+@app.get("/api/v1/sessions/{session_id}/documents/{document_id}/source", tags=["documents"], summary="Read a bounded page of the active source representation")
+def read_document_source(session_id: str, document_id: str, request: Request,
+                         response: Response,
+                         offset: int = Query(default=0, ge=0), limit: int = Query(default=40, ge=1, le=SOURCE_PAGE_MAX_ITEMS)) -> dict[str, Any]:
+    response.headers.update({"Cache-Control": "private, no-store", "Pragma": "no-cache", "Vary": "Cookie, Authorization"})
+    document = get_document(session_id, document_id, owner_id_for_request(request))
+    if document.get("extraction_status") != "ready":
+        raise user_error(409, "EXTRACTION_NOT_READY")
+    artifact = _load_extraction_artifact(document["extraction_name"])
+    source_regions = artifact.get("source_regions") or []
+    page, next_offset = _bounded_source_page(source_regions, offset, limit)
+    if str(document.get("source_format") or "pdf") != "pdf":
+        for region in page:
+            validate_source_region(region)
+    outline = artifact.get("outline") or []
+    outline_limit = 200
+    return {
+        "schema_version": 1,
+        "document_id": document_id,
+        "document_version_id": str(document.get("version_id") or document_id),
+        "source_format": str(document.get("source_format") or "pdf"),
+        "representation": artifact.get("representation"),
+        "outline": outline[:outline_limit],
+        "outline_count": len(outline),
+        "outline_truncated": len(outline) > outline_limit,
+        "offset": offset,
+        "source_regions": page,
+        "source_region_count": len(source_regions),
+        "next_offset": next_offset,
+        "manifest": artifact.get("manifest") or {},
+        "page_count": document.get("page_count"),
+    }
+
+
+@app.get("/api/v1/sessions/{session_id}/documents/{document_id}/source-regions/{source_region_id}", tags=["documents"], summary="Resolve a source-region citation")
+def read_document_source_region(session_id: str, document_id: str, source_region_id: UUID, request: Request, response: Response) -> dict[str, Any]:
+    response.headers.update({"Cache-Control": "private, no-store", "Pragma": "no-cache", "Vary": "Cookie, Authorization"})
+    owner_id = owner_id_for_request(request)
+    document = get_document(session_id, document_id, owner_id)
+    if document.get("extraction_status") != "ready":
+        raise user_error(409, "EXTRACTION_NOT_READY")
+    artifact = _load_extraction_artifact(document["extraction_name"])
+    source_regions = artifact.get("source_regions", [])
+    region_index = next((index for index, item in enumerate(source_regions) if str(item.get("id")) == str(source_region_id)), None)
+    if region_index is not None:
+        return {**source_regions[region_index], "source_offset": region_index}
+
+    if str(document.get("source_format") or "pdf") == "xlsx" and postgres_runtime:
+        persisted = _runtime_for_owner(owner_id).resolve_source_region(
+            chat_id=UUID(str(session_id)),
+            document_version_id=UUID(str(document.get("version_id") or document_id)),
+            source_region_id=source_region_id,
+        )
+        if persisted is not None:
+            return persisted
+
+    # Workbook cells are read only for the question or range being viewed, so
+    # they are not copied into the whole-document artifact. A cited cell's
+    # immutable locator is retained with its persisted answer revision.
+    # Dynamic workbook citations are stored with answer revisions rather than
+    # the base artifact. Load the full chat only for this rare fallback path.
+    session = get_session(session_id, owner_id)
+    for message in reversed(session.get("messages", [])):
+        if message.get("role") != "assistant" or str(message.get("document_id")) != str(document_id):
+            continue
+        citation = next((item for item in message.get("citations", [])
+                         if str(item.get("source_region_id")) == str(source_region_id)
+                         and item.get("source_format") == "xlsx"), None)
+        if citation is not None:
+            return {
+                "schema_version": 1, "id": str(source_region_id),
+                "document_version_id": str(document.get("version_id") or document_id),
+                "representation_id": citation.get("representation_id"), "item_ref": citation.get("item_ref"),
+                "kind": "table_cell", "selector": citation.get("selector"),
+                "origins": citation.get("origins") or [], "text": citation.get("text") or citation.get("quote") or "",
+                "label": citation.get("label"), "source_format": "xlsx", "source_offset": None,
+            }
+    raise user_error(404, "SOURCE_REGION_NOT_FOUND")
+
+
+@app.get("/api/v1/sessions/{session_id}/documents/{document_id}/sheets/{sheet_name}/range", tags=["documents"], summary="Read a bounded spreadsheet window on demand")
+def read_workbook_range(session_id: str, document_id: str, sheet_name: str, cell_range: str, request: Request, response: Response) -> dict[str, Any]:
+    response.headers.update({"Cache-Control": "private, no-store", "Pragma": "no-cache", "Vary": "Cookie, Authorization"})
+    document = get_document(session_id, document_id, owner_id_for_request(request))
+    if document.get("source_format") != "xlsx":
+        raise user_error(415, "SOURCE_FORMAT_NOT_SUPPORTED")
+    if document.get("extraction_status") != "ready":
+        raise user_error(409, "EXTRACTION_NOT_READY")
+    try:
+        result = read_xlsx_range(cache_document(document["storage_name"]), str(document.get("version_id") or document_id), sheet_name, cell_range)
+    except FileFormatError as exc:
+        raise user_error(422 if exc.code != "XLSX_SHEET_NOT_FOUND" else 404, exc.code) from exc
+    flow_log("SOURCE_WINDOW_READ", trace_id=trace_id_for(request), session_id=session_id, document_id=document_id,
+             source_format="xlsx", sheet=sheet_name, cell_range=cell_range, cell_count=len(result["cells"]))
+    return result
 
 
 def _ready_document(session: dict[str, Any], document_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2173,11 +2325,65 @@ def _ask_session_document(session_id: str, payload: SessionQuestionRequest, requ
         response.status_code = 202
         flow_log("ANSWER_JOB_QUEUED", trace_id=trace_id, session_id=session_id, document_id=document["id"], job_id=job.get("id"), assistant_message_id=assistant_message["id"])
         return result
-    if assistant_mode() == "tools":
+    if str(document.get("source_format") or "pdf") != "pdf" or assistant_mode() == "tools":
         if document.get("extraction_status") != "ready":
             raise user_error(409, "EXTRACTION_NOT_READY")
         owner = session.get("owner_id", LOCAL_OWNER_ID)
         artifact = _load_extraction_artifact(document["extraction_name"])
+        source_format = str(document.get("source_format") or "pdf")
+        if source_format != "pdf":
+            try:
+                native = answer_native_document(
+                    payload.question,
+                    artifact,
+                    source_format=source_format,
+                    source_path=cache_document(document["storage_name"]) if source_format == "xlsx" else None,
+                    document_version_id=str(document.get("version_id") or document["id"]),
+                )
+            except ProviderError as exc:
+                raise ai_failure(exc.code, str(exc), trace_id, exc.http_status) from exc
+            cited_source_regions = native.get("source_regions") or []
+            for region in cited_source_regions:
+                validate_source_region(region)
+            if source_format == "xlsx" and postgres_runtime and cited_source_regions:
+                stored_count = _runtime_for_owner(owner).persist_workbook_source_regions(
+                    chat_id=UUID(str(session_id)),
+                    document_id=UUID(str(document["id"])),
+                    document_version_id=UUID(str(document.get("version_id") or document["id"])),
+                    source_regions=cited_source_regions,
+                )
+                flow_log("WORKBOOK_SOURCES_PERSISTED", trace_id=trace_id, session_id=session_id,
+                         document_id=document["id"], source_region_count=stored_count)
+            now = utc_now()
+            citations = native.get("evidence") or []
+            body = str(native.get("answer") or "")
+            answer_trace = [*trace, *[{**event, "at": event.get("at") or now} for event in native.get("trace", [])]]
+            answer_generation = next((event for event in native.get("trace", []) if event.get("stage") == "answer_generation"), {})
+            sections = native.get("sections") or []
+            for event in native.get("trace", []):
+                flow_log("NATIVE_ANSWER_STAGE", trace_id=trace_id, session_id=session_id, document_id=document["id"],
+                         source_format=source_format, stage=event.get("stage"), status=event.get("status"))
+            assistant_message = {
+                "id": str(uuid4()), "role": "assistant", "body": body,
+                "document_id": document["id"], "created_at": now,
+                "status": "completed", "mode": f"ai:{answer_generation.get('provider', 'native_document')}",
+                "trace_id": trace_id, "citations": citations,
+                "structured_answer": {
+                    "presentation": "document_answer_v1", "answer": body, "summary": "",
+                    "sections": sections, "formulas": [], "tables": [],
+                    "claims": [claim for section in sections for claim in section.get("claims", [])],
+                    "warnings": native.get("warnings") or [], "cited_pages": [], "evidence": citations,
+                    "source_format": source_format,
+                },
+                "answer_inputs": [],
+            }
+            snapshot_answer_revision(assistant_message)
+            answer_trace.append(trace_event("persistence", "committed", assistant_message_id=assistant_message["id"], citation_count=len(citations)))
+            assistant_message["trace"] = answer_trace
+            user_message = {"id": str(uuid4()), "role": "user", "body": payload.question, "document_id": document["id"], "created_at": now}
+            _append_exchange(session, user_message, assistant_message, now, document=document, marker=marker)
+            flow_log("NATIVE_ANSWER_PERSISTED", trace_id=trace_id, session_id=session_id, document_id=document["id"], source_format=source_format, citation_count=len(citations))
+            return finish({"user_message": user_message, "assistant_message": assistant_message, "limitations": native.get("limitations") or [], "trace_id": trace_id})
         try:
             return finish(answer_document(
                 session, document, payload.question, trace_id, trace, catalog,
@@ -2564,11 +2770,11 @@ def read_session_message_trace(session_id: str, message_id: str, request: Reques
 @app.post(
     "/api/v1/documents/uploads",
     tags=["documents"],
-    summary="Legacy upload compatibility endpoint",
-    description="Upload vao session local legacy-upload-session. Chi dung de tuong thich; luong chinh nen tao session roi POST /sessions/{session_id}/documents.",
+    summary="Legacy multi-format upload compatibility endpoint",
+    description="Upload vào session tương thích. Luồng chính nên tạo session rồi POST /sessions/{session_id}/documents.",
     response_model=LegacyUploadResponse,
-    response_description="Upload metadata va next_action cho PDF reader.",
-    responses={413: {"description": "PDF vuot qua 100 MiB."}, 422: {"description": "Khong phai PDF hoac PDF rong."}},
+    response_description="Upload metadata và next_action theo định dạng tài liệu.",
+    responses={413: {"description": "Tệp vượt quá 100 MiB hoặc giới hạn định dạng."}, 422: {"description": "Tệp không hợp lệ hoặc định dạng chưa được hỗ trợ."}},
 )
 def upload_document(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)) -> dict[str, Any]:
     """Compatibility upload: persist the file in a server-owned local session."""
@@ -2581,4 +2787,4 @@ def upload_document(request: Request, background_tasks: BackgroundTasks, file: U
     with guest_upload_slot(owner_id):
         document = persist_pdf(file, catalog["sessions"][default_id])
     background_tasks.add_task(_extract_in_background, default_id, document["id"], trace_id_for(request), owner_id)
-    return {"upload": {**document, "persistence": {"adapter": "cloudflare_r2" if uses_remote_object_storage() else "local_filesystem", "binary_retained": True, "max_bytes": MAX_PDF_BYTES, "max_pages": MAX_PDF_PAGES}}, "next_action": "Open file_url with the PDF.js reader."}
+    return {"upload": {**document, "persistence": {"adapter": "cloudflare_r2" if uses_remote_object_storage() else "local_filesystem", "binary_retained": True, "max_bytes": MAX_DOCUMENT_BYTES, "max_pages": MAX_PDF_PAGES, "source_format": document.get("source_format", "pdf")}}, "next_action": "Open the document in its format-specific reader."}

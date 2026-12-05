@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the background worker (needed only when ASYNC_ANSWER_JOBS=true, Postgres only).
-# A worker whose running job is cancelled exits with code 75 (runner.CANCELLED_EXIT_CODE)
-# to stop that work at once; it is started again here.
+# The runner supervises separate answer/background processes and restarts the
+# lane that exits when its current job is cancelled.
 set -uo pipefail
 . "$(dirname "$0")/_env.sh"
 child=""

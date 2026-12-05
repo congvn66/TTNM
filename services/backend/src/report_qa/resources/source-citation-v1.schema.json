@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sourcelens.local/contracts/source-citation-v1.schema.json",
+  "title": "SourceLens source citation v1",
+  "description": "A citation references a source region and version; it never supplies an untrusted locator as authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source_region_id", "document_version_id", "source_format", "quote"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "source_region_id": {"type": "string", "format": "uuid"},
+    "document_version_id": {"type": "string", "format": "uuid"},
+    "evidence_revision_id": {"type": ["string", "null"], "format": "uuid"},
+    "source_format": {"enum": ["pdf", "markdown", "docx", "xlsx"]},
+    "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
+    "label": {"type": ["string", "null"], "maxLength": 500},
+    "kind": {"enum": ["text", "number"]},
+    "text": {"type": ["string", "null"], "maxLength": 200000},
+    "representation_id": {"type": ["string", "null"], "format": "uuid"},
+    "item_ref": {"type": ["string", "null"], "maxLength": 2000},
+    "selector": {"oneOf": [{"type": "null"}, {"$ref": "source-region-v1.schema.json#/$defs/selector"}]},
+    "origins": {"type": "array", "items": {"$ref": "source-region-v1.schema.json#/$defs/origin"}}
+  }
+}

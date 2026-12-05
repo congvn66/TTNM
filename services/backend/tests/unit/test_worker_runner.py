@@ -38,7 +38,7 @@ def _extraction_setup(monkeypatch, *, result, persistence_error=False):
     monkeypatch.setattr(main, "_runtime_for_owner", lambda owner: Store())
     monkeypatch.setattr(main, "catalog", {"sessions": {sid: {"documents": []}}})
     monkeypatch.setattr(main, "cache_pdf", lambda key: key)
-    monkeypatch.setattr(main, "extract_pdf_pages", lambda *args: result)
+    monkeypatch.setattr(main, "extract_pdf_pages", lambda *args, **kwargs: result)
     monkeypatch.setattr(main, "read_extraction", lambda key: {"evidence_batch": {"extraction_run_id": "run-1", "evidences": []}})
     monkeypatch.setattr(main, "ensure_document_evidence_state", lambda *args: None)
     def save(*args):
@@ -57,9 +57,7 @@ def test_extraction_reloads_session_for_second_upload(monkeypatch):
     assert writes == ["processing", "ready"]
 
 
-def test_ready_extraction_queues_chart_prefetch_and_marks_it_processing(monkeypatch):
-    from report_qa.application.chart_tool import CHART_READER_VERSION
-
+def test_ready_extraction_does_not_read_all_charts_in_background(monkeypatch):
     result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
     main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
     region = {"chart_region_key": "page-2-picture-0"}
@@ -93,15 +91,11 @@ def test_ready_extraction_queues_chart_prefetch_and_marks_it_processing(monkeypa
 
     main.complete_document_extraction(sid, did, owner_id=owner)
 
-    assert queued[0]["kind"] == "prefetch_chart"
-    assert queued[0]["payload"]["chart_region_key"] == region["chart_region_key"]
-    assert cached[0]["reader_version"] == CHART_READER_VERSION
-    assert cached[0]["chart_record"]["status"] == "processing"
+    assert queued == []
+    assert cached == []
 
 
-def test_ready_extraction_queues_chart_prefetch_for_gemini_backend(monkeypatch):
-    from report_qa.application.chart_tool import CHART_READER_VERSION
-
+def test_ready_extraction_does_not_call_gemini_for_unused_charts(monkeypatch):
     result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
     main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
     region = {"chart_region_key": "page-2-picture-0"}
@@ -135,10 +129,8 @@ def test_ready_extraction_queues_chart_prefetch_for_gemini_backend(monkeypatch):
 
     main.complete_document_extraction(sid, did, owner_id=owner)
 
-    assert queued[0]["kind"] == "prefetch_chart"
-    assert cached[0]["reader_version"] == CHART_READER_VERSION
-    assert cached[0]["chart_record"]["status"] == "processing"
-    assert cached[0]["chart_record"]["reader_backend"] == "gemini"
+    assert queued == []
+    assert cached == []
 
 
 def test_failed_extraction_is_not_acknowledged_as_success(monkeypatch):
@@ -210,3 +202,55 @@ def test_a_worker_whose_running_job_is_cancelled_exits_to_stop_the_work(monkeypa
     worker_runner._heartbeat_loop(_LostLease("running"), uuid4(), uuid4(), threading.Event(), lost)
     assert exits == []
     assert lost.is_set()
+
+
+def test_default_worker_lanes_are_isolated_processes(monkeypatch):
+    from report_qa.worker import runner
+
+    started = []
+
+    class FakeProcess:
+        def __init__(self, *, target, args, name, daemon):
+            self.target, self.args, self.name, self.daemon = target, args, name, daemon
+            self.pid = len(started) + 100
+            self.exitcode = None
+
+        def start(self):
+            started.append(self)
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def terminate(self):
+            pass
+
+    class FakeContext:
+        Event = staticmethod(lambda: type("Event", (), {"set": lambda self: None})())
+        Process = FakeProcess
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda _method: FakeContext())
+    monkeypatch.setattr(runner, "STOP", True)
+
+    runner._supervise_worker_lanes(0.1)
+
+    assert len(started) == 2
+    assert started[0].name.endswith("-answers")
+    assert started[0].args[2] == ["answer_question"]
+    assert started[1].name.endswith("-background")
+    assert set(started[1].args[2]) == {"extract_document", "validate_uploaded_object", "prefetch_chart"}
+    assert all(process.daemon is False for process in started)
+
+
+def test_worker_refuses_to_advertise_unimplemented_job_kinds(monkeypatch):
+    import pytest
+
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "settings", SimpleNamespace(persistence_backend="postgres", database_url="test"))
+    monkeypatch.setattr(runner, "PostgresJobQueue", lambda _url: object())
+
+    with pytest.raises(ValueError, match="unsupported worker job kinds: purge_resource"):
+        runner.run(once=True, kinds_override=["purge_resource"])
