@@ -93,14 +93,23 @@ async function pollUpload(uploadId, { signal, onProgress, timeoutMs = 10 * 60_00
 }
 
 /**
- * Direct PUT coordinator. `createPath` is an API control-plane route; PDF
+ * Direct PUT coordinator. `createPath` is an API control-plane route; document
  * bytes go to the short-lived signed URL with no API cookie or credentials.
  */
 export async function directUploadPdf(file, { createPath, target = {}, signal, onProgress } = {}) {
+  const byExtension = {
+    pdf: "application/pdf",
+    md: "text/markdown",
+    markdown: "text/markdown",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  };
+  const extension = String(file?.name ?? "").split(".").at(-1)?.toLowerCase();
+  const contentType = byExtension[extension] ?? file?.type ?? "application/octet-stream";
   const intent = await request(createPath, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() },
-    body: JSON.stringify({ file_name: file.name, byte_size: file.size, content_type: "application/pdf", ...target }),
+    body: JSON.stringify({ file_name: file.name, byte_size: file.size, content_type: contentType, ...target }),
     signal,
   });
   const uploadId = intent.upload_id;

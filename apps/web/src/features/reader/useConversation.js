@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
-import { queryCache, invalidateQueries } from "../../shared/api/queryCache.js";
+import { queryCache, queryClient, invalidateQueries } from "../../shared/api/queryCache.js";
 import { usePolling } from "./usePolling.js";
 
 // Questions still being sent, so a reload can send them again (same key: the server answers once).
-const ASKING_KEY = "sourcelens-asking-v1";
+const ASKING_KEY = "sourcelens-asking-v2";
 // Questions the server never took, kept so they stay in the list with "Thử lại" after a reload.
-const FAILED_KEY = "sourcelens-failed-v1";
+const FAILED_KEY = "sourcelens-failed-v2";
 const FAILED_KEEP_MS = 24 * 60 * 60 * 1000;
 const RESUME_WITHIN_MS = 10 * 60 * 1000;
 // A question the server accepted should show up in the conversation; after this long without it, it was lost.
@@ -16,18 +16,29 @@ function readList(storage, key) { try { return JSON.parse(storage().getItem(key)
 function writeList(storage, key, items) { try { if (items.length) storage().setItem(key, JSON.stringify(items)); else storage().removeItem(key); } catch { /* storage off */ } }
 const session = () => sessionStorage;
 const local = () => localStorage;
-const readAsking = () => readList(session, ASKING_KEY);
-const writeAsking = (items) => writeList(session, ASKING_KEY, items);
+try {
+  // Drop question text stored by the previous unscoped keys. It cannot be
+  // safely assigned to an account after an identity switch.
+  sessionStorage.removeItem("sourcelens-asking-v1");
+  localStorage.removeItem("sourcelens-failed-v1");
+} catch { /* storage may be disabled */ }
+const scopedKey = (key, accountScope) => `${key}:${encodeURIComponent(accountScope || "anonymous")}`;
+const readAsking = (accountScope) => readList(session, scopedKey(ASKING_KEY, accountScope));
+const writeAsking = (items, accountScope) => writeList(session, scopedKey(ASKING_KEY, accountScope), items);
 
 /** Failed questions of one report kept in this browser, newest last; old ones drop out. */
-export function readFailed(reportId) {
-  return readList(local, FAILED_KEY).filter((item) => item.reportId === reportId && Date.now() - item.at < FAILED_KEEP_MS);
+export function readFailed(reportId, accountScope = "anonymous") {
+  return readList(local, scopedKey(FAILED_KEY, accountScope)).filter((item) => item.reportId === reportId && Date.now() - item.at < FAILED_KEEP_MS);
 }
-function keepFailed(item) {
-  const others = readList(local, FAILED_KEY).filter((entry) => entry.id !== item.id && Date.now() - entry.at < FAILED_KEEP_MS);
-  writeList(local, FAILED_KEY, [...others, item].slice(-40));
+function keepFailed(item, accountScope) {
+  const key = scopedKey(FAILED_KEY, accountScope);
+  const others = readList(local, key).filter((entry) => entry.id !== item.id && Date.now() - entry.at < FAILED_KEEP_MS);
+  writeList(local, key, [...others, item].slice(-40));
 }
-function forgetFailed(id) { writeList(local, FAILED_KEY, readList(local, FAILED_KEY).filter((entry) => entry.id !== id)); }
+function forgetFailed(id, accountScope) {
+  const key = scopedKey(FAILED_KEY, accountScope);
+  writeList(local, key, readList(local, key).filter((entry) => entry.id !== id));
+}
 
 function isWorking(message) {
   return message?.role === "assistant" && (message.status === "processing" || message.structured_answer?.presentation === "processing_v1");
@@ -92,6 +103,8 @@ export function useConversation(report, accountScope = "anonymous") {
   const [loadedId, setLoadedId] = useState(null);
   const reportRef = useRef(report);
   reportRef.current = report;
+  const accountScopeRef = useRef(accountScope);
+  accountScopeRef.current = accountScope;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const pendingRef = useRef(pending);
@@ -110,20 +123,23 @@ export function useConversation(report, accountScope = "anonymous") {
       const detail = await request(`/api/v1/sessions/${current.sessionId}`, { signal });
       return (detail.session?.messages ?? []).filter((message) => message.document_id === current.id);
     }, { staleTime: 10_000, gcTime: 600_000, force });
-    if (reportRef.current?.id !== current.id) return null;
+    if (reportRef.current?.id !== current.id || accountScopeRef.current !== accountScope) return null;
     setMessages(list);
     setLoadedId(current.id);
     return list;
   }, [accountScope]);
 
   useEffect(() => {
-    setMessages([]); setLoadedId(null);
+    const cached = report && queryClient.getQueryData(["account", accountScope, "conversation", report.sessionId, report.id]);
+    setMessages(cached ?? []); setLoadedId(cached ? report.id : null);
     stopped.current.clear();
     // Questions that failed before stay in the list, with "Thử lại".
-    setPending(report ? readFailed(report.id).map((item) => ({ ...item, status: "failed" })) : []);
+    setPending(report ? readFailed(report.id, accountScope).map((item) => ({ ...item, status: "failed" })) : []);
     if (!report) return;
-    setLoading(true);
-    load().catch(() => {}).finally(() => setLoading(false));
+    let active = true;
+    setLoading(!cached);
+    load().catch(() => {}).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, [report?.id, load]);
 
   // A pending item is done once its question or answer is in the list. One the server took but
@@ -137,7 +153,7 @@ export function useConversation(report, accountScope = "anonymous") {
         if (item.status === "sent" && loadedId && Date.now() - item.sentAt > LOST_AFTER_MS) {
           changed = true;
           const failed = { ...item, status: "failed", errorObject: { message: "", code: "QUESTION_LOST" } };
-          if (reportRef.current) keepFailed(storedFailed(failed, reportRef.current.id));
+          if (reportRef.current) keepFailed(storedFailed(failed, reportRef.current.id), accountScope);
           return [failed];
         }
         return [item];
@@ -162,8 +178,8 @@ export function useConversation(report, accountScope = "anonymous") {
     // The same key lets the server answer a resent question only once. A stopped question asked again is a new question.
     const key = resumeKey ?? (previous && previous.status !== "stopped" ? previous.key : null) ?? crypto.randomUUID();
     sentHere.current.add(key);
-    writeAsking([...readAsking().filter((item) => item.key !== key), { key, reportId: current.id, question, at: Date.now() }]);
-    if (retryOf) forgetFailed(retryOf);
+    writeAsking([...readAsking(accountScope).filter((item) => item.key !== key), { key, reportId: current.id, question, at: Date.now() }], accountScope);
+    if (retryOf) forgetFailed(retryOf, accountScope);
     const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const before = new Set(messagesRef.current.map((message) => message.id));
     setPending((items) => [...items.filter((item) => item.id !== retryOf), { id: localId, key, question, startedAt: Date.now(), status: "asking" }]);
@@ -174,6 +190,10 @@ export function useConversation(report, accountScope = "anonymous") {
         body: JSON.stringify({ document_id: current.id, question }),
       });
       const assistantId = result?.assistant_message?.id ?? null;
+      if (accountScopeRef.current !== accountScope) {
+        if (assistantId && result?.job?.id) await cancelAnswer(assistantId, result.job.id).catch(() => {});
+        return null;
+      }
       invalidateQueries(["account", accountScope, "conversation", current.sessionId, current.id]);
       const userId = result?.user_message?.id ?? null;
       if (stopped.current.has(localId)) {
@@ -187,6 +207,7 @@ export function useConversation(report, accountScope = "anonymous") {
       await load().catch(() => {});
       return result?.assistant_message ?? null;
     } catch (error) {
+      if (accountScopeRef.current !== accountScope) return null;
       // The server may have saved the question and then failed (a 500 reads as a network error).
       // Invalidate the earlier GET before checking; a fresh server list is the truth.
       invalidateQueries(["account", accountScope, "conversation", current.sessionId, current.id]);
@@ -199,10 +220,10 @@ export function useConversation(report, accountScope = "anonymous") {
       if (list && !error.status && !error.code) fields.code = /phản hồi/.test(error.message) ? "CLIENT_TIMEOUT" : "SERVER_ERROR";
       const failed = { id: localId, key, question, startedAt: Date.now(), status: "failed", error: error.message, errorObject: fields };
       setPending((items) => items.map((item) => (item.id === localId ? failed : item)));
-      keepFailed(storedFailed(failed, current.id));
+      keepFailed(storedFailed(failed, current.id), accountScope);
       return null;
     } finally {
-      writeAsking(readAsking().filter((item) => item.key !== key));
+      writeAsking(readAsking(accountScope).filter((item) => item.key !== key), accountScope);
     }
   }, [load, accountScope]);
 
@@ -225,7 +246,7 @@ export function useConversation(report, accountScope = "anonymous") {
     return done;
   }, [load]);
 
-  const dismiss = useCallback((id) => { forgetFailed(id); setPending((items) => items.filter((item) => item.id !== id)); }, []);
+  const dismiss = useCallback((id) => { forgetFailed(id, accountScope); setPending((items) => items.filter((item) => item.id !== id)); }, [accountScope]);
 
   // A question still being sent when the page reloaded is sent again, with its own key.
   // Only questions from an earlier page: one sent from this page is still on its way (or done).
@@ -234,10 +255,10 @@ export function useConversation(report, accountScope = "anonymous") {
     if (!report || loadedId !== report.id || resumed.current.has(report.id)) return;
     resumed.current.add(report.id);
     const asked = new Set(messages.filter((message) => message.role === "user").map((message) => message.body?.trim()));
-    const mine = readAsking().filter((item) => item.reportId === report.id && !sentHere.current.has(item.key));
-    writeAsking(readAsking().filter((item) => item.reportId !== report.id || sentHere.current.has(item.key)));
+    const mine = readAsking(accountScope).filter((item) => item.reportId === report.id && !sentHere.current.has(item.key));
+    writeAsking(readAsking(accountScope).filter((item) => item.reportId !== report.id || sentHere.current.has(item.key)), accountScope);
     mine.filter((item) => !asked.has(item.question) && Date.now() - (item.at ?? 0) < RESUME_WITHIN_MS).forEach((item) => ask(item.question, null, item.key));
-  }, [report?.id, loadedId, messages, ask]);
+  }, [report?.id, loadedId, messages, ask, accountScope]);
 
   const notes = useMemo(() => pairNotes(messages), [messages]);
   // Each pending item carries its own stop, so the card needs nothing else to offer "Dừng".

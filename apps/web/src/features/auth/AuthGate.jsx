@@ -13,6 +13,18 @@ const modeOf = (path) => (path === "/register" ? "register" : path === "/forgot-
 
 const ACCOUNT_PAGES = ["/app/library", "/app/settings"];
 
+function announceIdentityChanged(reload = true) {
+  const nonce = crypto.randomUUID();
+  window.dispatchEvent(new CustomEvent("sourcelens:identity-changed", { detail: { reload, nonce } }));
+  if ("BroadcastChannel" in window) {
+    try {
+      const channel = new BroadcastChannel("sourcelens-session-events");
+      channel.postMessage({ type: "identity", reload, nonce });
+      channel.close();
+    } catch { /* cross-tab cache invalidation is best-effort */ }
+  }
+}
+
 /**
  * Leave the sign-in address for the page the person came from (or the reader).
  * Without an account, an account-only page would only say "sign in" again, so it goes to the reader instead.
@@ -166,12 +178,13 @@ export default function AuthGate({ children }) {
     if (state.user) return state.user;
     const body = await request("/api/v1/auth/guest", { method: "POST" });
     clearQueryCache();
+    announceIdentityChanged();
     setState({ status: "authenticated", user: body.user });
     return body.user;
   };
 
   useEffect(() => {
-    const onAuthRequired = () => { clearQueryCache(); setState({ status: "public", user: null }); };
+    const onAuthRequired = () => { clearQueryCache(); announceIdentityChanged(false); setState({ status: "public", user: null }); };
     window.addEventListener("sourcelens:auth-required", onAuthRequired);
     return () => window.removeEventListener("sourcelens:auth-required", onAuthRequired);
   }, []);
@@ -183,6 +196,7 @@ export default function AuthGate({ children }) {
     } finally {
       setBusy(false);
       clearQueryCache();
+      announceIdentityChanged();
       setState({ status: "public", user: null });
       window.history.replaceState({}, "", "/");
       setPath("/");
@@ -223,6 +237,7 @@ export default function AuthGate({ children }) {
       } else if (mode === "reset") {
         const body = await request("/api/v1/auth/reset-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: form.token, password: form.password }) });
         clearQueryCache();
+        announceIdentityChanged();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       } else {
@@ -230,6 +245,7 @@ export default function AuthGate({ children }) {
         if (body.moved_reports) { try { sessionStorage.setItem(MOVED_KEY, String(body.moved_reports)); } catch { /* storage blocked */ } }
         if (mode === "register") setNotice("Đã tạo tài khoản");
         clearQueryCache();
+        announceIdentityChanged();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       }
