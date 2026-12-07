@@ -1,0 +1,51 @@
+# Hosting on a home computer behind Tailscale Funnel, on top of prod.yml.
+# scripts/deploy.sh adds this file when .env has DEPLOY_TARGET=home.
+#
+# Differences from the cloud server:
+#   - Postgres runs here in a container (no Supabase); files stay on this disk (no R2).
+#   - Caddy serves plain HTTP on 127.0.0.1:8080 only. The tunnel adds HTTPS and is the
+#     only way in from the internet; nothing listens on the home network.
+x-home-db: &home-db
+  DATABASE_URL: postgresql://sourcelens:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/sourcelens
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sourcelens
+      POSTGRES_USER: sourcelens
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sourcelens -d sourcelens"]
+      interval: 5s
+      retries: 20
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  migrate:
+    environment: *home-db
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    environment: *home-db
+
+  worker-read:
+    environment: *home-db
+
+  worker-answer:
+    environment: *home-db
+
+  caddy:
+    ports: !override
+      - "127.0.0.1:8080:80"
+
+volumes:
+  pgdata:

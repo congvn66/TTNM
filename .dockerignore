@@ -1,0 +1,16 @@
+# Keep secrets, local data and machine-specific folders out of the build context.
+.env
+.env.*
+!.env.example
+!.env.production.example
+.git
+.venv
+**/__pycache__
+**/*.pyc
+**/node_modules
+apps/web/dist
+runtime
+examples
+docs/HANDOUT
+.claude
+*.log

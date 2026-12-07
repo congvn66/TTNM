@@ -30,9 +30,11 @@ from starlette.formparsers import MultiPartException
 from pypdf.errors import FileNotDecryptedError
 
 from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart_reads, read_chart_region
+from report_qa.application.chart_regions import has_caption
 from report_qa.api.ai_provider import chart_reader_backend
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
+from report_qa.application.docling_extraction import warm_up_in_background as warm_up_docling
 from report_qa.application.deplot_reading import DeplotChartReader, parse_table
 from report_qa.application.p0_pipeline import calculation_answer, execute_calculation, resolve_evidence
 from report_qa.application.question_planner import build_catalog, plan_question
@@ -183,6 +185,8 @@ async def lifespan(_app: FastAPI):
     # With the queue, the worker owns unfinished jobs.
     if durable_job_queue is None:
         resume_interrupted_extractions()
+        # This process reads the PDFs itself: load Docling's models before the first upload needs them.
+        warm_up_docling()
     yield
 
 
@@ -842,10 +846,8 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     if durable_job_queue and artifact is not None and chart_reader_backend() in {"deplot", "gemini"}:
         version_id = str(document.get("version_id") or document["id"])
         store = _runtime_for_owner(owner)
-        for region in artifact.get("chart_regions") or []:
-            region_key = str(region.get("chart_region_key") or "")
-            if not region_key:
-                continue
+        for region in chart_prefetch_regions(artifact.get("chart_regions") or []):
+            region_key = str(region["chart_region_key"])
             job = durable_job_queue.enqueue(
                 owner_id=UUID(str(owner)),
                 chat_id=UUID(session_id),
@@ -879,6 +881,30 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
                     },
                 )
             flow_log("CHART_PREFETCH_QUEUED", trace_id=trace_id, session_id=session_id, document_id=document_id, chart_region_key=region_key)
+
+
+DEFAULT_CHART_PREFETCH_MAX = 6
+
+
+def chart_prefetch_limit() -> int:
+    """How many chart regions of one file the worker reads ahead after upload; 0 reads none ahead.
+
+    Each read is a DePlot run (16-67 s of CPU) or two Gemini calls, and reads
+    queue behind each other and behind other people's uploads: an 8-page
+    broker report has 19 picture regions.
+    """
+    raw = os.getenv("CHART_PREFETCH_MAX_PER_FILE", "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_CHART_PREFETCH_MAX
+    except ValueError:
+        return DEFAULT_CHART_PREFETCH_MAX
+
+
+def chart_prefetch_regions(regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The regions to read ahead: captioned ones ("Hình 3", "Biểu đồ 1") first, then page order, up to the limit."""
+    keyed = [region for region in regions if region.get("chart_region_key")]
+    ranked = sorted(keyed, key=lambda region: (not has_caption(region), region.get("page_number") or 0))
+    return ranked[: chart_prefetch_limit()]
 
 
 def prefetch_document_chart(
