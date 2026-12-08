@@ -33,6 +33,7 @@ from report_qa.api.main import (
     save_session,
 )
 from report_qa.api.user_messages import MESSAGES
+from report_qa.application.docling_extraction import warm_up_in_background
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
 from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository
@@ -206,6 +207,11 @@ def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, st
         return
 
 
+def _does_housekeeping(kinds: list[str] | None) -> bool:
+    """Every worker cleans up unless it only answers questions."""
+    return not kinds or any(kind != "answer_question" for kind in kinds)
+
+
 def run(
     *,
     poll_seconds: float = 1.0,
@@ -233,6 +239,9 @@ def run(
     if unsupported:
         raise ValueError(f"unsupported worker job kinds: {', '.join(unsupported)}")
     reconnect_delay = max(1.0, poll_seconds)
+    # Removing expired guests and upload attempts is done by the worker that reads, not by an
+    # answers-only worker next to it, so it does not run twice.
+    housekeeping = not once and _does_housekeeping(kinds)
     next_cleanup = 0.0
     next_upload_cleanup = 0.0
     next_worker_heartbeat = 0.0
@@ -244,10 +253,10 @@ def run(
             except (psycopg.OperationalError, psycopg.InterfaceError):
                 logger.warning("worker capability heartbeat unavailable worker_id=%s", worker_id)
         # On a clock, not only when idle: a busy worker must still remove expired guests.
-        if not once and time.monotonic() >= next_cleanup:
+        if housekeeping and time.monotonic() >= next_cleanup:
             next_cleanup = time.monotonic() + CLEANUP_EVERY_SECONDS
             _clean_expired_guests()
-        if not once and time.monotonic() >= next_upload_cleanup:
+        if housekeeping and time.monotonic() >= next_upload_cleanup:
             next_upload_cleanup = time.monotonic() + 300
             try:
                 count = cleanup_upload_objects(PostgresUploadRepository(settings.database_url))
@@ -370,6 +379,9 @@ def _run_worker_lane(poll_seconds: float, worker_id: str, kinds: list[str], stop
     STOP = False
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
+    # A spawned child owns its model memory; warming the supervisor does not warm this process.
+    if _reads_pdfs(",".join(kinds)):
+        warm_up_in_background()
     run(poll_seconds=poll_seconds, worker_id=worker_id, kinds_override=kinds, stop_event=stop_event)
 
 
@@ -431,12 +443,21 @@ def main() -> None:
     poll_seconds = max(0.1, args.poll_seconds)
     configured_kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()]
     if args.once or configured_kinds:
+        # Explicit container workers run in this process; the supervisor warms only its reading child.
+        if not args.once and _reads_pdfs(",".join(configured_kinds)):
+            warm_up_in_background()
         run(poll_seconds=poll_seconds, once=args.once)
         return
 
     # Cancellation reaps only the child which owns that job. It must not kill
     # the answer/document lane sibling as it did when lanes shared a process.
     _supervise_worker_lanes(poll_seconds)
+
+
+def _reads_pdfs(kinds: str) -> bool:
+    """Whether a worker with these SOURCELENS_WORKER_KINDS reads PDFs; unset means every kind."""
+    names = {item.strip() for item in kinds.split(",") if item.strip()}
+    return not names or "extract_document" in names
 
 
 if __name__ == "__main__":

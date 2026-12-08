@@ -254,3 +254,35 @@ def test_worker_refuses_to_advertise_unimplemented_job_kinds(monkeypatch):
 
     with pytest.raises(ValueError, match="unsupported worker job kinds: purge_resource"):
         runner.run(once=True, kinds_override=["purge_resource"])
+
+
+def test_base_extraction_never_queues_chart_reads(monkeypatch):
+    result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
+    main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
+    monkeypatch.setattr(
+        main,
+        "_load_extraction_artifact",
+        lambda _name: {"evidence_batch": {"extraction_run_id": "run-1", "evidences": []}, "chart_regions": [{"chart_region_key": "page-2-picture-0"}]},
+    )
+    queued = []
+
+    class Queue:
+        def enqueue(self, **kwargs):
+            queued.append(kwargs)
+            return {"status": "queued"}
+
+    monkeypatch.setattr(main, "durable_job_queue", Queue())
+    monkeypatch.setenv("CHART_READER_BACKEND", "gemini")
+    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "6")
+
+    main.complete_document_extraction(sid, did, owner_id=owner)
+
+    assert queued == []
+
+
+def test_answers_only_worker_leaves_cleanup_to_the_reading_worker():
+    from report_qa.worker.runner import _does_housekeeping
+
+    assert _does_housekeeping(None)
+    assert _does_housekeeping(["extract_document", "prefetch_chart"])
+    assert not _does_housekeeping(["answer_question"])

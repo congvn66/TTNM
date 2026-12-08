@@ -1,8 +1,10 @@
 """Persist document-aware assistant answers using the local session runtime."""
 
 import json
+import os
 import re
 from collections import defaultdict
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from report_qa.api.ai_provider import MAX_ANSWER_CHARS, ProviderError, planner_client
@@ -32,6 +34,43 @@ from report_qa.application.text_evidence import quote_bbox
 from report_qa.application.text_safety import storable
 
 MAX_CONTEXT_CHARS = 300_000
+DEFAULT_READ_AHEAD_WAIT_SECONDS = 300
+
+
+def read_ahead_wait_seconds() -> float:
+    """How long a question trusts a chart's "being read" marker before reading the chart itself."""
+    try:
+        return max(0.0, float(os.getenv("CHART_PREFETCH_WAIT_SECONDS", "") or DEFAULT_READ_AHEAD_WAIT_SECONDS))
+    except ValueError:
+        return DEFAULT_READ_AHEAD_WAIT_SECONDS
+
+
+def read_ahead_overdue(record: dict, now: datetime | None = None) -> bool:
+    """A "being read" marker older than the wait: its worker died, the job was cancelled, or it is stuck in the queue."""
+    try:
+        queued_at = datetime.fromisoformat(str(record.get("created_at")))
+    except ValueError:
+        return True
+    if queued_at.tzinfo is None:
+        queued_at = queued_at.replace(tzinfo=timezone.utc)
+    return ((now or datetime.now(timezone.utc)) - queued_at).total_seconds() > read_ahead_wait_seconds()
+
+
+def needs_reading(record: dict | None) -> bool:
+    """Whether a question must read the chart now instead of reusing the stored record.
+
+    A failed read (provider 429/503, or a read-ahead that gave up) is read
+    again: storing it for good left the chart unreadable forever. A read
+    whose visual check failed repeats only the check, reusing its raw table.
+    """
+    if record is None:
+        return True
+    status = record.get("status")
+    if status == "processing":
+        return read_ahead_overdue(record)
+    if status == "failed":
+        return True
+    return bool(record.get("visual_check_error") and record.get("raw_output"))
 
 
 def _size(value) -> int:
@@ -323,7 +362,7 @@ def answer_document(
             ),
             None,
         )
-        if cached is not None and cached.get("status") == "processing":
+        if cached is not None and cached.get("status") == "processing" and not read_ahead_overdue(cached):
             return {
                 "status": "processing",
                 "evidences": [],
@@ -332,7 +371,7 @@ def answer_document(
                 ],
                 "all_evidences": context["evidences"],
             }
-        if cached is None or (cached.get("visual_check_error") and cached.get("raw_output")):
+        if needs_reading(cached):
             complete.check()  # DePlot cannot be stopped once started: start it only while time is left
             region = next(r for r in context["chart_regions"] if r["chart_region_key"] == key)
             result = storable(read_chart_region(

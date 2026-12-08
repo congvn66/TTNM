@@ -467,6 +467,93 @@ def test_chart_read_with_a_failed_visual_check_is_retried_on_the_next_question(t
     assert read.call_count == 2
 
 
+def _chart_question_setup(tmp_path, monkeypatch, read, chart_extractions=()):
+    """A ready document of the Tiền sample whose chart questions go through ``read``."""
+    from report_qa.api import document_assistant_flow as flow
+    from report_qa.api.main import snapshot_answer_revision
+
+    base = json.loads((REPO / "examples/tien-extraction/output/document.json").read_text(encoding="utf-8"))
+    path = tmp_path / "base.json"
+    path.write_text(json.dumps(base))
+    monkeypatch.setattr(flow, "extraction_path", lambda name: path)
+    monkeypatch.setattr(flow, "save_catalog", Mock())
+    monkeypatch.setattr(flow, "read_chart_region", read)
+    region = base["chart_regions"][0]["chart_region_key"]
+    empty_batch = {**base["evidence_batch"], "scope": "on_demand_chart", "evidences": [], "warnings": [],
+                   "trigger": {"question_plan_id": "q", "fact_keys": ["b"], "chart_region_keys": [region]}}
+    doc = {"id": "doc", "extraction_name": "base.json", "storage_name": "source.pdf", **ready(base),
+           "chart_extractions": [{**record, "chart_region_key": region,
+                                  "document_run_id": base["evidence_batch"]["extraction_run_id"]}
+                                 for record in chart_extractions]}
+    session = {"messages": []}
+
+    def ask():
+        flow.answer_document(
+            session, doc, "B?", "trace", [], {"sessions": {"test": session}},
+            overlay=overlay_of(base), snapshot=snapshot_answer_revision,
+            complete=sequence({"action": "read_chart", "chart_region_key": region},
+                              {"action": "answer", "answer": "Không đọc được.", "not_found": True}),
+        )
+
+    return ask, empty_batch
+
+
+def test_failed_chart_read_is_read_again_on_the_next_question(tmp_path, monkeypatch):
+    # A Gemini 429 stored a "failed" read with no raw table, and every later
+    # question reused it: the chart stayed "Chưa thể đọc" for good.
+    read = Mock()
+    ask, empty_batch = _chart_question_setup(tmp_path, monkeypatch, read)
+    read.side_effect = [
+        {"status": "failed", "evidence_batch": empty_batch, "raw_output": "", "visual_check_error": "HTTP 429"},
+        {"status": "completed", "evidence_batch": empty_batch, "raw_output": "B | 26", "visual_check_error": None},
+    ]
+    ask()
+    ask()
+    ask()  # the third question reuses the successful read
+    assert read.call_count == 2
+
+
+def test_read_ahead_that_gave_up_does_not_block_chart_questions(tmp_path, monkeypatch):
+    from report_qa.application.chart_tool import CHART_READER_VERSION
+
+    gave_up = {"status": "failed", "reader_version": CHART_READER_VERSION, "error_code": "CHART_PREFETCH_FAILED",
+               "created_at": "2026-12-01T00:00:00+00:00", "evidence_batch": {"evidences": [], "warnings": []}}
+    read = Mock()
+    ask, empty_batch = _chart_question_setup(tmp_path, monkeypatch, read, [gave_up])
+    read.return_value = {"status": "completed", "evidence_batch": empty_batch, "raw_output": "B | 26", "visual_check_error": None}
+    ask()
+    read.assert_called_once()
+
+
+@pytest.mark.parametrize(("minutes_ago", "reads"), [(1, 0), (30, 1)])
+def test_question_waits_for_a_fresh_read_ahead_but_not_for_a_stuck_one(tmp_path, monkeypatch, minutes_ago, reads):
+    # The marker is replaced only when the job fails through the worker. A worker
+    # killed mid-read (out of memory, deploy, cancel) left it "processing" forever.
+    from datetime import datetime, timedelta, timezone
+    from report_qa.application.chart_tool import CHART_READER_VERSION
+
+    marker = {"status": "processing", "reader_version": CHART_READER_VERSION,
+              "created_at": (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(),
+              "evidence_batch": {"evidences": [], "warnings": [{"message": "Biểu đồ đang được xử lý nền. Hãy thử lại sau."}]}}
+    read = Mock()
+    ask, empty_batch = _chart_question_setup(tmp_path, monkeypatch, read, [marker])
+    read.return_value = {"status": "completed", "evidence_batch": empty_batch, "raw_output": "B | 26", "visual_check_error": None}
+    ask()
+    assert read.call_count == reads
+
+
+def test_read_ahead_wait_is_configurable(monkeypatch):
+    from datetime import datetime, timezone
+    from report_qa.api.document_assistant_flow import read_ahead_overdue
+
+    marker = {"status": "processing", "created_at": "2026-12-01T00:00:00+00:00"}
+    two_minutes_later = datetime(2026, 12, 1, 0, 2, tzinfo=timezone.utc)
+    assert not read_ahead_overdue(marker, two_minutes_later)
+    monkeypatch.setenv("CHART_PREFETCH_WAIT_SECONDS", "60")
+    assert read_ahead_overdue(marker, two_minutes_later)
+    assert read_ahead_overdue({"status": "processing", "created_at": "not a time"})
+
+
 def test_value_withheld_by_a_failed_check_is_filled_in_when_the_chart_is_read_again(tmp_path, monkeypatch):
     # The first read stored the key with no value; the verified re-read used
     # the same key, but the empty first value stayed current forever.
