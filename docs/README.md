@@ -1,6 +1,16 @@
 # Bo tai lieu thiet ke - Report QA co provenance va correction
 
-> Bộ plan chi tiết: [19 — Migration](PLAN/19-multi-format-migration-plan.md), [20 — Multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [21 — UI refining](PLAN/21-multi-format-ui-refining-plan.md). Branch có migrations 0017–0021; phải xác minh/apply các revision còn thiếu trên từng PostgreSQL mục tiêu. Báo cáo trước và giới hạn còn lại tại [báo cáo 23](PLAN/23-reader-latency-and-multi-format-fixes.md).
+> UI cập nhật 09/12/2026: reader có phân trang hội thoại, phục hồi lỗi, tab Tài liệu/Hỏi đáp trên mobile, dải mốc câu hỏi và giữ ngữ cảnh đọc theo tài liệu. Chrome thật đã hỏi hai câu PDF/citation/rail, có readback Supabase/R2; ma trận browser đa định dạng vẫn còn mở. Cơ sở HCI/acceptance tại [design.md, mục 10](../design.md), triển khai và đo latency tại [Plan 28](PLAN/28-latency-conversation-and-interaction.md). Đã bổ sung progress/retry citation Word/Markdown/Excel và đối chiếu ordinal native qua HTTP Supabase/R2 thật (Plan 28 mục 13); frontend hiện 53 file / 411 test qua; số liệu/tổng quan có cache ngắn theo phiên bản, form sửa có khóa lưu và phục hồi lỗi (mục 14). Test component không thay thế nghiệm thu hình ảnh browser.
+
+> Trạng thái live cập nhật 08/12/2026: Supabase đã commit schema **0023**, 97 artifact backfill đã publish/verify trên R2; 12.977 nguồn và lịch sử được bảo toàn. [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md), mục 8 ghi proof và giới hạn. Smoke Supabase thật 135 request / 51 nhóm và persistence sau restart đã qua, nguồn bốn format và ba mẫu legacy/chart đọc lại được. Latency còn chậm; các snapshot cũ bên dưới không phải trạng thái hiện tại.
+
+
+
+> Tiếp tục 08/12/2026: [27 — Cutover có kiểm chứng và nguồn legacy](PLAN/27-verified-cutover-and-source-backfill.md). Đã restore backup Supabase vào clone, backfill/preflight 12.977 nguồn và upgrade clone 0023; 135 HTTP request / 51 nhóm và 4 hash artifact qua. Supabase live vẫn 0018, chưa compact.
+> Cập nhật tiếp 08/12/2026: [26 — Trash, API retry và persistence qua restart](PLAN/26-trash-restore-and-ui-acceptance.md). QA schema 0023; Supabase chưa đổi; có lỗi Gemini 503 được ghi rõ.
+> Snapshot lượt đầu 08/12/2026: [25 — API acceptance](PLAN/25-direct-api-acceptance.md), kèm [24 — Hợp nhất và hoàn thiện](PLAN/24-merge-and-product-completion.md). 239 request / 74 bước kiểm tra qua trên PostgreSQL QA + R2/Gemini thật; Supabase live vẫn ở 0018 và chưa migrate.
+
+> Bộ plan chi tiết: [19 — Migration](PLAN/19-multi-format-migration-plan.md), [20 — Multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [21 — UI refining](PLAN/21-multi-format-ui-refining-plan.md). Branch có migrations 0017–0023; phải xác minh/apply các revision còn thiếu trên từng PostgreSQL mục tiêu. Báo cáo trước và giới hạn còn lại tại [báo cáo 23](PLAN/23-reader-latency-and-multi-format-fixes.md).
 
 > Mở rộng ngày 04/12/2026: PDF, Markdown, DOCX, XLSX. Xem [thiết kế đa định dạng](multi-format-design.md) và [Plan 18](PLAN/18-multi-format-implementation-plan.md). Các thống kê test bên dưới là baseline lịch sử; báo cáo 23 ghi lượt kiểm tra mới.
 

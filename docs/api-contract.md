@@ -442,3 +442,84 @@ Client phải dùng `next_offset` từ response, bỏ qua response cũ khi đổ
 Answer mới trả quote để UI hiển thị ngay. PostgreSQL chỉ lưu locator của citation trong lịch sử và response idempotency; khi người dùng mở citation, UI gọi `GET .../source-regions/{source_region_id}` để lấy nội dung theo phiên bản. Vì vậy citation trong lịch sử hoặc response replay có thể không mang trường `quote` hoặc `text`; client phải dựa vào ID/locator để mở nguồn.
 
 Lỗi chuẩn: `404 DOCUMENT_NOT_FOUND` hoặc `SOURCE_REGION_NOT_FOUND`, `409 EXTRACTION_NOT_READY`, `415 SOURCE_FORMAT_NOT_SUPPORTED`, `422 INVALID_CELL_RANGE`/`XLSX_RANGE_LIMIT`. Client giữ câu hỏi/nội dung đang xem, hiển thị cách thử lại khi phù hợp, và không diễn giải lỗi nguồn thành câu trả lời rỗng.
+
+
+## 18. Bổ sung API đã kiểm chứng 08/12/2026
+
+- Session document projection có `folder_id` (nullable) và `library_version` cho optimistic concurrency của vị trí thư viện. Client lưu vị trí bằng `PATCH /projects/{id}/documents/{document_id}`, gửi version đang xem; stale trả 409.
+- Update parent folder từ chối self/descendant 422. DELETE folder archive cả subtree, trả `archived_folder_ids`, `documents_moved`; tài liệu trong subtree chuyển ra gốc dự án, không bị xóa theo folder.
+- DELETE project mặc định trả 409 `PROJECT_DEFAULT_ARCHIVE`, dù project rỗng; rename trả `PROJECT_DEFAULT_RENAME`. Project thường còn report trả `PROJECT_NOT_EMPTY`.
+- Unsafe request từ Origin lạ hoặc cross-site không có Origin trả 403 `CSRF_ORIGIN_REJECTED`. CLI không có Origin và không khai cross-site vẫn phải qua authentication/owner check.
+- Cancel/retry job owner khác trả 404 `JOB_NOT_FOUND`. Retry job failed phải còn resource hoạt động; cùng transaction append processing revision và requeue cùng job ID theo data revision hiện tại. Retry job đang queued/running/completed/cancelled hoặc resource đã archive trả 409 `JOB_NOT_RETRYABLE`.
+- Hủy câu trả lời giữ message status `failed` theo schema hiện hành, với `structured_answer.error_code=ANSWER_CANCELLED`, `presentation=cancelled_v1`; UI hiển thị đã dừng. Không suy ra hủy chỉ từ câu chữ.
+- Archive document/chat hủy job liên quan đang queued/running, vô hiệu lease và ghi event `cancelled` reason `RESOURCE_ARCHIVED`; archive không hard-delete bytes R2.
+- GET `/file` trên R2 stream original sau owner check, buffer 64 KiB; không cần cache worker tồn tại. Full GET 200, single byte range 206 và `Content-Range`, range không hợp lệ/đa range 416. Header private/no-store, Vary, inline UTF-8 filename và nosniff. Local offline adapter vẫn dùng FileResponse.
+
+Bằng chứng và giới hạn live: [API acceptance](PLAN/25-direct-api-acceptance.md). Chưa coi pass ở QA là đã migrate Supabase.
+
+Processing message có `processing_started_at` lấy từ revision đang xử lý; client dùng mốc này cho timer retry, giữ `created_at` để không đảo thứ tự câu hỏi. Job retry reset `started_at` để lần claim mới có thời điểm bắt đầu mới.
+
+
+## 19. Thùng rác và phục hồi có owner
+
+| Method | Endpoint | Contract |
+|---|---|---|
+| GET | `/api/v1/trash?kind=all&q=&limit=30&cursor=` | Cookie auth; owner-scoped. kind all/project/session/document/folder; q tối đa 120, tìm chuỗi literal; limit 1..100; opaque cursor cặp thời gian/ID. Trả `items`, `next_cursor` |
+| POST | `/api/v1/trash/{operation_id}/restore` | Body `{}` hoặc `{ "name": "Tên khác" }`; name chỉ cho project/folder, trim 1..120. Phục hồi một transaction; không overwrite mục trùng tên |
+| DELETE | `/api/v1/projects/{project_id}?include_documents=true` | Cờ opt-in xóa cùng active chats/folders/docs. Không cờ: giữ `PROJECT_NOT_EMPTY`; dự án mặc định luôn bị chặn |
+
+TrashItem gồm `operation_id`, `resource_kind`, `resource_id`, `display_name`, `archived_at`, `counts` theo tên bảng, `context`, `blocked_by` nullable và `status=archived`. `blocked_by` có kind/id của mục cha cần phục hồi trước. Không trả storage key, quote hoặc file bytes.
+
+RestoreResponse có cùng định danh/counts, `status=restored|already_restored`, `reading_jobs` và context. `display_name` là tên của operation lúc xóa; name mới được thể hiện ở resource sau restore. Reading chưa hoàn tất có thể được enqueue mới trong cùng transaction; không tự gửi lại câu hỏi đã cancel, không tiếp tục upload đã cancel.
+
+| Mã | HTTP | Cách xử lý |
+|---|---:|---|
+| `ARCHIVE_NOT_FOUND` | 404 | Không tồn tại hoặc thuộc owner khác; không phân biệt hai trường hợp |
+| `ARCHIVE_PARENT_REQUIRED` | 409 | Phục hồi project/session/folder cha trước, tải lại danh sách |
+| `PROJECT_NAME_CONFLICT`, `FOLDER_NAME_CONFLICT` | 409 | Giữ operation; cho nhập tên khác khi restore |
+| `ARCHIVE_STATE_CHANGED` | 409 | Manifest/trạng thái đã thay đổi; không phục hồi một phần |
+| `PROJECT_SHARED_DOCUMENT` | 409 | Dự án chứa tài liệu đang dùng trong live chat ngoài dự án; từ chối cascade |
+| `INVALID_TRASH_CURSOR`, `INVALID_RESTORE_NAME` | 422 | Sửa request; cursor không được dùng để tự gửi SQL/order tùy ý |
+| `TRASH_UNAVAILABLE` | 503 | Persistence/schema không hỗ trợ; không giả thành danh sách rỗng |
+
+GET/POST đặt private/no-store, Pragma no-cache, Vary Cookie/Authorization. Unsafe Origin lạ bị chặn 403 trước mutation. Endpoint có response/request models trong OpenAPI, có contract test và lượt gọi HTTP thật tại [Plan 26](PLAN/26-trash-restore-and-ui-acceptance.md).
+
+DELETE document/session vẫn giữ response compatibility. DELETE lặp có thể trả 404 khi resource đã bị ẩn; không tạo thêm operation hoặc job. Backend store nhận lại tombstone trả operation đang active; replay restore operation cũ là `already_restored` kể cả khi resource vừa được xóa ở operation mới.
+
+
+## 20. Readiness và schema không tương thích
+
+GET `/health` trả database.schema_revision/schema_revisions/required_revision. Kết nối thành công nhưng revision khác release 0023 trả status `schema_mismatch`, error_code `DATABASE_SCHEMA_MISMATCH`; readiness degraded. Worker CLI từ chối chạy. Mutation đi qua owner write fence hoặc tạo upload intent gặp schema sai trả HTTP 503 với detail.code `DATABASE_SCHEMA_MISMATCH`, lời nhắn bảo trì, không có SQL/DSN. Đây không phải xác nhận mọi đường ghi độc lập được chặn; cutover vẫn phải chặn ingress và dừng worker.
+
+Evidence correction giữ nguyên semantic của revision cha, kiểm quyền tại repository, không nhận tài liệu/chat đã archive. Hai edit cùng expected revision chỉ một commit; request stale giữ lỗi conflict hiện có. Chi tiết bằng chứng và giới hạn: [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md).
+
+### Thực thi job đọc tài liệu và nguồn bất biến — 08/12/2026
+
+Các URL/request/response hiện hành giữ nguyên. Khi worker công bố kết quả, server kiểm lại owner, document version, trạng thái archive, input revision, token và lease; không dựa vào việc HTTP enqueue trước đó đã được chấp nhận. Metadata nguồn/ready và ACK queue commit chung; kết quả quá hạn hoặc bị hủy không được xuất hiện như một câu trả lời/tài liệu đã hoàn tất. API đọc metadata không đổi tên hoặc di chuyển artifact cache đã công bố.
+
+R2 lưu original và artifact theo run bất biến; PostgreSQL giữ key/hash, locator, numeric facts và revision graph. Source quote được đọc qua nguồn được kiểm quyền; lịch sử câu hỏi/câu trả lời do người dùng tạo vẫn được lưu. `DELETE` sản phẩm là archive có thể phục hồi, không khẳng định đã xóa bytes R2. Xem protocol trong [processing-flows](processing-flows.md) và [storage runtime](storage-and-data-runtime.md).
+
+### Đọc citation sau compact — 09/12/2026
+
+`source_offset` là ordinal bắt đầu từ 0 trong mảng nguồn của artifact đang hoạt động, không phải số trang. Chỉ trả ordinal khi hash artifact được kiểm chứng trùng `extraction_sha256` của reading đang ready; chart sidecar, nguồn lịch sử hoặc nguồn legacy không nằm trong mảng vẫn trả `null`. Client không dùng offset của artifact khác để cuộn/đánh dấu tài liệu hiện tại. Không đổi schema hoặc URL endpoint.
+
+`GET .../source-regions/{id}` resolve binding từ owner/chat/version/run completed trước khi đọc representation; chart sidecar và nguồn preservation-only không cần trở thành active full reading. Hash/size và schema/locator được xác minh từ R2. Lỗi nguồn không xác minh được trả HTTP 503 `SOURCE_CONTENT_UNAVAILABLE`; response không có key storage và dùng `private, no-store`.
+
+Artifact PDF legacy có run UUID của parser khác canonical run DB. Locator numeric/paragraph được đối chiếu bằng UUID từ run DB + source key, page/bbox/type và representation hash; không sửa binding hoặc artifact. Mở citation đã lưu không có nghĩa toàn bộ tài liệu thiếu parse đã được đọc lại. Xem proof/lượt lỗi rồi sửa tại [Plan 27 mục 9](PLAN/27-verified-cutover-and-source-backfill.md#9-smoke-live-và-đọc-nguồn-sau-restart--hoàn-tất-lượt-0809122026).
+
+
+## Lịch sử hội thoại phân trang (09/12/2026)
+
+`GET /api/v1/sessions/{session_id}/messages` giữ POST tạo câu hỏi ở cùng path.
+
+| Tham số | Ràng buộc |
+|---|---|
+| document_id | UUID bắt buộc; document phải thuộc owner và còn link trong chat |
+| limit | Số lượt hỏi/đáp; mặc định 30, 1..100; không tách cặp |
+| before_sequence | Số nguyên 1..9223372036854775807, exclusive, lấy lịch sử cũ |
+| after_sequence | Số nguyên 0..9223372036854775807, exclusive, lấy lượt mới tăng dần; loại trừ before |
+| watch_ids | Query lặp lại UUID assistant, tối đa 20; cùng owner/chat/document; có thể ở ngoài cửa sổ |
+
+Response gồm messages (sequence tăng dần), has_more, next_before_sequence, latest_sequence, direction (recent/older/newer), conversation_revision. latest_sequence là sequence lượt đã chọn, không bị watch kéo lên; client phải duyệt tiếp khi has_more=true để tránh bỏ sót burst. next_before_sequence chỉ phục vụ recent/older. Revision token phát hiện nội dung/status/revision/needs_update của cùng message thay đổi dù số lượng message không tăng.
+
+Messages giữ structured_answer và revision hiện hành, thêm sequence_no/updated_at/job_id/processing_stage nếu có. Header private/no-store và Vary theo cookie/authorization; không bỏ kiểm quyền bằng cache. UUID/cursor/watch sai trả 422; chat/document không truy cập được hoặc bị archive trả 404; DB outage trả 503. Projection không gọi provider hoặc object storage. OpenAPI response được sinh từ ConversationPageResponse; serializer full session cũ vẫn giữ hợp đồng tương thích.

@@ -1,5 +1,13 @@
 # Kế hoạch triển khai sau code review
 
+> Trạng thái live cập nhật 08/12/2026: Supabase đã commit **0023**, 97 artifact backfill đã verify trên R2. [Plan 27](27-verified-cutover-and-source-backfill.md), mục 8–9 ghi rehearsal rollback, cutover nguyên tử, smoke thật và persistence sau restart đã qua; latency và browser HCI vẫn còn cổng mở. Các dòng tiếp theo là snapshot lịch sử.
+
+
+
+> Tiếp tục 08/12/2026: [27 — Cutover có kiểm chứng và nguồn legacy](27-verified-cutover-and-source-backfill.md). Đã restore backup Supabase vào clone, backfill/preflight 12.977 nguồn và upgrade clone 0023; 135 HTTP request / 51 nhóm và 4 hash artifact qua. Supabase live vẫn 0018, chưa compact.
+> Cập nhật tiếp 08/12/2026: [26 — Trash, API retry và persistence qua restart](26-trash-restore-and-ui-acceptance.md). QA schema 0023; Supabase chưa đổi; có lỗi Gemini 503 được ghi rõ.
+> Kiểm chứng 08/12/2026: [25 — API trực tiếp](25-direct-api-acceptance.md), [24 — Hợp nhất và hoàn thiện](24-merge-and-product-completion.md). Báo cáo phân biệt DB QA, R2/provider thật và Supabase chưa migrate.
+
 > Audit mới 05/12/2026: [Plan 22 — Bug, hiệu năng, dữ liệu, worker và UI](22-system-audit-and-improvement-plan.md). Phát hiện theo code/log; có task, dependency và tiêu chí nghiệm thu, chưa phải xác nhận đã sửa.
 
 > Bộ plan chi tiết: [19 — Migration](19-multi-format-migration-plan.md), [20 — Multi-type handling](20-multi-type-file-handling-plan.md), [21 — UI refining](21-multi-format-ui-refining-plan.md). Đã có vertical slice trong worktree; migration chưa apply và các cổng nghiệm thu chưa chạy.

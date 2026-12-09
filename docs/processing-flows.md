@@ -346,3 +346,105 @@ lại và refresh ở nền. Không có IndexedDB/service worker/offline cache; 
 authenticated vẫn theo HTTP policy hiện có. Cache có thể mất khi reload và
 không phải nguồn dữ liệu chuẩn. Chi tiết pool, cache và số đo live tại
 [báo cáo reader](PLAN/23-reader-latency-and-multi-format-fixes.md).
+
+
+## 18. Retry, archive và original stream (08/12/2026)
+
+Retry answer khóa chat trước job, kiểm resource/owner, append answer revision `processing`, thay card pointer và requeue job trong cùng transaction. Job chụp `chats.data_revision` hiện tại; revision thất bại cũ không bị sửa. Duplicate retry trả conflict. Không retry lại resource đã archive.
+
+Archive document khóa chat, ghi `deleted_at` và cancel job thuộc owner/document trong cùng transaction. Archive chat cancel job thuộc chat. Job cancellation xóa lease, ghi event và kết thúc card bằng revision cancellation. Worker kiểm quyền publish trước cả nhánh lưu failure để một lỗi provider trả về muộn không ghi đè card đã hủy. Đây chưa phải chứng minh atomic publish trong mọi crash; fence và data commit còn cần kiểm thử tại cổng Plan 22.
+
+API original download trên R2 đi theo `owner check → server-owned key → GetObject(range) → stream 64 KiB → close body`. Đường này không tải bản sao vào cache worker. Cache xử lý của worker giữ contract hiện hành; không gắn quyền tải file với trạng thái Docling hoặc việc cache đã sẵn sàng.
+
+PDF và native answer đều có deadline cho một câu trả lời. Với XLSX, chọn range và sinh câu trả lời chia cùng deadline/client; không nhân timeout riêng cho từng stage. Log `FLOW AI_STEP` phát tại thời điểm gọi/hoàn tất/lỗi, không chờ cả câu trả lời mới phát các stage này.
+
+
+## 19. Atomic answer publication và phục hồi (08/12/2026)
+
+Worker chạy provider/tools trên ScratchSession, không lưu cặp hỏi/đáp tạm. Đường publish answer dùng `postgres/answer_publication.py`, chỉ truy cập PostgreSQL:
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant AI as Provider / tool
+  participant PG as PostgreSQL
+  W->>AI: Tính kết quả ngoài transaction
+  AI-->>W: Câu trả lời có nguồn / lỗi có mã
+  W->>PG: BEGIN; khóa owner, chat, job và document
+  W->>PG: Kiểm lease_token, lease chưa hết hạn, owner/resource live, input_data_revision
+  alt Hợp lệ
+    W->>PG: Thay đúng placeholder + append answer revision
+    W->>PG: Cùng connection: job succeeded hoặc failed + event
+    W->>PG: COMMIT
+  else Cancel / archive / dữ liệu mới / mất lease
+    W->>PG: ROLLBACK, không đổi card đã dừng
+  end
+```
+
+Giữ ID, document ID và `created_at` của assistant placeholder đã nhận câu hỏi; không lấy thời điểm cặp tạm do AI tạo để xếp chat. Lỗi provider cũng kết thúc card và job trong cùng transaction. Không giữ khóa khi gọi model/R2. Owner fence dùng `FOR NO KEY UPDATE`, tiếp đó chat/resource/job; cancel/retry, metadata upload publication, runtime save và lệnh quản lý library dùng cùng thứ tự. Chỉ serialize transaction metadata ngắn trong một account, không serialize thời gian inference.
+
+Integration đã chèn lỗi ngay sau ghi answer và trước queue ACK: cả card, revision mới và ACK rollback; thử lại cùng lease còn hiệu lực commit được. Kiểm thêm cancel đang chờ owner lock, lease expired/replaced, stale data revision, foreign owner và archived document. Bằng chứng này áp dụng đường answer mới; không chứng nhận toàn bộ crash window của extraction/artifact hoặc guest purge.
+
+Archive: khóa owner/tree → kiểm live root → thu manifest active members → đặt cùng deleted_at → cancel pending upload + queued/running jobs, xóa lease và append cancellation card → commit. Project cascade thực hiện bằng một API, không phải vòng lặp xóa từng file phía frontend. Restore kiểm exact membership/CAS/name/parent và phục hồi cùng transaction. Chỉ tạo lại reading chưa completed; không autoresume AI hay upload đã dừng.
+
+Trình duyệt invalidates query theo owner và phát library-change sang các tab cùng account. Response tải danh sách cũ không đưa lại operation đã restore; đổi account không nhận hàng của owner cũ. Settings và Trash được tải bằng scene chunk riêng. Dữ liệu chuẩn vẫn là API/PostgreSQL, không phải optimistic list hoặc localStorage.
+
+Tài liệu nghiệm thu và runbook: [Plan 26](PLAN/26-trash-restore-and-ui-acceptance.md).
+
+
+## Cutover có dữ liệu và correction concurrency — 08/12/2026
+
+Chuỗi bắt buộc: backup hoàn tất/hash → restore PostgreSQL tách biệt → backfill nguồn legacy trên clone → preflight toàn bộ → upgrade populated clone/crash rollback → smoke API/worker → chặn ghi live/backup mới → backfill/preflight live → forward migration → mở lại. File .partial hoặc chỉ empty upgrade qua không đủ để bỏ source columns. Runbook và tình trạng thực tế: [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md).
+
+Correction transaction khóa owner → chat → working copy, kiểm owner/resource active và expected_revision_id trước INSERT, giữ semantic cha, append revision rồi đổi current_revision_id và tăng data_revision. Archive và worker answer publication cùng owner fence; không có external I/O trong fence. Nếu một edit khác đã commit, transaction stale rollback toàn bộ và trả conflict.
+
+## Extraction publish và ACK cùng transaction — cập nhật 08/12/2026
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant R as Cloudflare R2
+    participant P as PostgreSQL
+    W->>P: Nhận job và token/lease; kiểm owner/version
+    W->>W: Đọc đúng document version
+    W->>R: Conditional PUT artifact theo run, If-None-Match: *
+    W->>R: GET committed object; xác minh SHA-256 và size
+    W->>P: BEGIN; khóa owner, chat, job, document/version
+    W->>P: Kiểm lease theo clock_timestamp, input revision và archive
+    alt Mọi fence còn hợp lệ
+        W->>P: Ghi theo lô regions/bindings/facts + revision đầu
+        W->>P: Đặt representation/document ready + ACK đúng lease
+        W->>P: COMMIT
+    else Crash, hủy, hết lease, khác revision hoặc mất quyền
+        W->>P: ROLLBACK; không công bố kết quả SQL
+        Note over W,R: Artifact chưa có tham chiếu được giữ để xử lý theo retention
+    end
+```
+
+`mark_worker_extraction_started` chỉ chuyển trạng thái dưới lease hợp lệ, không gọi storage/provider trong transaction. `publish_worker_extraction` tải session mới dưới fence và chỉ đồng bộ tài liệu đích. Nhánh lỗi công bố trạng thái lỗi và fail/retry queue cùng connection; không ACK lại ở runner khi đã công bố/ACK nguyên tử.
+
+Artifact trùng key bị từ chối ghi đè. Khi nhận HTTP 412, runtime đọc object hiện có và chỉ tiếp tục nếu hash/size đúng; khác bytes thì dừng. Điều kiện PUT được R2 xử lý nguyên tử theo [Cloudflare R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/).
+
+Các test PostgreSQL thực tái hiện: crash trước ACK, hủy/đổi owner/archive, token sai, expiry trước và tại ACK, input revision đổi, retry lỗi, replay ready và lô 1.001 fact. Không thay chúng bằng mock kiểm thứ tự gọi hàm.
+
+
+## Hiển thị lịch sử và điều hướng câu hỏi (09/12/2026)
+
+1. Reader lấy cache theo account/session/document, cold load có skeleton. GET messages recent trả số lượt giới hạn bằng một projection SQL sau kiểm auth.
+2. Poll visible/online lấy forward + watch; merge theo ID/sequence/revision. Còn backlog thì tiếp tục batch giới hạn, không nhảy cursor tới max toàn chat. Revision đổi thì đọc lại phần đã tải để nhận edit/needs_update cũ.
+3. Xem tin nhắn trước dùng before cursor, giữ anchor thẻ theo ID/offset. Lỗi giữ thẻ và cho thử lại; không nhận old messages là new answer.
+4. Dải mốc dùng câu hỏi của timeline đã tải. Hover chỉ đọc state UI, không gọi AI/DB. Bấm/kéo/keyboard cuộn đến đúng data-turn-id, vẫn giữ liên kết question/reply. Source citation tiếp tục kiểm owner/version ở API nguồn riêng.
+5. Đổi report/account cô lập state ngay trước effects; response cũ không ghi vào scope mới. Mobile đổi Tài liệu/Hỏi đáp không unmount viewer hoặc composer. Kết quả AI không tự đổi nguồn đang xem.
+
+Đây là luồng đọc UI, không tạo evidence revision/answer revision mới chỉ vì cuộn hay đổi tab. Dừng job tiếp tục đi qua API cancel và lease fence hiện hành, không chỉ tắt spinner trên browser.
+
+
+## Mở citation native đúng ngữ cảnh (09/12/2026)
+
+1. Word/Markdown dùng source-region đã tải nếu có; ngoài cửa sổ thì một request detail kiểm owner/chat/version và đọc nguồn R2 đã xác minh hash/schema/binding.
+2. API chỉ gắn ordinal từ mảng artifact khi cùng hash với active reading ready. Không lấy vị trí của sidecar/historical run để đánh dấu active source. Nguồn khác vẫn trả nội dung đã xác minh cùng offset null.
+3. Với ordinal hợp lệ, UI lấy cửa sổ 40 vùng quanh đích; nếu byte budget khiến đích chưa có thì lấy thêm đúng một vùng. Chỉ cuộn vào tài liệu khi ID đích có thật. Không có vị trí thì cuộn tới excerpt có nhãn và giải thích, không suy đoán từ quote ở client.
+4. Đổi citation/document/version hoặc mất quyền hủy/bỏ response cũ. Lỗi lookup giữ tài liệu và có thử lại; mất quyền document ẩn nguồn và xóa cache theo protocol hiện hành.
+5. Excel kiểm sheet/address/version được cung cấp trước khi đổi vùng; đọc range có giới hạn. Vùng gộp chỉ xử lý phần giao cửa sổ, giữ locator gốc trong chi tiết và trỏ rõ tới ô anchor. Retry chỉ đọc; không tạo evidence/answer revision hay job AI.
+
+Lượt này không thêm bảng, migration hoặc thay original/artifact. Cửa sổ Excel vẫn dùng locator citation do backend trả về; chưa thêm một detail-lookup bắt buộc cho mọi thao tác chọn ô đang hiển thị. Nghiệm thu browser đa định dạng còn trong Plan 28.

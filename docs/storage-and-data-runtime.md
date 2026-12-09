@@ -78,7 +78,7 @@ Hiện code có cache theo đường dẫn runtime. TTL, giới hạn tổng dun
 
 ## Migrations và triển khai
 
-Branch có migrations 0017–0021. Trước khi apply 0019–0020 trên DB thật, chạy preflight read-only trên schema hiện tại để kiểm tra text evidence và source region khớp artifact R2, đồng thời đối chiếu payload cell XLSX cũ với workbook gốc trên R2 theo SHA-256. Migration 0021 chỉ bỏ chart snapshot trong extraction config khi có bản cache giống hệt; snapshot khác được giữ làm lịch sử. Trạng thái schema Supabase/RDS phải đọc bằng Alembic; file migration trong repo không chứng minh schema đã cập nhật trên môi trường thật.
+Branch có migrations 0017–0022. Migration 0022 sửa CHECK scope/trigger còn sót sau 0018; xem báo cáo kiểm thử 25. Trước khi apply 0019–0020 trên DB thật, chạy preflight read-only trên schema hiện tại để kiểm tra text evidence và source region khớp artifact R2, đồng thời đối chiếu payload cell XLSX cũ với workbook gốc trên R2 theo SHA-256. Migration 0021 chỉ bỏ chart snapshot trong extraction config khi có bản cache giống hệt; snapshot khác được giữ làm lịch sử. Trạng thái schema Supabase/RDS phải đọc bằng Alembic; file migration trong repo không chứng minh schema đã cập nhật trên môi trường thật.
 
 Chạy migration bằng lệnh dự án từ `services/backend` sau khi cấu hình `DATABASE_URL` đúng DB và xác nhận backup; xem `scripts/migrate.ps1` hoặc `scripts/migrate.sh`. Không dùng chuỗi `DATABASE_URL` từ log để chẩn đoán và không commit credentials.
 
@@ -120,3 +120,28 @@ Nếu môi trường không dùng `uv`, chạy cùng lệnh `alembic` trong virt
 - Truy vấn citation theo owner/version trả đúng vùng từ artifact/file nguồn; owner khác nhận 404.
 - Chỉnh một số vẫn ghi được giá trị gốc, giá trị sửa, revision và answer input; nội dung file không bị chép vào cache trình duyệt persistent.
 - Archive không báo xóa vĩnh viễn; purge được kiểm bằng DB rows và object key riêng.
+
+
+## Kiểm chứng mới 08/12/2026
+
+[API acceptance](PLAN/25-direct-api-acceptance.md) dùng PostgreSQL QA schema 0022 và R2 thật. GET original qua API hiện stream R2 có giới hạn, không tải vào cache worker. Các đường xử lý Docling/citation/artifact vẫn có cache disposable; không hiểu thay đổi stream là đã bỏ toàn bộ cache server.
+
+Đã xác nhận SHA-256 original, owner isolation, metadata/folder/preference, append-only correction và exact answer input revisions; soft-delete bền qua GET/SQL và không làm mất R2 original. Supabase read-only trả schema 0018; **không có migration hoặc write acceptance vào Supabase trong lượt này**. Restore/purge và retention tài khoản thường còn mở.
+
+## Artifact đọc tài liệu theo run — 08/12/2026
+
+Mỗi attempt tạo artifact riêng dạng `extractions/{document_id}.{run_id}.json`; key publish phải trỏ đúng bytes có SHA-256 đã ghi ở representation. Adapter PostgreSQL không đổi tên thành `<version_id>.json`, không move cache legacy trong GET session. Replay một extraction đã publish dùng representation hiện có, không ghi đè object cũ. Cache vẫn là bản sao bỏ được; R2 lưu original/reading artifact, PostgreSQL giữ key/hash/locator và revision graph.
+
+Audit backup phát hiện ba pointer legacy trỏ alias theo version đã khác bytes so với expected hash. Đã tìm lại đúng artifact gốc trên R2 và kiểm sửa pointer trên clone, không thay hash để bỏ qua lỗi. Backfill staged và full clone migration được trình bày ở [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md); Supabase chưa apply.
+
+## Conditional artifact publication và cutover — cập nhật 08/12/2026
+
+Artifact đọc mới có key theo document + run; không dùng `<document_version_id>.json` làm tên có thể bị ghi đè. `upload_immutable_file` kiểm hash file trước PUT và gửi `IfNoneMatch="*"`. Sau PUT, runtime stream lại committed object để kiểm SHA-256/size; object hiện có chỉ được dùng nếu khớp hoàn toàn. Không ghi pointer ready trước bước này. `download_file` và giao thức cache Windows không bị thay đổi bởi sửa này.
+
+97 artifact di trú legacy đã được người dùng cho phép tải lên bucket `ttnm`, publish có điều kiện và tải lại kiểm hash/size 97/97. Receipt private: `runtime/cutover/backfill-publication.json`. Object cũ không bị overwrite. Chỉ bản snapshot nguồn được thêm; bốn base run thiếu parse đầy đủ không được tự đánh dấu là full-document reading.
+
+Operator `atomic_data_cutover.py --rehearse` kiểm 12.977 tham chiếu với 107 artifact R2 trong transaction trên clone, nâng schema rồi cố ý rollback. Proof chỉ hợp lệ với đúng hash mã operator/migrations, manifest, receipt, fingerprint backup và định danh live. `--apply-live` kiểm proof, khóa dữ liệu và đối chiếu lại toàn bộ 34 bảng trước ghi; không gọi R2 trong transaction live. Nếu dữ liệu live đã đổi so với backup thì dừng.
+
+Preflight JSON đọc theo stream, đóng body trong cả nhánh lỗi, giới hạn 256 MiB/object. Chỉ lỗi mạng/stream tạm thời được đọc lại từ đầu tối đa ba lần; hash được tạo mới mỗi attempt. JSON lỗi, quá budget hoặc hash lệch không được bỏ qua. Log chỉ có lớp exception/mã lỗi allowlist, không có driver message, token hay nội dung nguồn.
+
+Trạng thái commit Supabase và smoke sau restart phải đọc tại [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md); receipt upload R2 không thay thế proof migration SQL.
