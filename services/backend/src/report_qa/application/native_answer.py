@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from types import SimpleNamespace
 import unicodedata
 from typing import Any
 
 from report_qa.api.ai_provider import ProviderError, planner_client
+from report_qa.application.ai_observability import observed_completion
+from report_qa.application.document_assistant import answer_timeout_seconds, with_time_budget
 from report_qa.application.file_formats import FileFormatError
 from report_qa.application.native_document import read_xlsx_range
 from report_qa.application.source_contract import validate_source_citation, validate_source_region
@@ -111,8 +115,8 @@ def _question_names_sheet(question: str, sheet_name: Any) -> bool:
     return bool(name) and bool(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", question, flags=re.IGNORECASE))
 
 
-def _read_workbook_ranges(question: str, artifact: dict[str, Any], path, document_version_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    client = planner_client()
+def _read_workbook_ranges(question: str, artifact: dict[str, Any], path, document_version_id: str, *, client=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    client = client or planner_client()
     if client is None:
         raise ProviderError("AI_NOT_CONFIGURED", "Chưa cấu hình AI provider để đọc bảng tính")
     manifest = artifact.get("manifest") or {}
@@ -223,7 +227,17 @@ def _read_workbook_ranges(question: str, artifact: dict[str, Any], path, documen
 
 
 def answer_native_document(question: str, artifact: dict[str, Any], *, source_format: str, source_path=None,
-                           document_version_id: str | None = None) -> dict[str, Any]:
+                           document_version_id: str | None = None, trace_id: str | None = None) -> dict[str, Any]:
+    deadline = time.monotonic() + answer_timeout_seconds()
+    client = None
+    def answer_client():
+        provider = planner_client()
+        if provider is None:
+            raise ProviderError("AI_NOT_CONFIGURED", "Chưa cấu hình AI provider để trả lời tài liệu")
+        logged,_ = observed_completion(provider.complete,trace_id=trace_id,provider=f"{provider.mode}/{provider.model}")
+        # Range selection and generation share this one deadline/client.
+        return SimpleNamespace(mode=provider.mode,model=provider.model,
+                               complete=with_time_budget(logged,max(0,deadline-time.monotonic())))
     if _CALCULATION.search(question):
         return {
             "status": "unsupported_operation",
@@ -233,7 +247,8 @@ def answer_native_document(question: str, artifact: dict[str, Any], *, source_fo
     if source_format == "xlsx":
         if source_path is None or not document_version_id:
             raise ValueError("XLSX_SOURCE_CONTEXT_REQUIRED")
-        regions, trace = _read_workbook_ranges(question, artifact, source_path, document_version_id)
+        client = answer_client()
+        regions, trace = _read_workbook_ranges(question, artifact, source_path, document_version_id,client=client)
     else:
         regions = _retrieve(list(artifact.get("source_regions") or []), question)
         trace = [{"stage": "source_retrieval", "status": "completed", "candidate_count": len(regions)}]
@@ -243,9 +258,7 @@ def answer_native_document(question: str, artifact: dict[str, Any], *, source_fo
     for region in regions:
         validate_source_region(region)
 
-    client = planner_client()
-    if client is None:
-        raise ProviderError("AI_NOT_CONFIGURED", "Chưa cấu hình AI provider để trả lời tài liệu")
+    client = client or answer_client()
     allowed = {str(item.get("id")): item for item in regions if item.get("id")}
     model_context = [_workbook_context_item(item) if source_format == "xlsx" else
                      {"source_region_id": key, "label": _label(item), "text": str(item.get("text") or "")[:8_000]}

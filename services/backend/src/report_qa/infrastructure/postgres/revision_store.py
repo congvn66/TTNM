@@ -152,31 +152,59 @@ class PostgresRevisionStore:
         self._execute("INSERT INTO chat_sources (id,chat_id,document_version_id,extraction_run_id) VALUES (%s,%s,%s,%s)", (source_id, chat_id, document_version_id, extraction_run_id))
         return source_id
 
-    def initialize_chat_evidence(self, owner_id: UUID, chat_id: UUID, chat_source_id: UUID) -> dict[str, UUID]:
-        """Create immutable initial working copies, once per chat/source fact."""
-        rows = self._execute(
-            """SELECT ee.id AS extracted_id, ee.extraction_run_id, ee.value_kind, ee.raw_value::text AS raw_value,
-                      ee.semantic, ee.data_status, sr.meta->>'evidence_key' AS evidence_key
-                 FROM chat_sources cs JOIN chats c ON c.id=cs.chat_id
-                 JOIN extracted_evidences ee ON ee.extraction_run_id=cs.extraction_run_id
-                 JOIN source_regions sr ON sr.id=ee.source_region_id
-                WHERE cs.id=%s AND cs.chat_id=%s AND c.owner_id=%s""",
-            (chat_source_id, chat_id, owner_id),
+    def initialize_chat_evidence(
+        self, owner_id: UUID, chat_id: UUID, chat_source_id: UUID
+    ) -> dict[str, UUID]:
+        """Initialize in sets, retaining every existing/corrected working copy.
+
+        The source and document must both belong to this live chat's owner.
+        No original text payload is copied into initialize revisions.
+        """
+        scope = """ FROM chat_sources cs JOIN chats c ON c.id=cs.chat_id
+                  JOIN document_versions dv ON dv.id=cs.document_version_id JOIN documents d ON d.id=dv.document_id
+                  JOIN extracted_evidences ee ON ee.extraction_run_id=cs.extraction_run_id
+                  WHERE cs.id=%s AND cs.chat_id=%s AND c.owner_id=%s AND d.owner_id=c.owner_id
+                    AND c.deleted_at IS NULL AND d.deleted_at IS NULL """
+        values = (chat_source_id, chat_id, owner_id)
+        self._execute(
+            """INSERT INTO chat_evidences(id,chat_id,chat_source_id,extracted_evidence_id,extraction_run_id)
+            SELECT gen_random_uuid(),cs.chat_id,cs.id,ee.id,ee.extraction_run_id"""
+            + scope
+            + """
+            AND NOT EXISTS(SELECT 1 FROM chat_evidences old WHERE old.chat_id=cs.chat_id AND old.extracted_evidence_id=ee.id)
+            ON CONFLICT DO NOTHING""",
+            values,
         )
-        result: dict[str, UUID] = {}
-        for row in rows:
-            existing = self._execute("SELECT ce.current_revision_id FROM chat_evidences ce WHERE ce.chat_id=%s AND ce.extracted_evidence_id=%s", (chat_id, row["extracted_id"]))
-            if existing:
-                result[str(row["evidence_key"])] = existing[0]["current_revision_id"]
-                continue
-            chat_evidence_id, revision_id = uuid4(), uuid4()
-            self._execute("""INSERT INTO chat_evidences (id,chat_id,chat_source_id,extracted_evidence_id,extraction_run_id)
-                           VALUES (%s,%s,%s,%s,%s)""", (chat_evidence_id, chat_id, chat_source_id, row["extracted_id"], row["extraction_run_id"]))
-            self._execute("""INSERT INTO evidence_revisions (id,chat_id,chat_evidence_id,revision_no,value_kind,numeric_value,text_value,semantic,data_status,verification_status,action)
-                           VALUES (%s,%s,%s,1,%s,%s::numeric,NULL,%s::jsonb,%s,'unverified','initialize')""", (revision_id, chat_id, chat_evidence_id, row["value_kind"], row["raw_value"], self._json(row["semantic"]), row["data_status"]))
-            self._execute("UPDATE chat_evidences SET current_revision_id=%s WHERE id=%s", (revision_id, chat_evidence_id))
-            result[str(row["evidence_key"])] = revision_id
-        return result
+        self._execute(
+            """INSERT INTO evidence_revisions(id,chat_id,chat_evidence_id,revision_no,value_kind,numeric_value,text_value,semantic,data_status,verification_status,action)
+            SELECT gen_random_uuid(),cs.chat_id,ce.id,1,ee.value_kind,ee.raw_value,NULL,ee.semantic,ee.data_status,'unverified','initialize'
+            FROM chat_sources cs JOIN chats c ON c.id=cs.chat_id
+            JOIN document_versions dv ON dv.id=cs.document_version_id JOIN documents d ON d.id=dv.document_id
+            JOIN chat_evidences ce ON ce.chat_id=cs.chat_id AND ce.chat_source_id=cs.id
+            JOIN extracted_evidences ee ON ee.id=ce.extracted_evidence_id
+            WHERE cs.id=%s AND cs.chat_id=%s AND c.owner_id=%s AND d.owner_id=c.owner_id AND c.deleted_at IS NULL AND d.deleted_at IS NULL
+              AND ce.current_revision_id IS NULL ON CONFLICT(chat_evidence_id,revision_no) DO NOTHING""",
+            values,
+        )
+        self._execute(
+            """UPDATE chat_evidences ce SET current_revision_id=er.id
+            FROM evidence_revisions er,chat_sources cs,chats c,document_versions dv,documents d
+            WHERE ce.current_revision_id IS NULL AND er.chat_evidence_id=ce.id AND er.revision_no=1 AND er.action='initialize'
+              AND cs.id=ce.chat_source_id AND c.id=cs.chat_id AND dv.id=cs.document_version_id AND d.id=dv.document_id
+              AND cs.id=%s AND cs.chat_id=%s AND c.owner_id=%s AND d.owner_id=c.owner_id AND c.deleted_at IS NULL AND d.deleted_at IS NULL""",
+            values,
+        )
+        rows = self._execute(
+            """SELECT sr.meta->>'evidence_key' AS evidence_key,ce.current_revision_id
+            FROM chat_sources cs JOIN chats c ON c.id=cs.chat_id
+            JOIN document_versions dv ON dv.id=cs.document_version_id JOIN documents d ON d.id=dv.document_id
+            JOIN extracted_evidences ee ON ee.extraction_run_id=cs.extraction_run_id
+            JOIN source_regions sr ON sr.id=ee.source_region_id
+            JOIN chat_evidences ce ON ce.chat_id=cs.chat_id AND ce.extracted_evidence_id=ee.id
+            WHERE cs.id=%s AND cs.chat_id=%s AND c.owner_id=%s AND d.owner_id=c.owner_id AND c.deleted_at IS NULL AND d.deleted_at IS NULL""",
+            values,
+        )
+        return {str(row["evidence_key"]): row["current_revision_id"] for row in rows}
 
     def append_answer_revision(self, owner_id: UUID, chat_id: UUID, question: str, answer: dict[str, Any], *, answer_text: str, evidence_revision_ids: Sequence[UUID] = (), status: str = "answered") -> tuple[UUID, UUID]:
         """Write ordered user/assistant messages and an append-only answer revision."""

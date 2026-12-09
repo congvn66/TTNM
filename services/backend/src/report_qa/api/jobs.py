@@ -45,14 +45,22 @@ def get_job_events(job_id: UUID, request: Request, limit: int = Query(default=10
 
 @router.post("/{job_id}/cancel")
 def cancel_job(job_id: UUID, request: Request):
-    if not queue().cancel(owner_id=owner_id_for_request(request), job_id=job_id):
+    owner = owner_id_for_request(request)
+    store = queue()
+    if store.get(owner_id=owner, job_id=job_id) is None:
+        raise user_error(404, "JOB_NOT_FOUND")
+    if not store.cancel(owner_id=owner, job_id=job_id):
         raise user_error(409, "JOB_NOT_CANCELLABLE")
     return {"job_id": str(job_id), "status": "cancelled"}
 
 
 @router.post("/{job_id}/retry")
 def retry_job(job_id: UUID, request: Request):
-    item = queue().retry(owner_id=owner_id_for_request(request), job_id=job_id)
+    owner = owner_id_for_request(request)
+    store = queue()
+    if store.get(owner_id=owner, job_id=job_id) is None:
+        raise user_error(404, "JOB_NOT_FOUND")
+    item = store.retry(owner_id=owner, job_id=job_id)
     if item is None:
         raise user_error(409, "JOB_NOT_RETRYABLE")
     return {"job": item}

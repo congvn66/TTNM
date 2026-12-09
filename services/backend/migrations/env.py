@@ -8,7 +8,6 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-
 config = context.config
 ROOT = Path(__file__).resolve().parents[3]
 BASELINE = ROOT / "docs" / "initial-schema.sql"
@@ -33,6 +32,15 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    # An operator may supply a transaction already containing verified data
+    # backfill. Alembic then joins that transaction; it must not open/commit a
+    # second connection between backfill and destructive payload migrations.
+    provided = config.attributes.get("connection")
+    if provided is not None:
+        context.configure(connection=provided)
+        with context.begin_transaction():
+            context.run_migrations()
+        return
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = database_url()
     connectable = engine_from_config(

@@ -32,6 +32,7 @@ from pypdf.errors import FileNotDecryptedError
 
 from report_qa.application.chart_tool import CHART_READER_VERSION, current_chart_reads, read_chart_region
 from report_qa.api.ai_provider import chart_reader_backend
+from report_qa.api.file_stream import stream_original
 from report_qa.application.evidence_extraction import extract_pdf_artifact
 from report_qa.application.chart_reading import ChartReadRequest, PdfVectorChartReader
 from report_qa.application.docling_extraction import warm_up_in_background as warm_up_docling
@@ -47,14 +48,21 @@ from report_qa.api.document_assistant_flow import answer_document, extraction_ma
 from report_qa.application.document_assistant import AssistantError
 from report_qa.domain.contracts import validate_calculation_result_v1, validate_question_plan_v2
 from .ai_provider import ProviderError, _load_local_env, assistant_mode, live_provider, planner_client, provider_mode
+from .conversation import ConversationPageResponse, local_conversation_page
+from report_qa.infrastructure.postgres.conversation_store import PostgresConversationStore
 from .jobs import router as jobs_router
 from .library import router as library_router
+from .trash import router as trash_router
+from report_qa.infrastructure.postgres.archive_store import ArchiveError
+from report_qa.infrastructure.postgres.guest_quota import GuestQuotaExceeded
+from report_qa.infrastructure.postgres.schema_contract import DatabaseSchemaMismatch
 from .auth import DEMO_OWNER_ID, guest_upload_slot, owner_id_for_request, router as auth_router, settings_router as auth_settings_router, web_origins
 from .devices import router as auth_sessions_router
 from .uploads import router as uploads_router
 from .extraction_slots import ExtractionSlots
 from .user_messages import MESSAGES, error_detail, user_error
 from .number_input import AmbiguousNumberError, TypedNumberError, decimal_separator, display_number, document_number_locale, exact_number, read_typed_number
+from report_qa.infrastructure.observability import begin_timings, reset_timings, timed
 from report_qa.config import DEFAULT_PROJECT_NAMES, settings
 from report_qa.infrastructure.postgres import postgres_health
 from report_qa.infrastructure.integrations import readiness as integration_readiness
@@ -122,6 +130,7 @@ def trace_event(stage: str, status: str, **fields: Any) -> dict[str, Any]:
 
 
 OPENAPI_TAGS = [
+    {"name": "trash", "description": "Owner-scoped archive history and atomic recovery; originals and revisions remain immutable."},
     {
         "name": "runtime",
         "description": "Runtime probe va lien ket den UI/Swagger. Health khong nam duoi /api/v1 de giu probe don gian.",
@@ -211,6 +220,7 @@ app = FastAPI(
 )
 app.include_router(jobs_router)
 app.include_router(library_router)
+app.include_router(trash_router)
 app.include_router(auth_router)
 app.include_router(auth_settings_router)
 app.include_router(auth_sessions_router)
@@ -221,10 +231,30 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     allow_credentials=True,
+    expose_headers=["X-Trace-Id","X-Persistence-Backend","Server-Timing"],
 )
 
+@app.exception_handler(DatabaseSchemaMismatch)
+def database_schema_error_handler(request: Request,error: DatabaseSchemaMismatch) -> JSONResponse:
+    flow_log("SCHEMA_WRITE_REJECTED",current_revisions=error.revisions)
+    return JSONResponse(status_code=503,content={"detail":error_detail(error.code)})
+
+
+@app.exception_handler(GuestQuotaExceeded)
+def guest_quota_error_handler(request: Request,error: GuestQuotaExceeded) -> JSONResponse:
+    return JSONResponse(status_code=429,content={"detail":error_detail(error.code)})
+
+
+@app.exception_handler(ArchiveError)
+def archive_error_handler(request: Request,error: ArchiveError) -> JSONResponse:
+    return JSONResponse(status_code=error.status,content={"detail":error_detail(error.code)})
+
+
 @app.exception_handler(ObjectStorageError)
-def object_storage_error_handler(_: Request, __: ObjectStorageError) -> JSONResponse:
+def object_storage_error_handler(request: Request, error: ObjectStorageError) -> JSONResponse:
+    cause = error.__cause__ or error
+    flow_log("OBJECT_STORAGE_FAILURE",trace_id=trace_id_for(request) if request is not None else None,cause_type=type(cause).__name__,
+             errno=getattr(cause,"errno",None),winerror=getattr(cause,"winerror",None))
     return JSONResponse(status_code=503, content={"detail": error_detail("OBJECT_STORAGE_UNAVAILABLE")})
 
 
@@ -531,16 +561,26 @@ def trace_id_for(request: Request) -> str:
 async def trace_headers(request: Request, call_next):
     trace_id = trace_id_for(request)
     request.state.trace_id = trace_id
+    metrics,metrics_token=begin_timings()
     started = time.perf_counter()
     flow_log("HTTP_IN", trace_id=trace_id, method=request.method, path=request.url.path)
     try:
-        response = await call_next(request)
+        origin = request.headers.get("origin")
+        unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
+        foreign = origin and origin.rstrip("/") not in web_origins()
+        unlabelled_cross_site = not origin and request.headers.get("sec-fetch-site") == "cross-site"
+        if unsafe and (foreign or unlabelled_cross_site):
+            response = JSONResponse(status_code=403, content={"detail": error_detail("CSRF_ORIGIN_REJECTED")})
+        else:
+            response = await call_next(request)
     except Exception as exc:
         flow_log("HTTP_ERROR", trace_id=trace_id, method=request.method, path=request.url.path, error=type(exc).__name__)
         raise
     finally:
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-        flow_log("HTTP_OUT", trace_id=trace_id, method=request.method, path=request.url.path, status=getattr(locals().get("response"), "status_code", 500), duration_ms=elapsed_ms)
+        flow_log("HTTP_OUT", trace_id=trace_id, method=request.method, path=request.url.path, status=getattr(locals().get("response"), "status_code", 500), duration_ms=elapsed_ms, **metrics.summary())
+        reset_timings(metrics_token)
+    response.headers["Server-Timing"]=metrics.server_timing()
     response.headers["X-Trace-Id"] = trace_id
     response.headers["X-Persistence-Backend"] = settings.persistence_backend
     return response
@@ -706,6 +746,7 @@ def clean_file_name(name: str) -> str:
     return stem[: MAX_FILE_NAME_CHARS - len(extension) - 1].rstrip() + "." + extension
 
 
+@timed("document_parse")
 def extract_pdf_pages(path: Any, document_id: str, document_version_id: str, source_format: str = "pdf", *, artifact_name: str | None = None) -> dict[str, Any]:
     """Build the immutable reading representation for one supported source format.
 
@@ -850,7 +891,16 @@ def persist_document(file: UploadFile, session: dict[str, Any], trace_id: str | 
 persist_pdf = persist_document
 
 
-def complete_document_extraction(session_id: str, document_id: str, trace_id: str | None = None, owner_id: str | UUID | None = None, *, publish_guard=None) -> None:
+def complete_document_extraction(
+    session_id: str,
+    document_id: str,
+    trace_id: str | None = None,
+    owner_id: str | UUID | None = None,
+    *,
+    publish_guard=None,
+    start_processing=None,
+    publish_result=None,
+) -> dict[str, Any] | None:
     # A durable worker runs in a different process from uvicorn. Hydrate the
     # requested chat from PostgreSQL before touching the extraction artifact;
     # relying only on the API process cache would silently acknowledge a job
@@ -858,43 +908,120 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
     # Each upload can add a document to an existing session. Never reuse the
     # worker's stale session snapshot from an earlier job in that session.
     if postgres_runtime:
-        loaded = _runtime_for_owner(owner_id or LOCAL_OWNER_ID).load_session(UUID(session_id))
-        if loaded is not None:
-            catalog["sessions"][session_id] = loaded
+        loaded = _runtime_for_owner(owner_id or LOCAL_OWNER_ID).load_session(
+            UUID(session_id)
+        )
+        if loaded is None:
+            catalog["sessions"].pop(session_id, None)
+            raise RuntimeError("EXTRACTION_SESSION_NOT_FOUND")
+        catalog["sessions"][session_id] = loaded
     session = catalog["sessions"].get(session_id)
     if session is None:
         raise RuntimeError("EXTRACTION_SESSION_NOT_FOUND")
-    document = next((item for item in session.get("documents", []) if item["id"] == document_id), None)
+    document = next(
+        (item for item in session.get("documents", []) if item["id"] == document_id),
+        None,
+    )
     if document is None:
-        flow_log("EXTRACTION_SKIPPED", trace_id=trace_id, session_id=session_id, document_id=document_id, reason="document_not_found")
+        flow_log(
+            "EXTRACTION_SKIPPED",
+            trace_id=trace_id,
+            session_id=session_id,
+            document_id=document_id,
+            reason="document_not_found",
+        )
         raise RuntimeError("EXTRACTION_DOCUMENT_NOT_FOUND")
     if publish_guard is not None and not publish_guard():
         raise RuntimeError("STALE_OR_CANCELLED_JOB")
-    flow_log("EXTRACTION_STARTED", trace_id=trace_id, session_id=session_id, document_id=document_id)
+    if (
+        postgres_runtime
+        and document.get("extraction_status") == "ready"
+        and document.get("representation_id")
+        and document.get("extraction_sha256")
+    ):
+        # A worker can die after publication but before queue ACK. Replaying
+        # that job must acknowledge the existing immutable reading, not reparse
+        # into the same version-level object key.
+        flow_log(
+            "EXTRACTION_ALREADY_PUBLISHED",
+            trace_id=trace_id,
+            session_id=session_id,
+            document_id=document_id,
+        )
+        return publish_result(None, None) if publish_result is not None else None
+    flow_log(
+        "EXTRACTION_STARTED",
+        trace_id=trace_id,
+        session_id=session_id,
+        document_id=document_id,
+    )
     owner = session.get("owner_id", LOCAL_OWNER_ID)
     with catalog_lock:
         document.update(extraction_status="processing", extraction_error=None)
-    save_session(session, owner)
+    if start_processing is not None:
+        started = start_processing()
+        if started.get("already_published"):
+            return publish_result(None, None)
+    else:
+        save_session(session, owner)
     source_format = str(document.get("source_format") or "pdf")
     version_id = str(document.get("version_id") or document_id)
-    extraction_name = f"{version_id}.json" if postgres_runtime else None
-    extraction = extract_pdf_pages(cache_document(document["storage_name"]), document_id, version_id, source_format, artifact_name=extraction_name)
-    artifact = _load_extraction_artifact(extraction["extraction_name"]) if extraction["status"] == "ready" else None
+    # Let the extractor use document+run identity. A version may have retries;
+    # its plain <version>.json alias can point at a different attempt later.
+    extraction = extract_pdf_pages(
+        cache_document(document["storage_name"]), document_id, version_id, source_format
+    )
+    artifact = (
+        _load_extraction_artifact(extraction["extraction_name"])
+        if extraction["status"] == "ready"
+        else None
+    )
     if publish_guard is not None and not publish_guard():
         raise RuntimeError("STALE_OR_CANCELLED_JOB")
+    if publish_result is not None:
+        try:
+            published = publish_result(extraction, artifact)
+        finally:
+            # A worker-side snapshot is no longer authoritative after parsing.
+            with catalog_lock:
+                catalog["sessions"].pop(session_id, None)
+        flow_log(
+            "EXTRACTION_FINISHED",
+            trace_id=trace_id,
+            session_id=session_id,
+            document_id=document_id,
+            status=extraction["status"],
+            page_count=extraction["page_count"],
+            numeric_evidence_count=extraction["numeric_evidence_count"],
+            error=extraction["error"],
+        )
+        return published
     with catalog_lock:
-        document.update({"extraction_status": extraction["status"], "page_count": extraction["page_count"], "numeric_evidence_count": extraction["numeric_evidence_count"], "extraction_error": extraction["error"], "extraction_sha256": extraction.get("artifact_sha256"), "representation_id": extraction.get("representation_id")})
+        document.update(
+            {
+                "extraction_status": extraction["status"],
+                "page_count": extraction["page_count"],
+                "numeric_evidence_count": extraction["numeric_evidence_count"],
+                "extraction_error": extraction["error"],
+                "extraction_sha256": extraction.get("artifact_sha256"),
+                "representation_id": extraction.get("representation_id"),
+            }
+        )
         if artifact is not None:
             _publish_reading(document, extraction["extraction_name"], artifact)
         _carry_over_edits(document, artifact)
         if artifact is not None and document.get("extraction_history"):
-            document["extraction_history"][-1]["affected_message_ids"] = _flag_answers_whose_inputs_changed(session, document)
+            document["extraction_history"][-1]["affected_message_ids"] = (
+                _flag_answers_whose_inputs_changed(session, document)
+            )
         session["updated_at"] = utc_now()
     try:
         save_session(session, owner)
     except Exception:
         with catalog_lock:
-            document.update(extraction_status="failed", extraction_error="EXTRACTION_PUBLISH_FAILED")
+            document.update(
+                extraction_status="failed", extraction_error="EXTRACTION_PUBLISH_FAILED"
+            )
         # Persist a terminal document state when the artifact cannot be saved
         # (e.g. schema validation); never leave the UI polling indefinitely.
         save_session(session, owner)
@@ -913,6 +1040,7 @@ def complete_document_extraction(session_id: str, document_id: str, trace_id: st
         # The worker must retry/fail the job instead of acknowledging success.
         raise RuntimeError(f"EXTRACTION_FAILED:{extraction['error']}")
     # Chart regions are read on demand when a question needs them; do not enqueue work for every chart.
+
 
 def prefetch_document_chart(
     session_id: str,
@@ -1124,6 +1252,44 @@ def read_session(session_id: str, request: Request) -> dict[str, Any]:
         return {"session": json.loads(json.dumps(public_session(session)))}
 
 
+@app.get(
+    "/api/v1/sessions/{session_id}/messages",
+    tags=["sessions"],
+    summary="Read bounded question/answer turns for one document",
+    description="Owner-authorized keyset pagination of complete turns. Poll the recent window with watch_ids to receive completion of known pending replies; no evidence/chart/file hydration.",
+    response_model=ConversationPageResponse,
+    responses=OPENAPI_COMMON_ERRORS,
+)
+def read_conversation(
+    session_id:UUID,request:Request,response:Response,
+    document_id:UUID,
+    limit:int=Query(default=30,ge=1,le=100),
+    before_sequence:int|None=Query(default=None,ge=1,le=9223372036854775807),
+    after_sequence:int|None=Query(default=None,ge=0,le=9223372036854775807),
+    watch_ids:list[UUID]|None=Query(default=None,max_length=20),
+):
+    response.headers.update({"Cache-Control":"private, no-store","Pragma":"no-cache","Vary":"Cookie, Authorization"})
+    if before_sequence is not None and after_sequence is not None:
+        raise user_error(422,"REQUEST_INVALID")
+    owner=owner_id_for_request(request)
+    if postgres_runtime:
+        try:
+            page=PostgresConversationStore(settings.database_url,owner).page(chat_id=session_id,document_id=document_id,
+                limit=limit,before_sequence=before_sequence,after_sequence=after_sequence,watch_ids=watch_ids or ())
+        except Exception as exc:
+            if _is_postgres_connection_error(exc):
+                raise user_error(503,"DATABASE_UNAVAILABLE") from exc
+            raise
+        if page is None:
+            raise user_error(404,"DOCUMENT_NOT_FOUND")
+        return page
+    session=get_session(str(session_id),owner)
+    if not any(str(d["id"])==str(document_id) for d in session.get("documents",[])):
+        raise user_error(404,"DOCUMENT_NOT_FOUND")
+    return local_conversation_page(session.get("messages",[]),str(document_id),limit=limit,
+        before_sequence=before_sequence,after_sequence=after_sequence,watch_ids=watch_ids or ())
+
+
 @app.patch(
     "/api/v1/sessions/{session_id}",
     tags=["sessions"],
@@ -1227,7 +1393,7 @@ def upload_project_document(project_id: str, request: Request, background_tasks:
 def _upload_into(session: dict[str, Any], owner_id: UUID, request: Request, background_tasks: BackgroundTasks, file: UploadFile) -> dict[str, Any]:
     session_id = session["id"]
     trace_id = trace_id_for(request)
-    # A guest's slot is held until the document row is stored, so parallel uploads cannot pass the daily limit.
+    # Quota preflight releases its lock before storage I/O; metadata publication rechecks under its owner fence.
     jobs: list[dict[str, Any] | None] = []
     with guest_upload_slot(owner_id):
         flow_log("UPLOAD_ACCEPTED", trace_id=trace_id, session_id=session_id, file_name_present=bool(file.filename))
@@ -1526,8 +1692,10 @@ def _retry_failed_reading(session_id: str, document_id: str, owner_id: UUID, tra
     description="Ownership check -> server-owned object key -> stream the original with its verified content type. Read-only.",
     responses=OPENAPI_COMMON_ERRORS,
 )
-def read_session_document_file(session_id: str, document_id: str, request: Request) -> FileResponse:
+def read_session_document_file(session_id: str, document_id: str, request: Request) -> Response:
     document = get_document(session_id, document_id, owner_id_for_request(request))
+    if uses_remote_object_storage():
+        return stream_original(document,request,object_storage)
     path = cache_document(document["storage_name"])
     if not path.exists():
         raise user_error(404, "DOCUMENT_FILE_MISSING")
@@ -1593,16 +1761,72 @@ def read_document_source(session_id: str, document_id: str, request: Request,
     }
 
 
-@app.get("/api/v1/sessions/{session_id}/documents/{document_id}/source-regions/{source_region_id}", tags=["documents"], summary="Resolve a source-region citation")
-def read_document_source_region(session_id: str, document_id: str, source_region_id: UUID, request: Request, response: Response) -> dict[str, Any]:
-    response.headers.update({"Cache-Control": "private, no-store", "Pragma": "no-cache", "Vary": "Cookie, Authorization"})
+@app.get(
+    "/api/v1/sessions/{session_id}/documents/{document_id}/source-regions/{source_region_id}",
+    tags=["documents"],
+    summary="Resolve a source-region citation",
+)
+def read_document_source_region(
+    session_id: str,
+    document_id: str,
+    source_region_id: UUID,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    response.headers.update(
+        {
+            "Cache-Control": "private, no-store",
+            "Pragma": "no-cache",
+            "Vary": "Cookie, Authorization",
+        }
+    )
     owner_id = owner_id_for_request(request)
     document = get_document(session_id, document_id, owner_id)
+    if postgres_runtime and uses_remote_object_storage():
+        reference = _runtime_for_owner(owner_id).source_region_reference(
+            chat_id=UUID(str(session_id)),
+            document_version_id=UUID(str(document.get("version_id") or document_id)),
+            source_region_id=source_region_id,
+        )
+        if (
+            reference is not None
+            and str(document.get("source_format") or "pdf") != "xlsx"
+        ):
+            from .source_reference import (
+                read_source_reference,
+                SourceContentUnavailable,
+            )
+
+            try:
+                return read_source_reference(
+                    reference,
+                    object_storage,
+                    active_artifact_sha256=(
+                        document.get("extraction_sha256")
+                        if document.get("extraction_status") == "ready"
+                        else None
+                    ),
+                )
+            except (
+                ObjectStorageError,
+                SourceContentUnavailable,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                raise user_error(503, "SOURCE_CONTENT_UNAVAILABLE") from exc
     if document.get("extraction_status") != "ready":
         raise user_error(409, "EXTRACTION_NOT_READY")
     artifact = _load_extraction_artifact(document["extraction_name"])
     source_regions = artifact.get("source_regions", [])
-    region_index = next((index for index, item in enumerate(source_regions) if str(item.get("id")) == str(source_region_id)), None)
+    region_index = next(
+        (
+            index
+            for index, item in enumerate(source_regions)
+            if str(item.get("id")) == str(source_region_id)
+        ),
+        None,
+    )
     if region_index is not None:
         return {**source_regions[region_index], "source_offset": region_index}
 
@@ -1614,10 +1838,18 @@ def read_document_source_region(session_id: str, document_id: str, source_region
         )
         if persisted is not None:
             cell_origin = next(
-                (item for item in persisted.get("origins", []) if item.get("type") == "xlsx_cell"),
+                (
+                    item
+                    for item in persisted.get("origins", [])
+                    if item.get("type") == "xlsx_cell"
+                ),
                 None,
             )
-            if cell_origin and cell_origin.get("sheet_name") and cell_origin.get("cell"):
+            if (
+                cell_origin
+                and cell_origin.get("sheet_name")
+                and cell_origin.get("cell")
+            ):
                 # Cell values live in the workbook on R2; PostgreSQL stores only
                 # the citation locator and metadata needed to authorize the read.
                 try:
@@ -1923,26 +2155,70 @@ def create_evidence_revision(session_id: str, document_id: str, evidence_key: st
                 revision=revision,
                 expected_revision_id=UUID(current["id"]),
             )
+        except PermissionError as exc:
+            # Resource may have been archived/revoked after the initial read.
+            # Do not append to RAM or expose the resource's continued existence.
+            raise user_error(404, "DOCUMENT_NOT_FOUND") from exc
         except ValueError as exc:
             if str(exc) == "EVIDENCE_REVISION_CONFLICT":
                 raise user_error(409, "EVIDENCE_REVISION_CONFLICT") from exc
             raise user_error(404, "EVIDENCE_NOT_FOUND") from exc
         with catalog_lock:
             _append_edit(document, evidence_key, revision)
-            affected = mark_answers_needing_update(session, document_id, evidence_key, current["id"])
+            affected = mark_answers_needing_update(
+                session, document_id, evidence_key, current["id"]
+            )
             session["updated_at"] = utc_now()
     trace_id = trace_id_for(request)
-    flow_log("EVIDENCE_REVISION_APPENDED", trace_id=trace_id, session_id=session_id, document_id=document_id, evidence_key=evidence_key, old_value=current["numeric_value"], new_value=numeric_value, affected_answer_count=len(affected))
-    return {"document_id": document_id, "evidence_key": evidence_key, "data_revision": state["data_revision"], "revision": revision, "display": display_number(numeric_value, locale), "affected_message_ids": affected, "recalculation_required": bool(affected), "trace_id": trace_id}
+    flow_log(
+        "EVIDENCE_REVISION_APPENDED",
+        trace_id=trace_id,
+        session_id=session_id,
+        document_id=document_id,
+        evidence_key=evidence_key,
+        old_value=current["numeric_value"],
+        new_value=numeric_value,
+        affected_answer_count=len(affected),
+    )
+    return {
+        "document_id": document_id,
+        "evidence_key": evidence_key,
+        "data_revision": state["data_revision"],
+        "revision": revision,
+        "display": display_number(numeric_value, locale),
+        "affected_message_ids": affected,
+        "recalculation_required": bool(affected),
+        "trace_id": trace_id,
+    }
 
 
-def _reading_evidence(document: dict[str, Any], artifact: dict[str, Any], evidence_key: str) -> dict[str, Any] | None:
+def _reading_evidence(
+    document: dict[str, Any], artifact: dict[str, Any], evidence_key: str
+) -> dict[str, Any] | None:
     """One number of the reading as with_chart_batches shows it (the artifact first, then the newest chart read), without copying the reading."""
-    batches = [artifact["evidence_batch"], *(record["evidence_batch"] for record in reversed(document.get("chart_extractions") or []))]
-    return next((evidence for batch in batches for evidence in batch["evidences"] if evidence["evidence_key"] == evidence_key), None)
+    batches = [
+        artifact["evidence_batch"],
+        *(
+            record["evidence_batch"]
+            for record in reversed(document.get("chart_extractions") or [])
+        ),
+    ]
+    return next(
+        (
+            evidence
+            for batch in batches
+            for evidence in batch["evidences"]
+            if evidence["evidence_key"] == evidence_key
+        ),
+        None,
+    )
 
 
-def _requested_value(payload: EvidenceRevisionCreateRequest, locale: str | None, evidence: dict[str, Any] | None) -> str:
+def _requested_value(
+    payload: EvidenceRevisionCreateRequest,
+    locale: str | None,
+    evidence: dict[str, Any] | None,
+) -> str:
     """The exact decimal string the request asks for; a 422 when it is not one well-formed number."""
     try:
         if payload.numeric_value is not None:
@@ -2351,6 +2627,7 @@ def _ask_session_document(session_id: str, payload: SessionQuestionRequest, requ
                     source_format=source_format,
                     source_path=cache_document(document["storage_name"]) if source_format == "xlsx" else None,
                     document_version_id=str(document.get("version_id") or document["id"]),
+                    trace_id=trace_id,
                 )
             except ProviderError as exc:
                 raise ai_failure(exc.code, str(exc), trace_id, exc.http_status) from exc
@@ -2791,6 +3068,10 @@ def read_session_message_trace(session_id: str, message_id: str, request: Reques
 def upload_document(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)) -> dict[str, Any]:
     """Compatibility upload: persist the file in a server-owned local session."""
     owner_id = owner_id_for_request(request)
+    if postgres_runtime:
+        created = create_session(SessionCreateRequest(title="Tài liệu tải lên"), request)
+        result = _upload_into(get_session(created["session"]["id"],owner_id),owner_id,request,background_tasks,file)
+        return {"upload": {**result["document"], "persistence": result["persistence"]}, "next_action": "Open the document in its format-specific reader."}
     default_id = f"legacy-upload-{owner_id}"
     with catalog_lock:
         if default_id not in catalog["sessions"]:

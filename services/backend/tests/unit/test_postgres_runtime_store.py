@@ -1,6 +1,6 @@
 import json
 from contextlib import nullcontext
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
 from report_qa.infrastructure.postgres.revision_store import citation_references, strip_source_citation_payload
@@ -101,8 +101,9 @@ def test_native_region_uses_sql_null_for_absent_pdf_coordinates(monkeypatch):
                             "origins": [{"type": "docx_block", "paragraph_index": 1}], "selector": {"type": "whole_item"}}],
     })
     _, params = execute.statements("INSERT INTO source_regions")[0]
-    assert params[3] is None
-    assert params[4] is None
+    row = json.loads(params[0])[0]
+    assert row["page_number"] is None and row["bbox"] is None
+    assert "jsonb_to_recordset" in execute.statements("INSERT INTO source_regions")[0][0]
 
 
 def test_active_representation_metadata_keeps_real_artifact_pointer():
@@ -119,10 +120,23 @@ class _Recorder:
 
     def __init__(self, answers=()):
         self.calls, self.answers = [], list(answers)
+        self.batch_regions, self.batch_bindings = {}, {}
 
     def __call__(self, sql, params=()):
         sql = " ".join(sql.split())
         self.calls.append((sql, params))
+        if sql.startswith("INSERT INTO source_regions(") and params and isinstance(params[0],str):
+            for row in json.loads(params[0]):
+                self.batch_regions[row["id"]] = row
+        if sql.startswith("SELECT sr.id,sr.extraction_run_id"):
+            return [{"id":UUID(row["id"]),"extraction_run_id":UUID(row["extraction_run_id"]),"document_version_id":UUID(row["document_version_id"])}
+                    for row in self.batch_regions.values() if UUID(row["id"]) in params[0]]
+        if sql.startswith("INSERT INTO source_region_bindings("):
+            for row in json.loads(params[0]):
+                self.batch_bindings[row["id"]] = row
+        if sql.startswith("SELECT source_region_id,representation_id,item_ref"):
+            return [{"source_region_id":UUID(row["id"]),"representation_id":UUID(row["representation_id"]),"item_ref":row["item_ref"]}
+                    for row in self.batch_bindings.values() if UUID(row["id"]) in params[0]]
         return next((rows for start, rows in self.answers if sql.startswith(start)), [])
 
     def statements(self, start):
@@ -140,12 +154,12 @@ def test_two_numbers_in_one_text_span_keep_their_own_region(monkeypatch):
     ]
     store._complete_extraction(uuid4(), uuid4(), uuid4(), {"page_count": 1}, {"evidence_batch": {"evidences": evidences}})
     regions = execute.statements("INSERT INTO source_regions")
-    regions_by_id = {}
-    for _, params in regions:
-        regions_by_id.setdefault(params[0], params)
-    assert [params[2] for params in regions_by_id.values()] == ["q1", "q2"]
-    assert all(params[2] == regions_by_id[params[0]][2] for _, params in regions)
-    assert [params[2] for _, params in execute.statements("INSERT INTO extracted_evidences")] == [params[0] for params in regions_by_id.values()]
+    region_rows = [row for _,params in regions for row in json.loads(params[0])]
+    facts = [row for _,params in execute.statements("INSERT INTO extracted_evidences") for row in json.loads(params[0])]
+    assert [row["region_key"] for row in region_rows] == ["q1","q2"]
+    assert len({row["id"] for row in region_rows}) == 2
+    assert [row["source_region_id"] for row in facts] == [row["id"] for row in region_rows]
+    assert [row["raw_value"] for row in facts] == ["100","250"]
     assert all("raw_text" not in sql for sql, _ in execute.statements("INSERT INTO extracted_evidences"))
 
 
@@ -160,15 +174,13 @@ def test_paragraph_text_stays_in_object_artifact_and_postgres_keeps_locator_only
     }
     store._complete_extraction(uuid4(), uuid4(), uuid4(), {"page_count": 1}, artifact)
     regions = execute.statements("INSERT INTO source_regions")
-    regions_by_key = {}
-    for _, params in regions:
-        regions_by_key.setdefault(params[2], params)
-    paragraph = regions_by_key["para-1-0-0"]
-    evidence = regions_by_key["ev-1"]
-    assert paragraph[5] == "paragraph"
+    rows = [row for _,params in regions for row in json.loads(params[0])]
+    regions_by_key = {row["region_key"]:row for row in rows}
+    assert regions_by_key["para-1-0-0"]["region_type"] == "paragraph"
     assert "extracted_text" not in regions[0][0]
-    assert json.loads(evidence[6])["paragraph_locator"] == locator
-    assert all(params[2] in {"para-1-0-0", "ev-1"} for _, params in regions)
+    assert regions_by_key["ev-1"]["meta"]["paragraph_locator"] == locator
+    assert set(regions_by_key) == {"para-1-0-0","ev-1"}
+    assert artifact["paragraphs"][0]["text"] not in repr(regions)
 
 
 def test_resolved_workbook_source_returns_locator_without_copying_cell_text(monkeypatch):
@@ -225,25 +237,23 @@ def test_initial_text_revision_keeps_source_reference_without_copying_source_tex
 
     store = PostgresRevisionStore("postgresql://unused")
     owner_id, chat_id, source_id, evidence_id = uuid4(), uuid4(), uuid4(), uuid4()
-    execute = _Recorder([
-        ("SELECT ee.id AS extracted_id", [{
-            "extracted_id": evidence_id, "extraction_run_id": uuid4(), "value_kind": "text",
-            "raw_value": None, "semantic": {}, "data_status": "valid", "evidence_key": "text-1",
-        }]),
-        ("SELECT ce.current_revision_id", []),
-    ])
-    monkeypatch.setattr(store, "_execute", execute)
-    store.initialize_chat_evidence(owner_id, chat_id, source_id)
-    evidence_select = execute.statements("SELECT ee.id AS extracted_id")[0][0]
-    revision_insert = execute.statements("INSERT INTO evidence_revisions")[0]
-    assert "ee.raw_text" not in evidence_select
-    assert "NULL" in revision_insert[0]
-    assert len(revision_insert[1]) == 7
+    current = uuid4()
+    execute = _Recorder([("SELECT sr.meta->>'evidence_key'",[{"evidence_key":"text-1","current_revision_id":current}])])
+    monkeypatch.setattr(store,"_execute",execute)
+    assert store.initialize_chat_evidence(owner_id,chat_id,source_id) == {"text-1":current}
+    assert all("ee.raw_text" not in sql for sql,_ in execute.calls)
+    sql,values = execute.statements("INSERT INTO evidence_revisions")[0]
+    assert "text_value" in sql and "NULL" in sql
+    assert "c.owner_id=%s" in sql and "d.owner_id=c.owner_id" in sql
+    assert owner_id in values
+
 
 
 def test_saving_an_old_snapshot_cannot_rename_or_restore_a_chat_or_document(monkeypatch):
     store = PostgresRuntimeStore("postgresql://unused", uuid4())
-    execute = _Recorder()
+    monkeypatch.setattr("report_qa.infrastructure.postgres.runtime_store.lock_owner", lambda connection, owner: True)
+    monkeypatch.setattr("report_qa.infrastructure.postgres.runtime_store.enforce_new_document_quota", lambda *args: None)
+    execute = _Recorder([("SELECT id FROM projects", [{"id": uuid4()}])])
     monkeypatch.setattr(store, "_execute", execute)
     session = {"id": str(uuid4()), "project_id": str(uuid4()), "title": "old", "messages": [], "documents": [{"id": str(uuid4()), "file_name": "old.pdf", "extraction_status": "queued"}]}
     store._sync_session(session, extraction_loader=None)
@@ -396,3 +406,35 @@ def test_a_chart_point_already_in_the_chat_is_reused_not_stored_twice(monkeypatc
     )
     assert [params[2] for _, params in execute.statements("INSERT INTO source_regions")] == ["b"]
     assert revisions == {"a": kept, "b": fresh}
+
+
+def test_sync_document_keeps_the_published_run_key_and_never_renames_cache(
+    monkeypatch, tmp_path
+):
+    store = PostgresRuntimeStore(
+        "postgresql://unused", uuid4(), extraction_root=tmp_path
+    )
+    document, version, chat = uuid4(), uuid4(), uuid4()
+    source_name = f"{document}.{uuid4()}.json"
+    source = tmp_path / source_name
+    target = tmp_path / f"{version}.json"
+    source.write_bytes(b"published immutable reading")
+    target.write_bytes(b"another legacy attempt")
+    record = {
+        "id": str(document),
+        "version_id": str(version),
+        "file_name": "report.pdf",
+        "extraction_name": source_name,
+        "extraction_status": "ready",
+        "page_count": 1,
+        "byte_size": 1,
+        "sha256": "a" * 64,
+    }
+    execute = _Recorder()
+    monkeypatch.setattr(store, "_execute", execute)
+    store._sync_document(chat, record)
+    assert record["extraction_name"] == source_name
+    assert (
+        source.read_bytes() == b"published immutable reading"
+        and target.read_bytes() == b"another legacy attempt"
+    )

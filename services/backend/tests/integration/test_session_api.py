@@ -114,6 +114,8 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
         "/api/v1/jobs/{job_id}/retry",
         "/api/v1/projects/{project_id}/folders",
         "/api/v1/folders/{folder_id}",
+        "/api/v1/trash",
+        "/api/v1/trash/{operation_id}/restore",
         "/api/v1/projects",
         "/api/v1/projects/{project_id}",
         "/api/v1/projects/{project_id}/library",
@@ -136,6 +138,10 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
         "/api/v1/settings/profile",
         "/api/v1/settings/preferences",
         }
+    trash = schema["paths"]["/api/v1/trash"]["get"]
+    assert trash["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TrashListResponse")
+    restore = schema["paths"]["/api/v1/trash/{operation_id}/restore"]["post"]
+    assert restore["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("RestoreRequest")
     assert schema["paths"]["/api/v1/sessions/{session_id}/messages"]["post"]["summary"] == (
         "Ask a grounded document question"
     )
@@ -147,7 +153,7 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
     )
     assert {"get", "patch", "delete"} <= set(schema["paths"]["/api/v1/sessions/{session_id}"])
     assert {"patch", "delete"} <= set(schema["paths"]["/api/v1/sessions/{session_id}/documents/{document_id}"])
-    assert {tag["name"] for tag in schema["tags"]} == {"runtime", "sessions", "documents", "auth", "settings", "jobs", "library"}
+    assert {tag["name"] for tag in schema["tags"]} == {"runtime", "sessions", "documents", "auth", "settings", "jobs", "library", "trash"}
 
 
 def test_session_and_document_crud_archives_without_mutating_pdf_bytes() -> None:

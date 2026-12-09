@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from report_qa.api.ai_provider import MAX_ANSWER_CHARS, ProviderError, planner_client
+from report_qa.application.ai_observability import observed_completion
 from report_qa.api.number_input import document_number_locale
 from report_qa.api.session_storage import (
     catalog_lock,
@@ -315,7 +316,9 @@ def answer_document(
     if complete is None and client is None:
         raise ProviderError("AI_NOT_CONFIGURED", "Document assistant requires an AI provider")
     # One time budget covers the whole answer: model calls, chart checks and DePlot reads (with_time_budget).
-    complete = with_time_budget(complete or client.complete, answer_timeout_seconds())
+    logged_complete,event_sink = observed_completion(complete or client.complete,trace_id=trace_id,
+                                                    provider=f"{client.mode}/{client.model}" if client else "injected")
+    complete = with_time_budget(logged_complete,answer_timeout_seconds())
     extraction = load_extraction(document["extraction_name"])
     unstored_keys = set()
     current = overlay(document, with_chart_batches(document, extraction))
@@ -408,7 +411,7 @@ def answer_document(
         }
 
     result = run_assistant(question, context, complete=complete, read_chart=chart_tool, max_steps=max_steps,
-                           drop_untraced_on_last_step=drop_untraced_on_last_step)
+                           drop_untraced_on_last_step=drop_untraced_on_last_step, event_sink=event_sink)
     by_key = {e["evidence_key"]: e for e in context["evidences"]}
     used = [by_key[k] for k in result["evidence_keys"]]
     pdf_path = resolve_pdf(document["storage_name"])

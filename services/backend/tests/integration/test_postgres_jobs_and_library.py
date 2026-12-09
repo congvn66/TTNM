@@ -172,28 +172,28 @@ def test_moving_a_chat_moves_its_reports_out_of_the_old_project_and_the_old_proj
 def test_moving_a_folder_moves_its_subtree_and_library_documents_atomically(monkeypatch):
     owner = _owner()
     library = _library(monkeypatch, owner)
-    old = UUID(library.create_project(library.ProjectCreateRequest(name=f"Nguồn {uuid4()}"), None)["project"]["id"])
-    target = UUID(library.create_project(library.ProjectCreateRequest(name=f"Đích {uuid4()}"), None)["project"]["id"])
+    old = UUID(str(library.create_project(library.ProjectCreateRequest(name=f"Nguồn {uuid4()}"), None)["project"]["id"]))
+    target = UUID(str(library.create_project(library.ProjectCreateRequest(name=f"Đích {uuid4()}"), None)["project"]["id"]))
     root = library.create_folder(old, library.FolderCreateRequest(name="Báo cáo"), None)["folder"]
     child = library.create_folder(old, library.FolderCreateRequest(name="Quý 1", parent_id=root["id"]), None)["folder"]
     session = _save(owner, _session(owner, status="ready", project_id=str(old)))
     document_id = UUID(session["documents"][0]["id"])
     library.update_project_document(
         old, document_id,
-        library.ProjectDocumentUpdateRequest(folder_id=UUID(child["id"]), expected_version=1), None,
+        library.ProjectDocumentUpdateRequest(folder_id=UUID(str(child["id"])), expected_version=1), None,
     )
 
     result = library.move_folder_to_project(
-        UUID(root["id"]), library.FolderProjectMoveRequest(project_id=target, expected_version=1), None,
+        UUID(str(root["id"])), library.FolderProjectMoveRequest(project_id=target, expected_version=1), None,
     )
 
     assert result["folders_moved"] == 2
     assert result["documents_moved"] == 1
-    moved = {row["id"]: row for row in _q("SELECT id,project_id,parent_id FROM folders WHERE id=ANY(%s)", ([UUID(root["id"]), UUID(child["id"])],))}
-    assert moved[UUID(root["id"])] == {"id": UUID(root["id"]), "project_id": target, "parent_id": None}
-    assert moved[UUID(child["id"])] == {"id": UUID(child["id"]), "project_id": target, "parent_id": UUID(root["id"])}
+    moved = {row["id"]: row for row in _q("SELECT id,project_id,parent_id FROM folders WHERE id=ANY(%s)", ([UUID(str(root["id"])), UUID(str(child["id"]))],))}
+    assert moved[UUID(str(root["id"]))] == {"id": UUID(str(root["id"])), "project_id": target, "parent_id": None}
+    assert moved[UUID(str(child["id"]))] == {"id": UUID(str(child["id"])), "project_id": target, "parent_id": UUID(str(root["id"]))}
     assert _q("SELECT project_id,folder_id FROM project_documents WHERE document_id=%s", (document_id,)) == [
-        {"project_id": target, "folder_id": UUID(child["id"])},
+        {"project_id": target, "folder_id": UUID(str(child["id"]))},
     ]
 
 
@@ -202,8 +202,8 @@ def test_moving_a_document_updates_its_project_library_membership(monkeypatch):
 
     owner = _owner()
     library = _library(monkeypatch, owner)
-    source = UUID(library.create_project(library.ProjectCreateRequest(name=f"Nguá»“n {uuid4()}"), None)["project"]["id"])
-    target = UUID(library.create_project(library.ProjectCreateRequest(name=f"ÄÃ­ch {uuid4()}"), None)["project"]["id"])
+    source = UUID(str(library.create_project(library.ProjectCreateRequest(name=f"Nguá»“n {uuid4()}"), None)["project"]["id"]))
+    target = UUID(str(library.create_project(library.ProjectCreateRequest(name=f"ÄÃ­ch {uuid4()}"), None)["project"]["id"]))
     session = _save(owner, _session(owner, status="ready", project_id=str(source)))
     document_id = UUID(session["documents"][0]["id"])
 
@@ -329,3 +329,153 @@ def test_a_question_and_its_answer_job_are_stored_together(monkeypatch):
     assert refused.status_code == 500
     messages = _store(owner).load_session(session["id"])["messages"]
     assert [item["body"] for item in messages if item["role"] == "user"] == ["Doanh thu quý 3?"]
+
+
+def test_folder_changes_persist_and_reject_cycles_and_stale_writes(monkeypatch):
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    project = library.create_project(library.ProjectCreateRequest(name=f"Folder QA {uuid4()}"), None)["project"]["id"]
+    root = library.create_folder(project, library.FolderCreateRequest(name="Reports"), None)["folder"]
+    child = library.create_folder(project, library.FolderCreateRequest(name="Quarter 1", parent_id=root["id"]), None)["folder"]
+    updated = library.update_folder(child["id"], library.FolderUpdateRequest(name="Quarter one", expected_version=1), None)["folder"]
+    assert updated["version"] == 2
+    assert next(item for item in library.list_folders(project, None)["folders"] if item["id"] == child["id"])["name"] == "Quarter one"
+    with pytest.raises(HTTPException) as stale:
+        library.update_folder(child["id"], library.FolderUpdateRequest(name="Stale name", expected_version=1), None)
+    assert stale.value.status_code == 409
+    with pytest.raises(HTTPException) as cycle:
+        library.update_folder(root["id"], library.FolderUpdateRequest(parent_id=child["id"], expected_version=1), None)
+    assert cycle.value.status_code == 422
+    assert _q("SELECT parent_id FROM folders WHERE id=%s", (root["id"],))[0]["parent_id"] is None
+
+
+def test_archiving_folder_subtree_keeps_files_visible_at_root(monkeypatch):
+    owner = _owner()
+    library = _library(monkeypatch, owner)
+    project = library.create_project(library.ProjectCreateRequest(name=f"Subtree QA {uuid4()}"), None)["project"]["id"]
+    root = library.create_folder(project, library.FolderCreateRequest(name="Reports"), None)["folder"]
+    child = library.create_folder(project, library.FolderCreateRequest(name="Quarter", parent_id=root["id"]), None)["folder"]
+    session = _save(owner, _session(owner, status="ready", project_id=str(project)))
+    document = UUID(session["documents"][0]["id"])
+    library.update_project_document(project, document, library.ProjectDocumentUpdateRequest(folder_id=child["id"], expected_version=1), None)
+    current = _store(owner).load_session(session["id"])["documents"][0]
+    assert current["folder_id"] == str(child["id"])
+    assert current["library_version"] == 2
+    archived = library.archive_folder(root["id"], None)
+    assert set(archived["archived_folder_ids"]) == {str(root["id"]), str(child["id"])}
+    assert archived["documents_moved"] == 1
+    assert library.list_folders(project, None)["folders"] == []
+    restored_location = _store(owner).load_session(session["id"])["documents"][0]
+    assert restored_location["folder_id"] is None
+    assert restored_location["library_version"] == 3
+    assert _q("SELECT deleted_at FROM documents WHERE id=%s", (document,))[0]["deleted_at"] is None
+
+
+def test_a_folder_from_another_owner_cannot_receive_a_document(monkeypatch):
+    owner, stranger = _owner(), _owner()
+    library = _library(monkeypatch, stranger)
+    foreign_project = library.create_project(library.ProjectCreateRequest(name=f"Foreign {uuid4()}"), None)["project"]["id"]
+    foreign_folder = library.create_folder(foreign_project, library.FolderCreateRequest(name="Private"), None)["folder"]["id"]
+    library = _library(monkeypatch, owner)
+    project = library.create_project(library.ProjectCreateRequest(name=f"Owner {uuid4()}"), None)["project"]["id"]
+    session = _save(owner, _session(owner, status="ready", project_id=str(project)))
+    document = UUID(session["documents"][0]["id"])
+    with pytest.raises(HTTPException) as failure:
+        library.update_project_document(project, document, library.ProjectDocumentUpdateRequest(folder_id=foreign_folder), None)
+    assert failure.value.status_code == 422
+    with pytest.raises(HTTPException) as hidden:
+        library.archive_folder(foreign_folder, None)
+    assert hidden.value.status_code == 404
+
+
+def test_native_scope_accepts_source_reads_and_still_requires_a_structured_trigger():
+    owner = _owner()
+    session = _save(owner, _session(owner))
+    version = _q("SELECT id FROM document_versions WHERE document_id=%s", (session["documents"][0]["id"],))[0]["id"]
+    run = uuid4()
+    _q("""INSERT INTO extraction_runs (id,document_version_id,run_no,status,extractor_name,scope,trigger,started_at)
+          VALUES (%s,%s,2,'running','native-scope-regression','on_demand_source','{"reason":"question"}'::jsonb,now())""", (run,version))
+    assert _q("SELECT scope FROM extraction_runs WHERE id=%s",(run,))[0]["scope"] == "on_demand_source"
+    import psycopg
+    for invalid_trigger in ("[]", "null", None):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _q("""INSERT INTO extraction_runs (id,document_version_id,run_no,status,extractor_name,scope,trigger,started_at)
+                  VALUES (%s,%s,3,'running','invalid-native-scope','on_demand_source',%s::jsonb,now())""", (uuid4(),version,invalid_trigger))
+
+
+
+def _answer_session(owner, *, status="failed"):
+    user_id,assistant_id = str(uuid4()),str(uuid4())
+    session = _session(owner,status="ready")
+    document = session["documents"][0]["id"]
+    session["messages"] = [
+        {"id":user_id,"role":"user","body":"Doanh thu?","document_id":document},
+        {"id":assistant_id,"role":"assistant","body":"Không thể tạo câu trả lời.","document_id":document,
+         "status":status,"mode":"answer_question_job"},
+    ]
+    _save(owner,session)
+    return session,assistant_id
+
+
+def test_retry_appends_processing_revision_and_rebases_to_current_chat_data():
+    owner = _owner()
+    session,assistant = _answer_session(owner)
+    job = _queue().enqueue(owner_id=owner,chat_id=UUID(session["id"]),kind="answer_question",dedup_key=f"retry-test:{uuid4()}",
+                           payload={"document_id":session["documents"][0]["id"],"assistant_message_id":assistant},input_data_revision=0)
+    _q("UPDATE jobs SET status='failed',error_code='AI_ANSWER_TIMEOUT',finished_at=now(),started_at=now()-interval '1 hour' WHERE id=%s",(job["id"],))
+    _q("UPDATE chats SET data_revision=4 WHERE id=%s",(session["id"],))
+    before = _q("SELECT id,answer_status,answer_text FROM answer_revisions WHERE message_id=%s ORDER BY revision_no",(assistant,))
+    retried = _queue().retry(owner_id=owner,job_id=UUID(job["id"]))
+    assert retried["status"] == "queued" and retried["input_data_revision"] == 4 and retried["started_at"] is None
+    card = _store(owner).load_session(session["id"])["messages"][-1]
+    assert card["id"] == assistant and card["status"] == "processing" and card["structured_answer"] is None
+    assert card["processing_started_at"] >= card["created_at"]
+    revisions = _q("SELECT id,answer_status,answer_text FROM answer_revisions WHERE message_id=%s ORDER BY revision_no",(assistant,))
+    assert revisions[:-1] == before and revisions[-1]["answer_status"] == "processing"
+    assert _queue().retry(owner_id=owner,job_id=UUID(job["id"])) is None
+
+
+def test_archiving_document_cancels_only_its_work_and_fences_running_lease():
+    owner = _owner()
+    session,assistant = _answer_session(owner,status="processing")
+    document = session["documents"][0]["id"]
+    reading = _enqueue_reading(owner,session)
+    answer = _queue().enqueue(owner_id=owner,chat_id=UUID(session["id"]),kind="answer_question",dedup_key=f"archive-answer:{uuid4()}",
+                              payload={"document_id":document,"assistant_message_id":assistant})
+    lease = uuid4()
+    _q("UPDATE jobs SET status='running',lease_token=%s,lease_expires_at=now()+interval '1 minute' WHERE id=%s",(lease,answer["id"]))
+    other = _save(owner,_session(owner))
+    untouched = _enqueue_reading(owner,other)
+    assert _store(owner).archive_document(session["id"],document)
+    assert _queue().get(owner_id=owner,job_id=UUID(reading["id"]))["status"] == "cancelled"
+    assert _queue().get(owner_id=owner,job_id=UUID(answer["id"]))["error_code"] == "RESOURCE_ARCHIVED"
+    assert not _queue().can_publish(job_id=UUID(answer["id"]),lease_token=lease)
+    assert _queue().get(owner_id=owner,job_id=UUID(untouched["id"]))["status"] == "queued"
+    assert _q("SELECT status FROM messages WHERE id=%s",(assistant,))[0]["status"] == "failed"
+    assert not _store(_owner()).archive_document(session["id"],document)
+    assert _store(owner).archive_document(session["id"],document)  # idempotent, no new events
+    assert len(_queue().events(owner_id=owner,job_id=UUID(answer["id"]))) == 2
+
+
+def test_archiving_chat_cancels_its_jobs_and_prevents_retry_of_archived_input():
+    owner = _owner()
+    session,assistant = _answer_session(owner)
+    job = _queue().enqueue(owner_id=owner,chat_id=UUID(session["id"]),kind="answer_question",dedup_key=f"archive-chat:{uuid4()}",
+                           payload={"document_id":session["documents"][0]["id"],"assistant_message_id":assistant})
+    failed = _enqueue_reading(owner,session)
+    _q("UPDATE jobs SET status='failed',finished_at=now() WHERE id=%s",(failed["id"],))
+    assert _store(owner).archive_chat(session["id"])
+    assert _queue().get(owner_id=owner,job_id=UUID(job["id"]))["status"] == "cancelled"
+    assert _queue().retry(owner_id=owner,job_id=UUID(failed["id"])) is None
+    assert _q("SELECT deleted_at FROM documents WHERE id=%s",(session["documents"][0]["id"],))[0]["deleted_at"] is None
+
+
+
+def test_default_project_cannot_be_archived_through_the_api(monkeypatch):
+    owner = _owner()
+    library = _library(monkeypatch,owner)
+    default = library.list_projects(None)["projects"][0]
+    with pytest.raises(HTTPException) as error:
+        library.archive_project(default["id"],None)
+    assert error.value.status_code == 409 and error.value.detail["code"] == "PROJECT_DEFAULT_ARCHIVE"
+    assert library.list_projects(None)["projects"][0]["id"] == default["id"]

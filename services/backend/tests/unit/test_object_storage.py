@@ -75,3 +75,17 @@ def test_r2_head_normalizes_etag_and_copy_is_fenced_to_source_etag() -> None:
     assert args["Key"] == "verified/user/doc/version.pdf"
     assert args["CopySourceIfMatch"] == '"etag-1"'
     assert args["MetadataDirective"] == "COPY"
+
+
+
+def test_r2_opens_only_the_server_key_and_requested_range():
+    from io import BytesIO
+    storage,client = r2_with_fake_client()
+    calls = []
+    def get_object(**kwargs):
+        calls.append(kwargs)
+        return {"Body":BytesIO(b"2345"),"ContentLength":4,"ContentRange":"bytes 2-5/10"}
+    client.get_object = get_object
+    download = storage.open_download("verified/owner/file.pdf",byte_range="bytes=2-5")
+    assert calls == [{"Bucket":"private-documents","Key":"verified/owner/file.pdf","Range":"bytes=2-5"}]
+    assert download.length == 4 and b"".join(download.chunks()) == b"2345" and download.body.closed

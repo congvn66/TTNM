@@ -91,7 +91,23 @@ def persist_document_cache(storage_name: str, path: Path, content_type: str) -> 
 
 def persist_extraction_cache(extraction_name: str, path: Path) -> None:
     if uses_remote_object_storage():
-        object_storage.upload_file(extraction_storage_key(extraction_name), path, content_type="application/json")
+        from hashlib import sha256
+        digest = sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        expected = digest.hexdigest()
+        key = extraction_storage_key(extraction_name)
+        object_storage.upload_immutable_file(key,path,content_type="application/json",expected_sha256=expected)
+        # A pre-existing key is not an invitation to overwrite it. Verify the
+        # committed bytes for both first publication and idempotent retry.
+        downloaded, size = sha256(), 0
+        remote = object_storage.open_download(key)
+        for chunk in remote.chunks():
+            downloaded.update(chunk)
+            size += len(chunk)
+        if downloaded.hexdigest() != expected or size != path.stat().st_size or size != remote.length:
+            raise ObjectStorageError("immutable extraction artifact hash mismatch")
 
 
 def storage_health() -> dict[str, object]:

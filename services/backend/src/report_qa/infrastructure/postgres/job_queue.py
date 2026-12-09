@@ -13,9 +13,9 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-import psycopg
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from .connections import connection as database_connection
+from .owner_transaction import lock_owner
 
 
 class JobQueueError(RuntimeError):
@@ -26,7 +26,7 @@ class JobQueueError(RuntimeError):
 ANSWER_FAILED_TEXT = "Không thể tạo câu trả lời. Hãy thử lại."
 
 
-def fail_answer_message(connection: Any, job: dict[str, Any], text: str) -> None:
+def fail_answer_message(connection: Any, job: dict[str, Any], text: str, *, error_code: str = "ANSWER_FAILED") -> None:
     """End the "processing" answer card of an answer job that will not run again, keeping it in the chat.
 
     Revisions are immutable, so the failed answer is a new revision. A card
@@ -43,11 +43,59 @@ def fail_answer_message(connection: Any, job: dict[str, Any], text: str) -> None
         failed = connection.execute(
             """INSERT INTO answer_revisions (chat_id,message_id,revision_no,answer_status,question_context,operation,result,answer_text,assessment,input_data_revision)
                SELECT chat_id,message_id,(SELECT MAX(revision_no)+1 FROM answer_revisions WHERE message_id=source.message_id),'processing_error',question_context,operation,
-                      jsonb_set(COALESCE(result,'{}'::jsonb),'{structured_answer}','null'::jsonb,true),%s,assessment,input_data_revision
+                      jsonb_set(COALESCE(result,'{}'::jsonb),'{structured_answer}',%s::jsonb,true),%s,assessment,input_data_revision
                  FROM answer_revisions AS source WHERE id=%s RETURNING id""",
-            (text, message["current_answer_revision_id"]),
+            (Jsonb({"presentation": "cancelled_v1" if error_code == "ANSWER_CANCELLED" else "error_v1",
+                "answer": text, "summary": "", "error_code": error_code, "sections": [], "tables": [], "formulas": [], "claims": [], "warnings": [], "cited_pages": []}), text, message["current_answer_revision_id"]),
         ).fetchone()
         connection.execute("UPDATE messages SET current_answer_revision_id=%s WHERE id=%s", (failed["id"], UUID(str(message_id))))
+
+
+def cancel_resource_jobs(connection: Any, *, owner_id: UUID, chat_id: UUID | None = None,
+                         document_id: UUID | None = None, chat_ids=None, document_ids=None, upload_ids=None) -> int:
+    """Fence resource work in the same short transaction that archives its resource."""
+    chats = list(chat_ids or []) + ([chat_id] if chat_id else [])
+    documents = [str(v) for v in (document_ids or [])] + ([str(document_id)] if document_id else [])
+    uploads = [str(v) for v in (upload_ids or [])]
+    if not (chats or documents or uploads):
+        raise ValueError("A resource identifier is required")
+    rows = connection.execute(
+        """UPDATE jobs SET status='cancelled',error_code='RESOURCE_ARCHIVED',finished_at=now(),
+                          lease_token=NULL,lease_expires_at=NULL
+             WHERE owner_id=%s AND status IN ('queued','running')
+               AND kind IN ('extract_document','answer_question','prefetch_chart','validate_uploaded_object')
+               AND (chat_id=ANY(%s::uuid[]) OR payload->>'document_id'=ANY(%s::text[]) OR payload->>'upload_id'=ANY(%s::text[]))
+             RETURNING id,kind,chat_id,payload""",(owner_id,chats,documents,uploads),
+    ).fetchall()
+    for row in rows:
+        fail_answer_message(connection, row, "Đã dừng vì tài liệu hoặc cuộc trò chuyện đã được xóa.", error_code="ANSWER_CANCELLED")
+        event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (row["id"],)).fetchone()["next"]
+        connection.execute("INSERT INTO job_events(job_id,event_no,event_type,payload) VALUES(%s,%s,'cancelled',%s)",
+                           (row["id"],event_no,Jsonb({"reason":"RESOURCE_ARCHIVED"})))
+    return len(rows)
+
+
+def restart_answer_message(connection: Any, job: dict[str, Any], input_revision: int) -> bool:
+    """Append a processing revision; never rewrite the failed answer's history."""
+    message_id = (job.get("payload") or {}).get("assistant_message_id")
+    if not message_id:
+        return False
+    message = connection.execute(
+        "SELECT current_answer_revision_id FROM messages WHERE id=%s AND chat_id=%s AND status='failed' FOR UPDATE",
+        (message_id, job["chat_id"]),
+    ).fetchone()
+    if not message or not message["current_answer_revision_id"]:
+        return False
+    revision = connection.execute(
+        """INSERT INTO answer_revisions(chat_id,message_id,revision_no,answer_status,question_context,operation,result,answer_text,assessment,input_data_revision)
+           SELECT chat_id,message_id,(SELECT COALESCE(MAX(revision_no),0)+1 FROM answer_revisions WHERE message_id=source.message_id),
+                  'processing',question_context,operation,'{}'::jsonb,'Đang tạo câu trả lời…','{}'::jsonb,%s
+             FROM answer_revisions source WHERE id=%s RETURNING id""",
+        (input_revision, message["current_answer_revision_id"]),
+    ).fetchone()
+    connection.execute("UPDATE messages SET status='processing',content='Đang tạo câu trả lời…',needs_update=false,current_answer_revision_id=%s,updated_at=now() WHERE id=%s",
+                       (revision["id"], message_id))
+    return True
 
 
 class PostgresJobQueue:
@@ -57,7 +105,7 @@ class PostgresJobQueue:
         self.database_url = database_url
 
     def _connect(self):
-        return psycopg.connect(self.database_url, row_factory=dict_row)
+        return database_connection(self.database_url)
 
     def heartbeat_worker(self, *, worker_id: str, kinds: list[str]) -> None:
         """Publish the live worker's supported job kinds for API readiness gates."""
@@ -186,17 +234,19 @@ class PostgresJobQueue:
                 fail_answer_message(connection, item, ANSWER_FAILED_TEXT)
             row = connection.execute(
                 """WITH candidate AS (
-                       SELECT id FROM jobs
+                       SELECT id,greatest(created_at,available_at,
+                           CASE WHEN status='running' THEN lease_expires_at ELSE available_at END) AS ready_since
+                         FROM jobs
                         WHERE ((status='queued' AND available_at <= now())
                            OR (status='running' AND lease_expires_at < now()))
                           AND (%s::text[] IS NULL OR kind = ANY(%s::text[]))
                         ORDER BY (kind = 'answer_question') DESC, created_at
                         FOR UPDATE SKIP LOCKED LIMIT 1
                    )
-                   UPDATE jobs j SET status='running', lease_token=%s, lease_expires_at=now() + (%s || ' seconds')::interval,
+                   UPDATE jobs j SET status='running', lease_token=%s, lease_expires_at=clock_timestamp() + (%s || ' seconds')::interval,
                        started_at=COALESCE(started_at,now()), attempts=attempts+1
                     FROM candidate WHERE j.id=candidate.id AND j.attempts < j.max_attempts
-                    RETURNING j.*""",
+                    RETURNING j.*, greatest(0,extract(epoch from(clock_timestamp()-candidate.ready_since))*1000)::bigint AS queue_wait_ms""",
                 (kinds, kinds, lease_token, lease_seconds),
             ).fetchone()
             if row is None:
@@ -207,7 +257,7 @@ class PostgresJobQueue:
 
     def heartbeat(self, *, job_id: UUID, lease_token: UUID, lease_seconds: int = 60, progress: dict[str, Any] | None = None) -> bool:
         with self._connect() as connection:
-            result = connection.execute("UPDATE jobs SET lease_expires_at=now() + (%s || ' seconds')::interval WHERE id=%s AND status='running' AND lease_token=%s", (lease_seconds, job_id, lease_token))
+            result = connection.execute("UPDATE jobs SET lease_expires_at=clock_timestamp() + (%s || ' seconds')::interval WHERE id=%s AND status='running' AND lease_token=%s AND lease_expires_at>clock_timestamp()", (lease_seconds, job_id, lease_token))
             if result.rowcount != 1:
                 return False
             event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,)).fetchone()["next"]
@@ -230,7 +280,7 @@ class PostgresJobQueue:
             row = connection.execute(
                 """SELECT j.status,j.lease_token,j.input_data_revision,c.data_revision
                      FROM jobs j LEFT JOIN chats c ON c.id=j.chat_id
-                    WHERE j.id=%s""",
+                    WHERE j.id=%s AND j.lease_expires_at>clock_timestamp()""",
                 (job_id,),
             ).fetchone()
             if row is None or row["status"] != "running" or row["lease_token"] != lease_token:
@@ -243,10 +293,10 @@ class PostgresJobQueue:
     def succeed(self, *, job_id: UUID, lease_token: UUID, result: dict[str, Any] | None = None, connection: Any = None) -> bool:
         return self._finish(job_id=job_id, lease_token=lease_token, status="succeeded", result=result or {}, error_code=None, connection=connection)
 
-    def fail(self, *, job_id: UUID, lease_token: UUID, error_code: str, retry_at: datetime | None = None) -> bool:
+    def fail(self, *, job_id: UUID, lease_token: UUID, error_code: str, retry_at: datetime | None = None, connection: Any = None) -> bool:
         status = "queued" if retry_at else "failed"
-        with self._connect() as connection:
-            result = connection.execute("UPDATE jobs SET status=%s,error_code=%s,available_at=COALESCE(%s,available_at),lease_token=NULL,lease_expires_at=NULL,finished_at=%s WHERE id=%s AND status='running' AND lease_token=%s", (status, error_code[:120], retry_at, None if retry_at else datetime.now(timezone.utc), job_id, lease_token))
+        with nullcontext(connection) if connection is not None else self._connect() as connection:
+            result = connection.execute("UPDATE jobs SET status=%s,error_code=%s,available_at=COALESCE(%s,available_at),lease_token=NULL,lease_expires_at=NULL,finished_at=%s WHERE id=%s AND status='running' AND lease_token=%s AND lease_expires_at>clock_timestamp()", (status, error_code[:120], retry_at, None if retry_at else datetime.now(timezone.utc), job_id, lease_token))
             if result.rowcount != 1:
                 return False
             event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,)).fetchone()["next"]
@@ -265,7 +315,7 @@ class PostgresJobQueue:
                 """UPDATE jobs
                       SET status='superseded',error_code=%s,finished_at=now(),
                           lease_token=NULL,lease_expires_at=NULL
-                    WHERE id=%s AND status='running' AND lease_token=%s""",
+                    WHERE id=%s AND status='running' AND lease_token=%s AND lease_expires_at>clock_timestamp()""",
                 (reason[:120], job_id, lease_token),
             )
             if result.rowcount != 1:
@@ -279,31 +329,50 @@ class PostgresJobQueue:
 
     def cancel(self, *, owner_id: UUID, job_id: UUID) -> bool:
         with self._connect() as connection:
+            if not lock_owner(connection,owner_id): return False
             row = connection.execute("UPDATE jobs SET status='cancelled',finished_at=now(),lease_token=NULL,lease_expires_at=NULL WHERE id=%s AND owner_id=%s AND status IN ('queued','running') RETURNING kind,chat_id,payload", (job_id, owner_id)).fetchone()
             if row:
-                fail_answer_message(connection, row, "Đã dừng tạo câu trả lời.")
+                fail_answer_message(connection, row, "Đã dừng tạo câu trả lời.", error_code="ANSWER_CANCELLED")
                 event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,)).fetchone()["next"]
                 connection.execute("INSERT INTO job_events (job_id,event_no,event_type,payload) VALUES (%s,%s,'cancelled','{}'::jsonb)", (job_id, event_no))
             return bool(row)
 
     def retry(self, *, owner_id: UUID, job_id: UUID) -> dict[str, Any] | None:
-        """Explicitly requeue a terminal failed job without changing its id."""
+        """Retry a failed job and its visible card atomically against current data."""
         with self._connect() as connection:
-            row = connection.execute(
-                """UPDATE jobs SET status='queued',attempts=0,error_code=NULL,finished_at=NULL,
-                              available_at=now(),lease_token=NULL,lease_expires_at=NULL
-                     WHERE id=%s AND owner_id=%s AND status='failed' RETURNING *""",
-                (job_id, owner_id),
-            ).fetchone()
+            if not lock_owner(connection,owner_id): return None
+            candidate = connection.execute("SELECT chat_id FROM jobs WHERE id=%s AND owner_id=%s", (job_id,owner_id)).fetchone()
+            if candidate is None:
+                return None
+            # The chat is locked before the job, in the same order as answer submission.
+            chat = None
+            if candidate["chat_id"]:
+                chat = connection.execute("SELECT data_revision FROM chats WHERE id=%s AND owner_id=%s AND deleted_at IS NULL FOR UPDATE", (candidate["chat_id"],owner_id)).fetchone()
+                if chat is None:
+                    return None
+            row = connection.execute("SELECT * FROM jobs WHERE id=%s AND owner_id=%s AND status='failed' FOR UPDATE", (job_id,owner_id)).fetchone()
             if row is None:
                 return None
+            document_id = (row.get("payload") or {}).get("document_id")
+            if document_id and not connection.execute("SELECT 1 FROM documents WHERE id::text=%s AND owner_id=%s AND deleted_at IS NULL", (str(document_id),owner_id)).fetchone():
+                return None
+            input_revision = int(chat["data_revision"]) if chat else row["input_data_revision"]
+            if row["kind"] == "answer_question" and not restart_answer_message(connection,row,input_revision):
+                return None
+            row = connection.execute(
+                """UPDATE jobs SET status='queued',attempts=0,error_code=NULL,finished_at=NULL,started_at=NULL,
+                              result='{}'::jsonb,input_data_revision=%s,
+                              available_at=now(),lease_token=NULL,lease_expires_at=NULL
+                     WHERE id=%s AND owner_id=%s AND status='failed' RETURNING *""",
+                (input_revision,job_id,owner_id),
+            ).fetchone()
             event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,)).fetchone()["next"]
-            connection.execute("INSERT INTO job_events (job_id,event_no,event_type,payload) VALUES (%s,%s,'retry_requested','{}'::jsonb)", (job_id, event_no))
+            connection.execute("INSERT INTO job_events (job_id,event_no,event_type,payload) VALUES (%s,%s,'retry_requested',%s)", (job_id,event_no,Jsonb({"input_data_revision": input_revision})))
             return self._public(row)
 
     def _finish(self, *, job_id: UUID, lease_token: UUID, status: str, result: dict[str, Any], error_code: str | None, connection: Any = None) -> bool:
         with nullcontext(connection) if connection is not None else self._connect() as connection:
-            updated = connection.execute("UPDATE jobs SET status=%s,result=%s::jsonb,error_code=%s,finished_at=now(),lease_token=NULL,lease_expires_at=NULL WHERE id=%s AND status='running' AND lease_token=%s", (status, Jsonb(result), error_code, job_id, lease_token))
+            updated = connection.execute("UPDATE jobs SET status=%s,result=%s::jsonb,error_code=%s,finished_at=now(),lease_token=NULL,lease_expires_at=NULL WHERE id=%s AND status='running' AND lease_token=%s AND lease_expires_at>clock_timestamp()", (status, Jsonb(result), error_code, job_id, lease_token))
             if updated.rowcount != 1:
                 return False
             event_no = connection.execute("SELECT COALESCE(MAX(event_no),0)+1 AS next FROM job_events WHERE job_id=%s", (job_id,)).fetchone()["next"]

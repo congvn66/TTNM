@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import json
 import multiprocessing
 import os
 import signal
@@ -34,11 +35,15 @@ from report_qa.api.main import (
 )
 from report_qa.api.user_messages import MESSAGES
 from report_qa.application.docling_extraction import warm_up_in_background
+from report_qa.infrastructure.observability import begin_timings, reset_timings
 from report_qa.config import settings
 from report_qa.infrastructure.postgres.job_queue import PostgresJobQueue
+from report_qa.infrastructure.postgres.health import postgres_health
 from report_qa.infrastructure.postgres.upload_repository import PostgresUploadRepository
 from report_qa.worker.upload_handlers import UploadValidationTerminal, cleanup_upload_objects
 from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
+from report_qa.infrastructure.postgres.answer_publication import publish_worker_answer
+from report_qa.infrastructure.postgres.extraction_publication import mark_worker_extraction_started, publish_worker_extraction
 
 
 logger = logging.getLogger("report_qa.worker")
@@ -53,6 +58,16 @@ SUPPORTED_JOB_KINDS = (
 )
 # Expired guests are removed this often, between jobs, by whichever worker gets the lock.
 CLEANUP_EVERY_SECONDS = 3600
+
+
+def configure_worker_logging() -> None:
+    """Configure each spawned worker, not only its supervisor."""
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(processName)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+    logger.propagate = False
 
 
 def _clean_expired_guests() -> None:
@@ -106,7 +121,7 @@ def _stop(*_args) -> None:
     STOP = True
 
 
-def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_try: bool = True) -> None:
+def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_try: bool = True, publish_result=None) -> dict | None:
     """Run the existing grounded answer pipeline and replace its placeholder.
 
     The compatibility API still owns the orchestration code.  This adapter
@@ -139,6 +154,8 @@ def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_
     try:
         result = ask_session_document(session_id, SessionQuestionRequest(document_id=str(payload["document_id"]), question=str(payload["question"])), request, response)
     except Exception as exc:
+        if publish_guard is not None and not publish_guard():
+            raise StaleJobError("STALE_OR_CANCELLED_JOB") from exc
         code = _failure_code(exc)
         if code == "EXTRACTION_NOT_READY" and not last_try:
             raise RetryLater(code) from exc
@@ -150,6 +167,9 @@ def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_
         placeholder.update({"status": "failed", "mode": "answer_question_job", "body": text, "structured_answer": {"presentation": "error_v1", "answer": text, "summary": "", "error_code": code, "sections": [], "formulas": [], "tables": [], "claims": [], "warnings": [], "cited_pages": []}})
         # Only this session: the worker's cache holds older copies of other sessions, and saving those
         # put back document and answer states that had moved on since.
+        if publish_result is not None:
+            logger.warning("answer failed code=%s session=%s message=%s", code, session_id, assistant_id)
+            return publish_result(placeholder, code)
         save_session(session, owner_id)
         logger.warning("answer failed code=%s session=%s message=%s", code, session_id, assistant_id, exc_info=exc)
         raise AnswerFailed(code) from exc
@@ -159,6 +179,8 @@ def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_
     session = get_session(session_id, owner_id)
     generated_user = result["user_message"]
     generated_assistant = result["assistant_message"]
+    if publish_result is not None:
+        return publish_result(generated_assistant, None)
     session["messages"] = [item for item in session.get("messages", []) if item.get("id") not in {generated_user["id"], generated_assistant["id"]}]
     placeholder = next((item for item in session["messages"] if item.get("id") == assistant_id), None)
     if placeholder is None:
@@ -182,24 +204,46 @@ def complete_answer_job(payload: dict[str, object], *, publish_guard=None, last_
 # the process that owns the cancelled job, never the other lane.
 
 
-def _heartbeat_loop(queue: PostgresJobQueue, job_id: UUID, lease_token: UUID, stop: threading.Event, lease_lost: threading.Event | None = None) -> None:
+def _heartbeat_loop(
+    queue: PostgresJobQueue,
+    job_id: UUID,
+    lease_token: UUID,
+    stop: threading.Event,
+    lease_lost: threading.Event | None = None,
+) -> None:
     while not stop.wait(HEARTBEAT_SECONDS):
         try:
-            alive = queue.heartbeat(job_id=job_id, lease_token=lease_token, lease_seconds=60, progress={"stage": "running"})
+            alive = queue.heartbeat(
+                job_id=job_id,
+                lease_token=lease_token,
+                lease_seconds=60,
+                progress={"stage": "running"},
+            )
         except (psycopg.OperationalError, psycopg.InterfaceError):
             logger.warning("job heartbeat unavailable; retrying job_id=%s", job_id)
             continue
+        # Publication may have atomically ACKed while this heartbeat waited
+        # for the same job lock. A deliberate stop wins over a stale response.
+        if stop.is_set():
+            return
         if alive:
             continue
         try:
             status = queue.status(job_id)
         except (psycopg.OperationalError, psycopg.InterfaceError):
-            logger.warning("job status unavailable after missed heartbeat; retrying job_id=%s", job_id)
+            logger.warning(
+                "job status unavailable after missed heartbeat; retrying job_id=%s",
+                job_id,
+            )
             continue
+        if stop.is_set():
+            return
         if status == "cancelled":
             if lease_lost is not None:
                 lease_lost.set()
-            logger.warning("job cancelled while running; restarting the worker job_id=%s", job_id)
+            logger.warning(
+                "job cancelled while running; restarting the worker job_id=%s", job_id
+            )
             os._exit(CANCELLED_EXIT_CODE)
         logger.warning("job lease lost during heartbeat job_id=%s", job_id)
         if lease_lost is not None:
@@ -264,6 +308,7 @@ def run(
                     logger.info("cleaned %d expired upload attempts", count)
             except Exception:
                 logger.exception("upload reconciliation failed; it will retry in five minutes")
+        claim_started=time.perf_counter()
         try:
             job = queue.claim(worker_id=worker_id, **({"kinds": kinds} if kinds else {}))
             reconnect_delay = max(1.0, poll_seconds)
@@ -288,6 +333,7 @@ def run(
             else:
                 time.sleep(poll_seconds)
             continue
+        claim_ms=round((time.perf_counter()-claim_started)*1000,2)
         job_id = UUID(job["id"])
         lease_token = UUID(job["lease_token"])
         heartbeat_stop = threading.Event()
@@ -301,23 +347,40 @@ def run(
                 input_data_revision=job.get("input_data_revision"),
             )
 
+        metrics,metrics_token=begin_timings()
+        execution_started=time.perf_counter()
+        timing_context={"job_id":str(job_id),"trace_id":(job.get("payload") or {}).get("trace_id"),
+            "kind":job["kind"],"attempt":job.get("attempts"),"queue_wait_ms":job.get("queue_wait_ms"),"claim_ms":claim_ms}
+        logger.info("FLOW JOB_STARTED %s",json.dumps(timing_context,separators=(",",":")))
+        execution_outcome="failed"
         try:
             # jobs.owner_id is the owner; a sign-in moves it to the account while the job waits.
             payload = {**(job.get("payload") or {}), **({"owner_id": job["owner_id"]} if job.get("owner_id") else {})}
             if job["kind"] == "extract_document":
-                complete_document_extraction(str(payload["session_id"]), str(payload["document_id"]), payload.get("trace_id"), payload.get("owner_id"), publish_guard=publish_guard)
-                result = {"document_id": payload.get("document_id")}
+                result = complete_document_extraction(
+                    str(payload["session_id"]),str(payload["document_id"]),payload.get("trace_id"),payload.get("owner_id"),
+                    publish_guard=publish_guard,
+                    start_processing=lambda: mark_worker_extraction_started(settings.database_url,owner_id=job["owner_id"],job_id=job_id,lease_token=lease_token),
+                    publish_result=lambda extraction,artifact: publish_worker_extraction(
+                        settings.database_url,owner_id=job["owner_id"],job_id=job_id,lease_token=lease_token,
+                        extraction=extraction,artifact=artifact,
+                        retry_at=(datetime.now(timezone.utc)+timedelta(seconds=min(60,2**max(0,int(job.get("attempts") or 0)-1))))
+                            if extraction and extraction["status"]!="ready" and int(job.get("attempts") or 0)<int(job.get("max_attempts") or 3) else None),
+                ) or {"document_id":payload.get("document_id")}
             elif job["kind"] == "answer_question":
-                complete_answer_job(
+                result = complete_answer_job(
                     payload,
                     last_try=int(job.get("attempts") or 0) >= int(job.get("max_attempts") or 3),
+                    publish_result=lambda answer, error: publish_worker_answer(
+                        settings.database_url, owner_id=job["owner_id"], job_id=job_id, lease_token=lease_token,
+                        answer=answer, error_code=error),
                     publish_guard=lambda: not lease_lost.is_set() and queue.can_publish(
                         job_id=job_id,
                         lease_token=lease_token,
                         input_data_revision=job.get("input_data_revision"),
                     ),
                 )
-                result = {"assistant_message_id": payload.get("assistant_message_id")}
+                result = result or {"assistant_message_id": payload.get("assistant_message_id")}
             elif job["kind"] == "prefetch_chart":
                 result = prefetch_document_chart(
                     str(payload["session_id"]),
@@ -336,6 +399,9 @@ def run(
                 continue
             if not result.get("queue_acked") and not queue.succeed(job_id=job_id, lease_token=lease_token, result=result):
                 logger.warning("job lease lost before publish job_id=%s", job_id)
+                execution_outcome="lease_rejected"
+            else:
+                execution_outcome="retrying" if result.get("retrying") else "failed" if result.get("failed") else "succeeded"
         except Exception as exc:
             attempts = int(job.get("attempts") or 0)
             stale = isinstance(exc, StaleJobError) or str(exc) == "STALE_OR_CANCELLED_JOB"
@@ -372,9 +438,13 @@ def run(
         finally:
             heartbeat_stop.set()
             heartbeat.join(timeout=1)
+            logger.info("FLOW JOB_FINISHED %s",json.dumps({**timing_context,"outcome":execution_outcome,
+                "duration_ms":round((time.perf_counter()-execution_started)*1000,2),**metrics.summary()},separators=(",",":")))
+            reset_timings(metrics_token)
 
 
 def _run_worker_lane(poll_seconds: float, worker_id: str, kinds: list[str], stop_event: Any) -> None:
+    configure_worker_logging()
     global STOP
     STOP = False
     signal.signal(signal.SIGINT, _stop)
@@ -434,12 +504,18 @@ def _supervise_worker_lanes(poll_seconds: float) -> None:
 
 
 def main() -> None:
+    configure_worker_logging()
     parser = argparse.ArgumentParser(description="Run the durable PostgreSQL worker.")
     parser.add_argument("--once", action="store_true", help="Claim at most one job, useful for smoke tests.")
     parser.add_argument("--poll-seconds", type=float, default=1.0, help="Idle poll interval (default: 1s).")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
+    if settings.persistence_backend == "postgres":
+        database = postgres_health()
+        if database.get("status") != "ok":
+            logger.error("worker startup refused: database=%s revision=%s required=%s", database.get("status"), database.get("schema_revision"), database.get("required_revision"))
+            raise RuntimeError(database.get("error_code") or "DATABASE_NOT_READY")
     poll_seconds = max(0.1, args.poll_seconds)
     configured_kinds = [item.strip() for item in os.getenv("SOURCELENS_WORKER_KINDS", "").split(",") if item.strip()]
     if args.once or configured_kinds:

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 
 MESSAGES = {
+    "DATABASE_SCHEMA_MISMATCH": "Ứng dụng đang được cập nhật. Vui lòng thử lại sau.",
     # Request and server
     "REQUEST_INVALID": "Dữ liệu đã nhập không hợp lệ.",
     "NOT_FOUND": "Không tìm thấy trang này.",
@@ -54,6 +55,7 @@ MESSAGES = {
     "XLSX_RANGE_LIMIT": "Mỗi lần chỉ có thể mở tối đa 64 hàng và 16 cột.",
     "XLSX_SHEET_NOT_FOUND": "Không tìm thấy sheet này trong bảng tính.",
     "SOURCE_REGION_NOT_FOUND": "Không tìm thấy vị trí nguồn trong tài liệu.",
+    "SOURCE_CONTENT_UNAVAILABLE": "Chưa tải được nội dung nguồn. Hãy thử lại sau ít phút.",
     "SOURCE_FORMAT_NOT_SUPPORTED": "Thao tác này chưa hỗ trợ định dạng tài liệu đang mở.",
     "PDF_REQUIRED": "Chỉ nhận tệp PDF.",
     "INVALID_PDF": "Không đọc được tệp PDF này.",
@@ -108,6 +110,7 @@ MESSAGES = {
     "LIBRARY_REQUIRES_POSTGRES": "Tính năng này chưa bật.",
     "PROJECT_NOT_FOUND": "Không tìm thấy dự án.",
     "PROJECT_NAME_CONFLICT": "Tên dự án đã tồn tại.",
+    "PROJECT_DEFAULT_ARCHIVE": "Không xóa được dự án mặc định. Bạn có thể xóa từng tài liệu trong dự án.",
     "PROJECT_DEFAULT_RENAME": "Không đổi tên được dự án mặc định.",
     "PROJECT_NOT_EMPTY": "Dự án còn báo cáo. Chuyển hoặc xóa các báo cáo trước.",
     "PROJECT_DOCUMENT_NOT_FOUND": "Báo cáo không nằm trong dự án này.",
@@ -117,6 +120,14 @@ MESSAGES = {
     "FOLDER_NOT_FOUND": "Không tìm thấy thư mục.",
     "FOLDER_REVISION_CONFLICT": "Thư mục vừa được thay đổi. Tải lại trang.",
     "FOLDER_CYCLE": "Không đặt được thư mục vào chính nó.",
+    "TRASH_UNAVAILABLE": "Chưa mở được thùng rác lúc này. Hãy thử lại sau.",
+    "ARCHIVE_NOT_FOUND": "Không tìm thấy mục đã xóa.",
+    "ARCHIVE_STATE_CHANGED": "Mục này đã thay đổi. Tải lại thùng rác trước khi khôi phục.",
+    "ARCHIVE_PARENT_REQUIRED": "Cần khôi phục dự án hoặc thư mục chứa mục này trước.",
+    "PROJECT_SHARED_DOCUMENT": "Dự án có tài liệu đang được dùng trong một dự án khác. Kiểm tra vị trí tài liệu trước khi xóa.",
+    "INVALID_RESTORE_NAME": "Nhập tên mới từ 1 đến 120 ký tự.",
+    "INVALID_TRASH_FILTER": "Bộ lọc thùng rác không hợp lệ.",
+    "INVALID_TRASH_CURSOR": "Danh sách đã thay đổi. Tải lại thùng rác.",
     # Accounts
     "AUTH_REQUIRES_POSTGRES": "Tính năng này chưa bật.",
     "INVALID_EMAIL": "Email không hợp lệ.",

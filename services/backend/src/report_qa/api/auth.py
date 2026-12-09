@@ -42,7 +42,7 @@ RESET_TOKEN_MAX_CHARS = 256
 # pg_advisory_xact_lock key: guests are made one at a time so the limits are counted exactly.
 GUEST_CREATE_LOCK = 7_301_001
 # Every table with an owner_id column; signing in moves a guest's rows to the account.
-OWNER_TABLES = ("projects", "folders", "chats", "documents", "project_documents", "jobs", "message_pins", "request_keys", "upload_intents")
+OWNER_TABLES = ("projects", "folders", "chats", "documents", "project_documents", "jobs", "message_pins", "request_keys", "upload_intents", "archive_operations")
 
 
 class RegisterRequest(BaseModel):
@@ -240,16 +240,20 @@ def _user_from_request(request: Request) -> dict[str, Any] | None:
     if not token:
         return None
     try:
-        with _connection() as connection:
+        with _connection(autocommit=True) as connection:
             row = connection.execute(
-                """SELECT u.id,u.email,u.display_name,u.is_guest,u.guest_expires_at FROM auth_sessions s JOIN users u ON u.id=s.user_id
-                   WHERE s.token_hash=%s AND s.revoked_at IS NULL AND s.expires_at>now() AND u.deleted_at IS NULL
-                     AND (NOT u.is_guest OR u.guest_expires_at > now())""",
+                """WITH authenticated AS MATERIALIZED (
+                     SELECT u.id,u.email,u.display_name,u.is_guest,u.guest_expires_at,s.id AS session_id
+                       FROM auth_sessions s JOIN users u ON u.id=s.user_id
+                      WHERE s.token_hash=%s AND s.revoked_at IS NULL AND s.expires_at>now() AND u.deleted_at IS NULL
+                        AND (NOT u.is_guest OR u.guest_expires_at > now())
+                   ), touched AS (
+                     UPDATE auth_sessions s SET last_seen_at=now() FROM authenticated a
+                      WHERE s.id=a.session_id AND (s.last_seen_at IS NULL OR s.last_seen_at < now()-interval '1 minute')
+                   ) SELECT id,email,display_name,is_guest,guest_expires_at FROM authenticated""",
                 (_token_hash(token),),
             ).fetchone()
             if row:
-                # At most once a minute: the reader polls every 2 s, and a write per poll made each one slower.
-                connection.execute("UPDATE auth_sessions SET last_seen_at=now() WHERE token_hash=%s AND last_seen_at < now() - interval '1 minute'", (_token_hash(token),))
                 return dict(row)
     except Exception as exc:
         # A stale token is a normal 401; a database outage must remain
@@ -314,12 +318,16 @@ def adopt_guest(connection: Any, guest_id: Any, user_id: Any) -> int | None:
                 (guest_id,)).fetchone()
             if not guest:
                 return 0
+            from report_qa.infrastructure.postgres.owner_transaction import lock_owner
+            if not lock_owner(connection, user_id):
+                raise RuntimeError("ADOPTION_TARGET_MISSING")
             connection.execute("SET CONSTRAINTS ALL DEFERRED")
-            # A guest chat with no report left in it would only sit empty in the account.
+            # Keep chats with archived reports: their trash entries still need this context.
+            # Only a truly empty chat can be discarded during adoption.
             connection.execute(
                 """UPDATE chats c SET deleted_at=now(),updated_at=now() WHERE c.owner_id=%s AND c.deleted_at IS NULL
                      AND NOT EXISTS (SELECT 1 FROM chat_documents cd JOIN document_versions dv ON dv.id=cd.document_version_id
-                                       JOIN documents d ON d.id=dv.document_id WHERE cd.chat_id=c.id AND d.deleted_at IS NULL)""",
+                                       JOIN documents d ON d.id=dv.document_id WHERE cd.chat_id=c.id)""",
                 (guest_id,))
             count = connection.execute("SELECT count(*) AS n FROM documents WHERE owner_id=%s AND deleted_at IS NULL", (guest_id,)).fetchone()["n"]
             default = "SELECT id FROM projects WHERE owner_id=%s AND name = ANY(%s) AND deleted_at IS NULL ORDER BY created_at LIMIT 1"
@@ -342,6 +350,10 @@ def adopt_guest(connection: Any, guest_id: Any, user_id: Any) -> int | None:
                                            (folder["name"] + suffix, normalized, folder["id"]))
                 for table in ("chats", "folders", "project_documents"):
                     connection.execute(f"UPDATE {table} SET project_id=%s WHERE project_id=%s", (target["id"], source["id"]))
+                connection.execute("""UPDATE archive_operations
+                    SET context=jsonb_set(context,'{project_id}',to_jsonb(%s::text))
+                    WHERE owner_id=%s AND context->>'project_id'=%s""",
+                    (str(target["id"]),guest_id,str(source["id"])))
                 connection.execute("UPDATE projects SET deleted_at=now(),updated_at=now() WHERE id=%s", (source["id"],))
             projects = connection.execute(
                 "SELECT id,owner_id,name FROM projects WHERE owner_id = ANY(%s) AND deleted_at IS NULL ORDER BY created_at",
@@ -387,10 +399,11 @@ def _guest_uploads_left(connection: Any, owner_id: UUID) -> int | None:
         return None
     # A deleted report frees its slot. The total over all guests still counts every upload: it caps the reading cost.
     used = connection.execute("SELECT count(*) AS n FROM documents WHERE owner_id=%s AND deleted_at IS NULL AND created_at > now() - interval '1 day'", (owner_id,)).fetchone()["n"]
+    reserved = connection.execute("SELECT count(*) AS n FROM upload_intents WHERE owner_id=%s AND status IN ('created','finalizing','validating')", (owner_id,)).fetchone()["n"]
     everyone = connection.execute(
         """SELECT count(*) AS n FROM documents d JOIN users u ON u.id=d.owner_id
            WHERE u.is_guest AND d.created_at > now() - interval '1 day'""").fetchone()["n"]
-    return max(0, min(GUEST_UPLOADS_PER_DAY - int(used), guest_uploads_per_day_total() - int(everyone)))
+    return max(0, min(GUEST_UPLOADS_PER_DAY - int(used) - int(reserved), guest_uploads_per_day_total() - int(everyone)))
 
 
 def _is_guest(owner_id: UUID) -> bool:
@@ -401,20 +414,17 @@ def _is_guest(owner_id: UUID) -> bool:
 
 @contextmanager
 def guest_upload_slot(owner_id: UUID):
-    """Hold one of a guest's daily uploads while the upload is stored; raises 429 when none is left.
+    """Cheap preflight only. The runtime store rechecks quota atomically when publishing metadata.
 
-    Wrap the code that stores the PDF and its document row. Accounts have no
-    limit and hold nothing. The total over all guests is counted, not locked,
-    so parallel uploads of different guests can pass it by a few.
+    Release the row lock before file/R2 I/O: that publication uses a different
+    connection and must not wait for the upload request's own transaction.
     """
-    if settings.persistence_backend != "postgres" or not _is_guest(owner_id):
-        yield
-        return
-    with _connection() as connection, connection.transaction():
-        left = _guest_uploads_left(connection, owner_id)
-        if left is not None and left <= 0:
-            raise user_error(429, "GUEST_UPLOAD_LIMIT")
-        yield
+    if settings.persistence_backend == "postgres" and _is_guest(owner_id):
+        with _connection() as connection, connection.transaction():
+            left = _guest_uploads_left(connection, owner_id)
+            if left is not None and left <= 0:
+                raise user_error(429, "GUEST_UPLOAD_LIMIT")
+    yield
 
 
 @router.post("/guest", status_code=status.HTTP_201_CREATED)

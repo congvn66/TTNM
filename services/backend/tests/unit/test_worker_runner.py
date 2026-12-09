@@ -286,3 +286,139 @@ def test_answers_only_worker_leaves_cleanup_to_the_reading_worker():
     assert _does_housekeeping(None)
     assert _does_housekeeping(["extract_document", "prefetch_chart"])
     assert not _does_housekeeping(["answer_question"])
+
+
+
+def test_cancelled_answer_cannot_publish_a_late_failure(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from report_qa.worker import runner
+    placeholder = {"id":"assistant","status":"processing"}
+    session = {"id":"chat","messages":[placeholder]}
+    monkeypatch.setattr(runner,"get_session",lambda *args: session)
+    def provider_failure(*args):
+        raise HTTPException(502,detail={"code":"AI_PROVIDER_UNAVAILABLE"})
+    monkeypatch.setattr(runner,"ask_session_document",provider_failure)
+    writes = []
+    monkeypatch.setattr(runner,"save_session",lambda *args: writes.append(args))
+    with pytest.raises(runner.StaleJobError):
+        runner.complete_answer_job(
+            {
+                "session_id": "chat",
+                "assistant_message_id": "assistant",
+                "document_id": "document",
+                "owner_id": "owner",
+            },
+            publish_guard=lambda: False,
+        )
+    assert writes == [] and placeholder["status"] == "processing"
+
+
+def test_replayed_completed_reading_does_not_reparse_or_overwrite_artifact(monkeypatch):
+    from uuid import uuid4
+    from report_qa.api import main
+
+    sid, did, owner = [str(uuid4()) for _ in range(3)]
+    document = {
+        "id": did,
+        "extraction_status": "ready",
+        "extraction_sha256": "a" * 64,
+        "representation_id": str(uuid4()),
+    }
+    session = {"id": sid, "owner_id": owner, "documents": [document]}
+    monkeypatch.setattr(main, "postgres_runtime", True)
+    monkeypatch.setattr(
+        main,
+        "_runtime_for_owner",
+        lambda _: SimpleNamespace(load_session=lambda _: session),
+    )
+    monkeypatch.setattr(main, "catalog", {"sessions": {}})
+    monkeypatch.setattr(
+        main,
+        "extract_pdf_pages",
+        lambda *_a, **_kw: __import__("pytest").fail("must not reparse"),
+    )
+    main.complete_document_extraction(
+        sid, did, owner_id=owner, publish_guard=lambda: True
+    )
+
+
+def test_extraction_attempt_uses_run_key_instead_of_mutable_version_alias(monkeypatch):
+    result = {
+        "status": "ready",
+        "extraction_name": "file.run-1.json",
+        "page_count": 2,
+        "numeric_evidence_count": 3,
+        "error": None,
+    }
+    main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
+    calls = []
+    monkeypatch.setattr(
+        main,
+        "extract_pdf_pages",
+        lambda *args, **kwargs: (calls.append(kwargs) or result),
+    )
+    main.complete_document_extraction(sid, did, owner_id=owner)
+    assert calls == [{}]
+
+
+def test_extraction_does_not_resurrect_a_session_missing_from_postgres(monkeypatch):
+    from uuid import uuid4
+    import pytest
+    from report_qa.api import main
+
+    sid, did = str(uuid4()), str(uuid4())
+    monkeypatch.setattr(main, "postgres_runtime", True)
+    monkeypatch.setattr(
+        main,
+        "_runtime_for_owner",
+        lambda _: SimpleNamespace(load_session=lambda _: None),
+    )
+    monkeypatch.setattr(
+        main, "catalog", {"sessions": {sid: {"documents": [{"id": did}]}}}
+    )
+    with pytest.raises(RuntimeError, match="EXTRACTION_SESSION_NOT_FOUND"):
+        main.complete_document_extraction(sid, did)
+    assert sid not in main.catalog["sessions"]
+
+
+def test_heartbeat_ignores_a_response_arriving_after_own_completion(
+    monkeypatch, caplog
+):
+    import threading
+    from uuid import uuid4
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0)
+    stop, lost = threading.Event(), threading.Event()
+
+    class Queue:
+        def heartbeat(self, **kwargs):
+            stop.set()
+            return False
+
+        def status(self, job_id):
+            raise AssertionError("No status read after intentional completion")
+
+    runner._heartbeat_loop(Queue(), uuid4(), uuid4(), stop, lost)
+    assert not lost.is_set() and "lease lost" not in caplog.text
+
+
+def test_heartbeat_rechecks_completion_after_slow_status_read(monkeypatch, caplog):
+    import threading
+    from uuid import uuid4
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0)
+    stop, lost = threading.Event(), threading.Event()
+
+    class Queue:
+        def heartbeat(self, **kwargs):
+            return False
+
+        def status(self, job_id):
+            stop.set()
+            return "completed"
+
+    runner._heartbeat_loop(Queue(), uuid4(), uuid4(), stop, lost)
+    assert not lost.is_set() and "lease lost" not in caplog.text

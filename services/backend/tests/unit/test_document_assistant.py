@@ -1150,3 +1150,41 @@ def test_a_quantity_in_thousand_tonnes_keeps_its_scale_word():
     assert check("Bắc - Nam đạt 312,4 nghìn tấn.") == []
     assert check("Bắc - Nam đạt 312,4.") == []
     assert check("Bắc - Nam đạt 312,4 triệu tấn.") == ["312,4 triệu"]
+
+
+
+def test_unknown_units_require_a_cited_excerpt_with_both_note_and_original_row():
+    from report_qa.application.document_assistant import untraced_numbers
+    row = {"evidence_key": "revenue", "page_number": 1, "numeric_value": "100", "raw_text": "100", "semantic": {"unit": None}}
+    check = lambda quotes: untraced_numbers("Doanh thu là 100 tỷ đồng.", evidences=[row], rows=[row], quotes=quotes, results=[])
+    assert check([]) == ["100 tỷ"]
+    assert check([{"page": 1,"quote": "Đơn vị: tỷ đồng"}]) == ["100 tỷ"]
+    excerpt = "Đơn vị: tỷ đồng\nChỉ tiêu Q1/2025 Q1/2026\nDoanh thu 100 120"
+    assert check([{"page": 1,"quote": excerpt}]) == []
+    from report_qa.application.document_assistant import _resolved_row_units
+    assert "revenue" not in _resolved_row_units([row],[{"page":2,"quote":excerpt}],None)
+    # The other page can independently state 100; it cannot establish this row's unit.
+    assert check([{"page": 1,"quote": excerpt + "\nĐơn vị: triệu đồng"}]) == ["100 tỷ"]
+
+
+def test_corrected_value_keeps_a_cited_unit_without_trusting_the_old_printed_number():
+    from report_qa.application.document_assistant import untraced_numbers
+    row = {"evidence_key": "revenue", "page_number": 1, "numeric_value": "110", "raw_text": "100", "semantic": {"unit": None}}
+    quote = {"page": 1,"quote": "Đơn vị: tỷ đồng\nDoanh thu 100"}
+    args = dict(evidences=[row],rows=[row],quotes=[quote],results=[])
+    assert untraced_numbers("Doanh thu là 110 tỷ đồng.",**args) == []
+    assert untraced_numbers("Doanh thu là 100 tỷ đồng.",**args) == ["100 tỷ"]
+    assert untraced_numbers("Doanh thu là 110 triệu đồng.",**args) == ["110 triệu"]
+
+
+def test_assistant_emits_live_tool_timing_without_question_answer_or_script_content():
+    events = []
+    result = run_assistant("Sensitive question", context(), complete=sequence(
+        {"action":"python","code":"result=value('a')"},
+        {"action":"answer","answer":"Giá trị là 100.","evidence_keys":["a"]}),
+        read_chart=Mock(),event_sink=events.append)
+    assert result["answer"] == "Giá trị là 100."
+    assert any(e.get("tool")=="python" and e["status"]=="started" for e in events)
+    assert any(e.get("tool")=="python" and "duration_ms" in e for e in events)
+    assert events[-1]["status"] == "accepted"
+    assert not any(field in event for event in events for field in ("question","answer","code","payload","prompt"))
