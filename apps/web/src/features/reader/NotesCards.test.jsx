@@ -76,6 +76,16 @@ it("shows no moving bar while a report waits for a worker (C2-9)", () => {
   expect(screen.queryByRole("progressbar")).toBeNull();
   rerender(<ReadingCard report={{ id: "r", extraction_status: "processing", created_at: new Date(Date.now() - 60_000).toISOString(), page_count: 3 }} />);
   expect(screen.getByRole("heading", { name: "Đang đọc báo cáo…" })).toBeTruthy();
-  // The bar counts from when reading started, not from the upload.
-  expect(Number(screen.getByRole("progressbar").getAttribute("aria-valuenow"))).toBeLessThan(10);
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  expect(screen.getByText(/Chưa có ước tính thời gian hoàn tất/)).toBeTruthy();
+});
+
+
+it("does not label a newly retried answer late because its original question is old", () => {
+  const { container } = render(<AnswerCard note={{ id: "q-retry", question: { body: "Câu hỏi cũ" }, reply: {
+    id: "retry", status: "processing", created_at: new Date(Date.now() - 3_600_000).toISOString(),
+    processing_started_at: new Date().toISOString(),
+  } }} {...props} />);
+  expect(container.textContent).toContain("Đang trả lời…");
+  expect(container.textContent).not.toContain("Lâu hơn bình thường");
 });

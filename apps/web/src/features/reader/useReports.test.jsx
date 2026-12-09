@@ -73,3 +73,19 @@ describe("useReports upload into a project", () => {
     expect(request.mock.calls.some(([path]) => path === "/api/v1/sessions/created-on-upload/documents")).toBe(true);
   });
 });
+
+it("clears client document state for every archived project's document, leaving other projects alone", async () => {
+  request.mockResolvedValue({ sessions: [
+    { id: "s1", project_id: "p1", documents: [{ id: "d1", file_name: "A.pdf" }, { id: "d2", file_name: "B.pdf" }] },
+    { id: "s2", project_id: "p2", documents: [{ id: "d3", file_name: "C.pdf" }] },
+  ] });
+  const removed = []; const receive = (event) => removed.push(event.detail.documentId);
+  window.addEventListener("sourcelens:document-deleted", receive);
+  try {
+    const hook = renderHook(() => useReports({ user: { id: "u" } }));
+    await waitFor(() => expect(hook.result.current.reports).toHaveLength(3));
+    act(() => hook.result.current.discardProject("p1"));
+    expect(removed).toEqual(["d1", "d2"]);
+    expect(hook.result.current.reports.map((report) => report.id)).toEqual(["d3"]);
+  } finally { window.removeEventListener("sourcelens:document-deleted", receive); }
+});

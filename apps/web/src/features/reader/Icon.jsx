@@ -1,5 +1,10 @@
 // Outline icons drawn on a 24px grid with a 2px stroke. Shapes follow Lucide (ISC licence).
 const PATHS = {
+  arrowDown: <path d="M12 4v16m-7-7 7 7 7-7" />,
+  trash: <><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></>,
+  restore: <><path d="M3 4v6h6M3 10a9 9 0 1 1 2.7 8.5" /><path d="M12 7v5l3 2" /></>,
+  check: <path d="m5 12 4 4L19 6" />,
+  warning: <><path d="m10.3 3.9-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3.1l-8-14a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4m0 4h.01" /></>,
   pin: <><path d="m16 3 5 5-4 1-4 4-1 4-5-5 4-1 4-4Z" /><path d="m7 17-4 4" /></>,
   grip: <><circle cx="9" cy="5" r="1" /><circle cx="15" cy="5" r="1" /><circle cx="9" cy="12" r="1" /><circle cx="15" cy="12" r="1" /><circle cx="9" cy="19" r="1" /><circle cx="15" cy="19" r="1" /></>,
   upload: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m17 8-5-5-5 5" /><path d="M12 3v12" /></>,

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { queryCache, queryClient, invalidateQueries } from "../../shared/api/queryCache.js";
 import { usePolling } from "./usePolling.js";
+import { useScopedState } from "../../shared/hooks/useScopedState.js";
+import { conversationPageUrl, historyState, mergeHistory, oldestTurnSequence } from "./conversationState.js";
 
 // Questions still being sent, so a reload can send them again (same key: the server answers once).
 const ASKING_KEY = "sourcelens-asking-v2";
@@ -97,47 +99,106 @@ export function pairNotes(messages) {
  * "stopped" (the reader pressed Dừng) or "failed".
  */
 export function useConversation(report, accountScope = "anonymous") {
-  const [messages, setMessages] = useState([]);
-  const [pending, setPending] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [loadedId, setLoadedId] = useState(null);
-  const reportRef = useRef(report);
-  reportRef.current = report;
-  const accountScopeRef = useRef(accountScope);
-  accountScopeRef.current = accountScope;
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const pendingRef = useRef(pending);
-  pendingRef.current = pending;
-  // Keys sent from this page: a reload's resume must not send them a second time.
+  const scope = JSON.stringify([accountScope, report?.sessionId, report?.id]);
+  const keyFor = (current) => ["account", accountScope, "conversation", current.sessionId, current.id];
+  const cached = () => report ? queryClient.getQueryData(keyFor(report)) : undefined;
+  const [history, setHistory] = useScopedState(scope, () => historyState(cached()));
+  const messages = history.messages;
+  const [pending, setPending] = useScopedState(scope, () => report ? readFailed(report.id, accountScope).map((item) => ({ ...item, status: "failed" })) : []);
+  const [loading, setLoading] = useScopedState(scope, () => Boolean(report && !cached()));
+  const [loadedId, setLoadedId] = useScopedState(scope, () => cached() ? report?.id : null);
+  const [error, setError] = useScopedState(scope, "");
+  const [loadingOlder, setLoadingOlder] = useScopedState(scope, false);
+  const [olderError, setOlderError] = useScopedState(scope, "");
+  const reportRef = useRef(report); reportRef.current = report;
+  const accountScopeRef = useRef(accountScope); accountScopeRef.current = accountScope;
+  const messagesRef = useRef(messages); messagesRef.current = messages;
+  const historyRef = useRef(history); historyRef.current = history;
+  const pendingRef = useRef(pending); pendingRef.current = pending;
+  const olderBusy = useRef(null);
   const sentHere = useRef(new Set());
-  // Pending items the reader stopped while they were still being sent.
   const stopped = useRef(new Set());
+  const stillHere = (current) => reportRef.current?.id === current.id && reportRef.current?.sessionId === current.sessionId && accountScopeRef.current === accountScope;
 
-  /** The report's messages, fresh from the server; null when another report was opened meanwhile. */
-  const load = useCallback(async ({ force = false } = {}) => {
+  /** New turns use a forward cursor; watched replies still receive their updates. */
+  const load = useCallback(async ({ force = false, refresh = false, watchIds = [] } = {}) => {
     const current = reportRef.current;
-    if (!current) { setMessages([]); return null; }
-    const key = ["account", accountScope, "conversation", current.sessionId, current.id];
-    const list = await queryCache(key, async (signal) => {
-      const detail = await request(`/api/v1/sessions/${current.sessionId}`, { signal });
-      return (detail.session?.messages ?? []).filter((message) => message.document_id === current.id);
-    }, { staleTime: 10_000, gcTime: 600_000, force });
-    if (reportRef.current?.id !== current.id || accountScopeRef.current !== accountScope) return null;
-    setMessages(list);
-    setLoadedId(current.id);
-    return list;
-  }, [accountScope]);
+    if (!current) return null;
+    const key = keyFor(current);
+    const before = historyState(queryClient.getQueryData(key) ?? historyRef.current);
+    const watch = [...messagesRef.current.filter(isWorking).map((message) => message.id),
+      ...pendingRef.current.map((item) => item.assistantId).filter(Boolean), ...watchIds];
+    try {
+      const result = await queryCache(key, async (signal) => {
+        let combined = before;
+        let after = before.loaded ? before.latest_sequence : null;
+        let response;
+        // Bound each poll; any remaining forward backlog resumes next poll.
+        for (let count = 0; count < 3; count += 1) {
+          response = await request(conversationPageUrl(current, { after, watch }), { signal });
+          if (!stillHere(current)) return combined;
+          const latest = queryClient.getQueryData(key);
+          if (latest) combined = mergeHistory(combined, historyState(latest), "refresh");
+          combined = mergeHistory(combined, response, after === null ? "recent" : "newer");
+          if (!response.has_more || after === null) break;
+          if (response.latest_sequence <= after) throw new Error("Không thể cập nhật cuộc trò chuyện. Hãy thử lại.");
+          after = response.latest_sequence;
+        }
+        const changed = before.loaded && before.conversation_revision && response?.conversation_revision !== before.conversation_revision;
+        if ((refresh || changed || before.needs_refresh) && combined.refresh_after_sequence === null) {
+          const first = oldestTurnSequence(before.messages);
+          if (first !== null) combined = { ...combined, refresh_after_sequence: first - 1,
+            refresh_target_sequence: before.latest_sequence, refresh_revision: response?.conversation_revision ?? "", needs_refresh: false };
+        }
+        for (let count = 0; count < 3 && combined.refresh_after_sequence !== null; count += 1) {
+          const cursor = combined.refresh_after_sequence;
+          const page = await request(conversationPageUrl(current, { after: cursor, watch, limit: 100 }), { signal });
+          if (!stillHere(current)) return combined;
+          combined = mergeHistory(combined, page, "refresh");
+          if (!page.has_more || page.latest_sequence >= combined.refresh_target_sequence) {
+            combined = { ...combined, refresh_after_sequence: null, needs_refresh: Boolean(combined.refresh_revision && page.conversation_revision !== combined.refresh_revision) };
+          } else {
+            if (page.latest_sequence <= cursor) throw new Error("Không thể cập nhật lịch sử. Hãy thử lại.");
+            combined = { ...combined, refresh_after_sequence: page.latest_sequence };
+          }
+        }
+        return combined;
+      }, { staleTime: 10_000, gcTime: 600_000, force });
+      if (!stillHere(current)) return null;
+      setHistory(result); setLoadedId(current.id); setError("");
+      return result.messages;
+    } catch (reason) {
+      if (reason?.name !== "AbortError" && stillHere(current)) setError(reason.message || "Không tải được cuộc trò chuyện. Hãy thử lại.");
+      throw reason;
+    }
+  }, [accountScope, scope]);
+
+  const loadOlder = useCallback(async () => {
+    const current = reportRef.current;
+    if (!current || !historyRef.current.has_more || olderBusy.current === scope) return false;
+    olderBusy.current = scope;
+    setLoadingOlder(true); setOlderError("");
+    const key = keyFor(current);
+    try {
+      const before = historyRef.current.next_before_sequence;
+      const page = await request(conversationPageUrl(current, { before }));
+      if (!stillHere(current)) return false;
+      const merged = mergeHistory(queryClient.getQueryData(key) ?? historyRef.current, page, "older");
+      queryClient.setQueryData(key, merged); setHistory(merged);
+      return true;
+    } catch (reason) {
+      if (reason?.name !== "AbortError" && stillHere(current)) setOlderError(reason.message || "Không tải được tin nhắn trước. Hãy thử lại.");
+      return false;
+    } finally {
+      if (olderBusy.current === scope) olderBusy.current = null;
+      setLoadingOlder(false);
+    }
+  }, [accountScope, scope]);
 
   useEffect(() => {
-    const cached = report && queryClient.getQueryData(["account", accountScope, "conversation", report.sessionId, report.id]);
-    setMessages(cached ?? []); setLoadedId(cached ? report.id : null);
     stopped.current.clear();
-    // Questions that failed before stay in the list, with "Thử lại".
-    setPending(report ? readFailed(report.id, accountScope).map((item) => ({ ...item, status: "failed" })) : []);
-    if (!report) return;
+    if (!report) return undefined;
     let active = true;
-    setLoading(!cached);
     load().catch(() => {}).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [report?.id, load]);
@@ -150,7 +211,7 @@ export function useConversation(report, accountScope = "anonymous") {
       let changed = false;
       const next = items.flatMap((item) => {
         if ((item.status === "sent" || item.status === "stopped") && (ids.has(item.assistantId) || ids.has(item.userId))) { changed = true; return []; }
-        if (item.status === "sent" && loadedId && Date.now() - item.sentAt > LOST_AFTER_MS) {
+        if (item.status === "sent" && loadedId && !error && !history.has_more_newer && history.refresh_after_sequence === null && Date.now() - item.sentAt > LOST_AFTER_MS) {
           changed = true;
           const failed = { ...item, status: "failed", errorObject: { message: "", code: "QUESTION_LOST" } };
           if (reportRef.current) keepFailed(storedFailed(failed, reportRef.current.id), accountScope);
@@ -160,10 +221,16 @@ export function useConversation(report, accountScope = "anonymous") {
       });
       return changed ? next : items;
     });
-  }, [messages, loadedId]);
+  }, [messages, loadedId, error, history.has_more_newer, history.refresh_after_sequence]);
 
   const working = messages.some(isWorking) || pending.some((item) => item.status === "sent");
-  usePolling(working, () => load({ force: true }), 1500);
+  const [canPoll, setCanPoll] = useState(() => document.visibilityState !== "hidden" && navigator.onLine !== false);
+  useEffect(() => {
+    const change = () => setCanPoll(document.visibilityState !== "hidden" && navigator.onLine !== false);
+    document.addEventListener("visibilitychange", change); window.addEventListener("online", change); window.addEventListener("offline", change);
+    return () => { document.removeEventListener("visibilitychange", change); window.removeEventListener("online", change); window.removeEventListener("offline", change); };
+  }, []);
+  usePolling(Boolean(report) && canPoll, () => load({ force: true }), history.has_more_newer || history.refresh_after_sequence !== null ? 500 : working ? 1500 : 5000);
 
   const update = (id, patch) => setPending((items) => items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
 
@@ -204,7 +271,7 @@ export function useConversation(report, accountScope = "anonymous") {
         return null;
       }
       update(localId, { status: "sent", assistantId, userId, jobId: result?.job?.id ?? null, sentAt: Date.now() });
-      await load().catch(() => {});
+      await load({ watchIds: [assistantId] }).catch(() => {});
       return result?.assistant_message ?? null;
     } catch (error) {
       if (accountScopeRef.current !== accountScope) return null;
@@ -241,8 +308,8 @@ export function useConversation(report, accountScope = "anonymous") {
 
   /** "Dừng" on an answer the worker is writing. True when a job was stopped. */
   const stopReply = useCallback(async (reply) => {
-    const done = await cancelAnswer(reply.id);
-    await load().catch(() => {});
+    const done = await cancelAnswer(reply.id, reply.job_id);
+    await load({ force: true, watchIds: [reply.id] }).catch(() => {});
     return done;
   }, [load]);
 
@@ -252,8 +319,8 @@ export function useConversation(report, accountScope = "anonymous") {
   // Only questions from an earlier page: one sent from this page is still on its way (or done).
   const resumed = useRef(new Set());
   useEffect(() => {
-    if (!report || loadedId !== report.id || resumed.current.has(report.id)) return;
-    resumed.current.add(report.id);
+    if (!report || loadedId !== report.id || resumed.current.has(scope)) return;
+    resumed.current.add(scope);
     const asked = new Set(messages.filter((message) => message.role === "user").map((message) => message.body?.trim()));
     const mine = readAsking(accountScope).filter((item) => item.reportId === report.id && !sentHere.current.has(item.key));
     writeAsking(readAsking(accountScope).filter((item) => item.reportId !== report.id || sentHere.current.has(item.key)), accountScope);
@@ -264,7 +331,10 @@ export function useConversation(report, accountScope = "anonymous") {
   // Each pending item carries its own stop, so the card needs nothing else to offer "Dừng".
   const shown = useMemo(() => pending.map((item) => (item.status === "asking" || item.status === "sent" ? { ...item, stop: () => stop(item.id) } : item)), [pending, stop]);
   const asking = pending.some((item) => item.status === "asking");
-  return { notes, pending: shown, loading, loadedId, asking, ask, stop, stopReply, dismiss, reload: load };
+  return { notes, pending: shown, loading: Boolean(report && (loading || (!history.loaded && !error))), loadedId, asking, ask, stop, stopReply, dismiss,
+    error, hasMore: history.has_more, loadingOlder, olderError, loadOlder,
+    refreshing: history.refresh_after_sequence !== null || history.has_more_newer,
+    reload: () => load({ force: true, refresh: true }) };
 }
 
 function storedFailed(item, reportId) {

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
 vi.mock("pdfjs-dist", () => ({ GlobalWorkerOptions: {}, getDocument: () => ({ promise: Promise.reject(new Error("no pdf in test")), destroy: vi.fn() }) }));
@@ -19,6 +19,7 @@ function api({ documents = [ready], messages = [], onAsk } = {}) {
   requestMock.mockImplementation(async (path, options) => {
     if (path === "/api/v1/sessions" && (!options || options.method === undefined || options.method === "GET")) return { sessions: [{ id: "s", title: "Báo cáo của tôi", documents: state.documents, messages: [] }] };
     if (path === "/api/v1/sessions/s") return { session: { id: "s", documents: state.documents, messages: state.messages } };
+    if (path.startsWith("/api/v1/sessions/s/messages?")) return { messages: state.messages.map((message, index) => ({ ...message, sequence_no: index + 1 })), has_more: false, latest_sequence: state.messages.length, conversation_revision: JSON.stringify(state.messages) };
     if (path.endsWith("/evidences")) return { data_revision: 0, evidences };
     if (path.endsWith("/brief")) return { status: "ready", brief: { structured_answer: { answer: "Báo cáo doanh thu quý 2/2026 của công ty mẫu.\n- Tổng doanh thu đạt 30.\nCần chú ý: số liệu chưa kiểm toán.", evidence: [{ kind: "data", page: 1, value: "30", raw_text: "30", label: "Tổng · Quý 2", evidence_key: "t", data_status: "valid", bbox: [0.1, 0.1, 0.2, 0.2] }] } } };
     if (path.endsWith("/messages") && options?.method === "POST") return onAsk(state, JSON.parse(options.body));
@@ -75,8 +76,8 @@ it("shows a failed question with a way to retry", async () => {
   const box = await screen.findByLabelText("Câu hỏi về báo cáo");
   fireEvent.change(box, { target: { value: "Hỏi gì đó" } });
   fireEvent.keyDown(box, { key: "Enter" });
-  expect(await screen.findByText(friendlyError(new Error("Dịch vụ AI đang bận.")))).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Thử lại" })).toBeTruthy();
+  const failure = await screen.findByText(friendlyError(new Error("Dịch vụ AI đang bận.")));
+  expect(within(failure.closest("article")).getByRole("button", { name: "Thử lại" })).toBeTruthy();
 });
 
 it("shows reading progress, then announces when the report is ready", async () => {
@@ -84,7 +85,8 @@ it("shows reading progress, then announces when the report is ready", async () =
   localStorage.setItem("sourcelens-report-v2", "doc");
   renderApp();
   expect(await screen.findByRole("heading", { name: /Đang đọc báo cáo/ })).toBeTruthy();
-  expect(screen.getByRole("progressbar")).toBeTruthy();
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  expect(screen.getByText(/Chưa có ước tính thời gian hoàn tất/)).toBeTruthy();
   state.documents = [ready];
   await waitFor(() => expect(screen.getByText("Bao-cao.pdf đã sẵn sàng")).toBeTruthy(), { timeout: 4000 });
 });
@@ -150,4 +152,81 @@ it("a pick cancelled on a project's upload button does not send the next file, f
   pick();
   await waitFor(() => expect(posted).toHaveLength(2));
   expect(posted[1]).toBe("/api/v1/sessions/s/documents");
+});
+
+it("archives a project with one request instead of deleting each document", async () => {
+  let deleted = false;
+  requestMock.mockImplementation(async (path, options) => {
+    if (path === "/api/v1/projects") return { projects: deleted ? [] : [{ id: "p", name: "Dự án kiểm tra" }] };
+    if (path === "/api/v1/sessions") return { sessions: deleted ? [] : [{ id: "s", project_id: "p", documents: [ready], messages: [] }] };
+    if (path === "/api/v1/projects/p?include_documents=true" && options?.method === "DELETE") { deleted = true; return { status: "archived" }; }
+    return {};
+  });
+  render(<ThemeProvider><ReaderApp user={{ id: "u", display_name: "An" }} onNavigate={vi.fn()} /></ThemeProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Tùy chọn dự án Dự án kiểm tra" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Xóa" }));
+  fireEvent.click(screen.getByRole("button", { name: "Đưa vào thùng rác" }));
+  await waitFor(() => expect(deleted).toBe(true));
+  expect(requestMock.mock.calls.filter(([, options]) => options?.method === "DELETE").map(([path]) => path)).toEqual(["/api/v1/projects/p?include_documents=true"]);
+  expect(await screen.findByText("Đã chuyển Dự án kiểm tra vào thùng rác.")).toBeTruthy();
+});
+
+it("keeps an unsent question after leaving the reader and returning to the same document", async () => {
+  api(); localStorage.setItem("sourcelens-report-v2", "doc");
+  const first = renderApp(); const input = await screen.findByLabelText("Câu hỏi về báo cáo");
+  fireEvent.change(input, { target: { value: "Câu hỏi đang soạn" } }); first.unmount();
+  renderApp();
+  expect((await screen.findByLabelText("Câu hỏi về báo cáo")).value).toBe("Câu hỏi đang soạn");
+});
+
+it("keeps Ctrl+K inside the modal instead of sending focus to the sidebar behind it", async () => {
+  api(); localStorage.setItem("sourcelens-report-v2", "doc");
+  render(<ThemeProvider><ReaderApp user={{ id: "person", display_name: "An" }} /></ThemeProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Tùy chọn Bao-cao.pdf" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Đổi tên" }));
+  const dialog = await screen.findByRole("dialog");
+  const input = dialog.querySelector("input");
+  await waitFor(() => expect(document.activeElement).toBe(input));
+  expect(fireEvent.keyDown(input, { key: "k", ctrlKey: true })).toBe(false);
+  expect(fireEvent.keyDown(input, { key: "k", metaKey: true })).toBe(false);
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  expect(document.activeElement).toBe(input);
+});
+
+it("reuses numbers and overview when switching back to a recently opened report", async () => {
+  api({ documents: [ready, { ...ready, id: "doc-b", file_name: "Second.pdf" }] });
+  localStorage.setItem("sourcelens-report-v2", "doc"); renderApp();
+  await screen.findByText(/Báo cáo doanh thu quý 2/);
+  fireEvent.click(screen.getByRole("button", { name: "Second" }));
+  await waitFor(() => expect(requestMock.mock.calls.some(([path]) => path.includes("/documents/doc-b/evidences"))).toBe(true));
+  fireEvent.click(screen.getByRole("button", { name: "Bao-cao" }));
+  await screen.findByText(/Báo cáo doanh thu quý 2/);
+  expect(requestMock.mock.calls.filter(([path]) => path.endsWith("/documents/doc/evidences"))).toHaveLength(1);
+  expect(requestMock.mock.calls.filter(([path]) => path.endsWith("/documents/doc/brief"))).toHaveLength(1);
+});
+it("shows and recovers an evidence error in the real reader inspector", async () => {
+  api(); const base = requestMock.getMockImplementation(); let fail = true;
+  requestMock.mockImplementation((path, options) => path.endsWith("/evidences") && fail ? Promise.reject(new Error("Offline")) : base(path, options));
+  localStorage.setItem("sourcelens-report-v2", "doc"); renderApp();
+  fireEvent.click(await screen.findByRole("button", { name: "Số liệu" }));
+  const inspector = screen.getByRole("region", { name: "Số liệu" });
+  expect(within(inspector).getByRole("alert").textContent).toContain("Chưa tải được số liệu");
+  fail = false; fireEvent.click(within(inspector).getByRole("button", { name: "Thử tải số liệu" }));
+  await waitFor(() => expect(within(inspector).getAllByRole("button", { name: "Sửa" })).toHaveLength(3));
+  expect(within(inspector).queryByRole("alert")).toBeNull();
+});
+
+it("closes the inspector on a report change and only reopens it after a new action", async () => {
+  api({ documents: [ready, { ...ready, id: "doc-b", file_name: "Second.pdf" }] });
+  localStorage.setItem("sourcelens-report-v2", "doc"); renderApp();
+  fireEvent.click(await screen.findByRole("button", { name: "Số liệu" }));
+  expect(await screen.findByRole("region", { name: "Số liệu" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Second" }));
+  await waitFor(() => expect(requestMock.mock.calls.some(([path]) => path.includes("/documents/doc-b/evidences"))).toBe(true));
+  expect(screen.queryByRole("region", { name: "Số liệu" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Bao-cao" }));
+  await screen.findByText(/Báo cáo doanh thu quý 2/);
+  expect(screen.queryByRole("region", { name: "Số liệu" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Số liệu" }));
+  expect(await screen.findByRole("region", { name: "Số liệu" })).toBeTruthy();
 });

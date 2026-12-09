@@ -3,6 +3,7 @@ import { useReports } from "../reader/useReports.js";
 import { WorkspaceShell } from "./WorkspaceShell.jsx";
 
 const PAGES = {
+  trash: { title: "Thùng rác", heading: "Đăng nhập để khôi phục tài liệu", icon: "trash" },
   settings: { title: "Cài đặt", heading: "Cài đặt dành cho tài khoản", icon: "settings" },
 };
 

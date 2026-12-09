@@ -82,7 +82,7 @@ export function answerError(reply) {
 }
 
 /** True for an answer the reader stopped ("Dừng"): not an error. */
-export const wasStopped = (reply) => reply?.status === "failed" && /^Đã dừng/.test(String(reply.body ?? ""));
+export const wasStopped = (reply) => reply?.structured_answer?.error_code === "ANSWER_CANCELLED" || (reply?.status === "failed" && /^Đã dừng/.test(String(reply.body ?? "")));
 const FALLBACK_QUESTIONS = ["Báo cáo này nói về những chỉ tiêu nào?", "Doanh thu năm nay là bao nhiêu?", "Chỉ tiêu nào tăng mạnh nhất?"];
 
 /** Numbers shown the Vietnamese way: 42.290 and 28,99. */
@@ -432,7 +432,7 @@ function Headline({ headline, active, activeKey, onFocus, onPeek, onPick, busy, 
 const LATE_SECONDS = 45;
 
 function WorkingReply({ reply, onStop }) {
-  const since = Date.parse(reply.created_at ?? "") || null;
+  const since = Date.parse(reply.processing_started_at ?? reply.created_at ?? "") || null;
   const seconds = useElapsed(since);
   const [stopping, setStopping] = useState(false);
   return <div className="rd-waiting"><span className="rd-spinner" aria-hidden="true" /><div><b>Đang trả lời…</b>{since && seconds >= LATE_SECONDS && <small>Lâu hơn bình thường</small>}</div>
@@ -539,7 +539,6 @@ export function PendingCard({ item, onRetry, onDismiss, onStop }) {
   </article>;
 }
 
-const SECONDS_PER_PAGE = 12;
 // When this browser first saw a report being read: the server gives no start time.
 const readingSince = new Map();
 
@@ -557,22 +556,20 @@ function useReadingStart(report) {
 }
 
 /**
- * Progress of a new report. `uploading` is the moment before the server has
- * the file. A report waiting for a free worker says so, with no moving bar:
- * the bar starts when reading starts.
+ * Report processing phases come from the backend. Elapsed time is useful
+ * feedback, but is never converted into a fabricated completion percentage.
  */
 export function ReadingCard({ report, uploading = false }) {
   const queued = !uploading && report?.extraction_status === "queued";
   const since = useReadingStart(report);
   const seconds = useElapsed(uploading || queued ? null : since);
-  const estimate = Math.max(15, (report?.page_count ?? 3) * SECONDS_PER_PAGE);
-  const percent = Math.min(95, Math.round((seconds / estimate) * 100));
-  const late = seconds > estimate * 1.5;
+  const late = seconds >= 60;
   const title = uploading ? `Đang tải lên ${report.file_name}…` : queued ? "Đang chờ đọc…" : "Đang đọc báo cáo…";
   return <article className="rd-card rd-reading" aria-live="polite">
     <header><span className="rd-spinner large" aria-hidden="true" /><div><h3>{title}</h3></div></header>
-    {!uploading && !queued && <div className="rd-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label="Tiến độ"><span style={{ width: `${percent}%` }} /></div>}
-    {late && !uploading && !queued && <p className="rd-hint">Lâu hơn bình thường</p>}
+    {!uploading && <p className="rd-hint">{queued ? "Tài liệu đang chờ xử lý. Bạn vẫn có thể đọc file và soạn câu hỏi." : "Bạn vẫn có thể đọc tài liệu và soạn câu hỏi trong lúc chờ."}</p>}
+    {!uploading && !queued && <small className="rd-reading-elapsed" aria-live="off">Đã xử lý {seconds} giây · Chưa có ước tính thời gian hoàn tất</small>}
+    {late && !uploading && !queued && <p className="rd-hint">Tài liệu vẫn đang được xử lý. Bạn có thể chuyển sang tài liệu khác rồi quay lại.</p>}
   </article>;
 }
 
@@ -650,11 +647,13 @@ export function BriefCard({ brief, briefing, dismissed = new Set(), onDismiss, o
     </button>
     {!open && answer && <p className="rd-brief-teaser">{firstSentence(main)}</p>}
     {open && <>
-      {brief?.status === "loading" && <div className="rd-brief-loading" aria-live="polite"><span className="rd-spinner" aria-hidden="true" /><div><b>Đang tóm tắt…</b></div></div>}
+      {brief?.status === "loading" && <div className="rd-brief-loading" aria-live="polite"><span className="rd-spinner" aria-hidden="true" /><div><b>Đang tải tóm tắt…</b></div></div>}
+      {brief?.refreshing && <p className="rd-hint" role="status">Đang cập nhật tóm tắt…</p>}
+      {brief?.refreshError && <div className="rd-brief-error" role="alert"><p>Chưa cập nhật được tóm tắt. Bản đã mở vẫn được giữ.</p><button type="button" className="rd-button" onClick={onRetry}>Thử tải tóm tắt</button></div>}
       {brief?.status === "loading" && <div className="rd-skeleton-lines" aria-hidden="true"><i /><i /><i /></div>}
       {brief?.status === "idle" && <div className="rd-brief-error"><p>Chưa tạo tóm tắt. Bạn có thể hỏi tài liệu ngay hoặc tạo tóm tắt khi cần.</p><button type="button" className="rd-button" onClick={onRetry}>Tạo tóm tắt</button></div>}
       {brief?.status === "unavailable" && <p className="rd-error-text">Tóm tắt AI hiện không khả dụng. Bạn vẫn có thể hỏi tài liệu.</p>}
-      {brief?.status === "error" && <div className="rd-brief-error"><p className="rd-error-text">{briefError(brief.error)}</p><button type="button" className="rd-button" onClick={onRetry}>Thử lại</button></div>}
+      {brief?.status === "error" && <div className="rd-brief-error" role="alert"><p className="rd-error-text">{brief.error?.operation === "read" ? "Chưa tải được tóm tắt. Kiểm tra kết nối và thử lại." : briefError(brief.error)}</p><button type="button" className="rd-button" onClick={onRetry}>{brief.error?.operation === "read" ? "Thử tải tóm tắt" : "Thử lại"}</button></div>}
       {answer && <>
         <AnswerSentence text={main} answer={answer} activeKey={activeKey} onFocus={onFocus} />
         {caution.length > 0 && <div className="rd-caution"><strong>Cần chú ý</strong>{caution.map((line, index) => <p key={index}><Line text={line} answer={answer} activeKey={activeKey} onFocus={onFocus} /></p>)}</div>}

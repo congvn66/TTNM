@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 
 vi.mock("../features/reader/ReaderApp.jsx", () => ({ default: () => <div data-testid="workspace-scene">workspace</div> }));
 vi.mock("../features/workspace/SettingsScreen.jsx", () => ({ default: ({ section, onNavigate }) => <div data-testid="settings-scene"><span>{section}</span><button onClick={() => onNavigate("/")}>workspace</button></div> }));
+vi.mock("../features/workspace/TrashScreen.jsx", () => ({ default: () => <div data-testid="trash-scene">Thùng rác</div> }));
 vi.mock("../features/workspace/AccountOnly.jsx", () => ({ default: ({ page, openSignIn }) => <div data-testid="account-only">{page}<button onClick={() => openSignIn("register")}>Đăng ký</button></div> }));
 
 import AppRouter from "./AppRouter.jsx";
@@ -13,11 +14,11 @@ const ACCOUNT = { id: "u", email: "a@b.vn", display_name: "A", is_guest: false }
 describe("AppRouter scene transitions", () => {
   afterEach(() => { cleanup(); window.history.pushState({}, "", "/"); });
 
-  it("renders a deep-linked preferences scene and returns to the reader at /", () => {
+  it("renders a deep-linked preferences scene and returns to the reader at /", async () => {
     window.scrollTo = vi.fn();
     window.history.pushState({}, "", "/app/settings/preferences");
     render(<AppRouter user={ACCOUNT} />);
-    expect(screen.getByTestId("settings-scene")).toBeTruthy();
+    expect(await screen.findByTestId("settings-scene")).toBeTruthy();
     expect(screen.getByText("preferences")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "workspace" }));
     expect(screen.getByTestId("workspace-scene")).toBeTruthy();
@@ -60,4 +61,14 @@ describe("AppRouter without an account", () => {
     await waitFor(() => expect(window.location.pathname).toBe("/"));
     expect(screen.queryByTestId("account-only")).toBeNull();
   });
+});
+
+it("opens a signed-in trash deep link and protects it for guests", async () => {
+  window.history.pushState({}, "", "/app/trash");
+  const view = render(<AppRouter user={ACCOUNT} />);
+  expect(await screen.findByTestId("trash-scene")).toBeTruthy();
+  view.rerender(<AppRouter user={{ id: "guest", is_guest: true }} />);
+  expect(screen.getByTestId("account-only").textContent).toContain("trash");
+  expect(screen.queryByTestId("trash-scene")).toBeNull();
+  cleanup(); window.history.pushState({}, "", "/");
 });

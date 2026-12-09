@@ -164,7 +164,7 @@ export async function uploadPdf({ file, createPath, legacyPath, target, signal, 
   }
   const form = new FormData();
   form.append("file", file);
-  return request(legacyPath, { method: "POST", body: form, signal });
+  return request(legacyPath, { method: "POST", body: form, signal, timeoutMs: 180_000 });
 }
 
 export function clearDirectUploadCapability() {

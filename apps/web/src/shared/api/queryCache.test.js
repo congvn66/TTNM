@@ -32,3 +32,26 @@ describe("account scoped query cache", () => {
     await expect(queryCache(["a", "projects"], fetcher)).resolves.toEqual([1]);
   });
 });
+
+it("does not restart an old account loader after the cache is cleared", async () => {
+  const done = [];
+  const fetcher = vi.fn(() => new Promise((resolve) => done.push(resolve)));
+  const pending = queryCache(["old-account", "private"], fetcher).catch((error) => error);
+  await Promise.resolve(); clearQueryCache();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(await pending).toMatchObject({ name: "AbortError" });
+  for (const resolve of done) resolve("old-data");
+  expect(queryCacheSize()).toBe(0);
+});
+it("replaces a forced read with the new loader, without replaying the cancelled loader", async () => {
+  let oldFinish;
+  const oldLoader = vi.fn(() => new Promise((resolve) => { oldFinish = resolve; }));
+  const freshLoader = vi.fn(async () => "fresh");
+  const old = queryCache(["same", "scope"], oldLoader).catch((error) => error);
+  await Promise.resolve();
+  expect(await queryCache(["same", "scope"], freshLoader, { force: true })).toBe("fresh");
+  expect(await old).toMatchObject({ name: "AbortError" });
+  oldFinish("obsolete");
+  expect(oldLoader).toHaveBeenCalledTimes(1); expect(freshLoader).toHaveBeenCalledTimes(1);
+});

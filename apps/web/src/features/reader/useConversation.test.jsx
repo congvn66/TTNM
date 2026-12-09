@@ -15,11 +15,12 @@ const working = (id) => ({ id, role: "assistant", document_id: "doc", status: "p
 function server({ messages = [], post, getDelay = null } = {}) {
   const state = { messages, posts: [], cancels: [], gets: 0 };
   requestMock.mockImplementation(async (path, options = {}) => {
-    if (path === "/api/v1/sessions/s") {
+    if (path.startsWith("/api/v1/sessions/s/messages?")) {
       state.gets += 1;
       if (getDelay) await getDelay();
       if (state.down) throw new Error("Không kết nối được. Thử lại.");
-      return { session: { messages: state.messages } };
+      return { messages: state.messages.map((message, index) => ({ ...message, sequence_no: message.sequence_no ?? index + 1 })), has_more: false, next_before_sequence: null,
+        latest_sequence: state.messages.length, direction: new URL(path, "http://localhost").searchParams.has("after_sequence") ? "newer" : "recent", conversation_revision: JSON.stringify(state.messages) };
     }
     if (path === "/api/v1/sessions/s/messages") { state.posts.push(options.headers["Idempotency-Key"]); return post(state, JSON.parse(options.body)); }
     if (path === "/api/v1/jobs") return { jobs: state.jobs ?? [] };
@@ -138,4 +139,79 @@ it("turns a question the server took but never listed into a failed card", async
   await act(async () => { await result.current.reload(); });
   await waitFor(() => expect(result.current.pending[0].status).toBe("failed"));
   expect(friendlyError(result.current.pending[0].errorObject)).toBe("Câu hỏi chưa được lưu. Thử lại.");
+});
+
+
+it("keeps loaded messages when refresh fails and recovers without resetting the conversation", async () => {
+  const state = server({ messages: [user("q", "Đã lưu")] });
+  const hook = renderHook(() => useConversation(report, "person"));
+  await waitFor(() => expect(hook.result.current.loadedId).toBe("doc"));
+  state.down = true;
+  await act(async () => { await hook.result.current.reload().catch(() => {}); });
+  expect(hook.result.current.error).toBeTruthy();
+  expect(hook.result.current.notes[0].question.body).toBe("Đã lưu");
+  state.down = false;
+  await act(async () => hook.result.current.reload());
+  expect(hook.result.current.error).toBe("");
+  expect(hook.result.current.notes).toHaveLength(1);
+});
+
+it("loads an older page without resetting the forward cursor or duplicating a pair", async () => {
+  let olderFails = true;
+  const question = (id, sequence) => ({ ...user(id, id), sequence_no: sequence });
+  requestMock.mockImplementation(async (path) => {
+    const params = new URL(path, "http://localhost").searchParams;
+    if (params.has("before_sequence")) {
+      if (olderFails) throw new Error("offline");
+      return { messages: [question("q1", 1)], direction: "older", has_more: false, latest_sequence: 1, conversation_revision: "r" };
+    }
+    return { messages: [question("q2", 3)], direction: params.has("after_sequence") ? "newer" : "recent", has_more: !params.has("after_sequence"), next_before_sequence: 3, latest_sequence: 3, conversation_revision: "r" };
+  });
+  const hook = renderHook(() => useConversation(report, "person"));
+  await waitFor(() => expect(hook.result.current.hasMore).toBe(true));
+  await act(async () => hook.result.current.loadOlder());
+  expect(hook.result.current.olderError).toBe("offline");
+  expect(hook.result.current.notes.map((n) => n.id)).toEqual(["q2"]);
+  olderFails = false;
+  await act(async () => hook.result.current.loadOlder());
+  expect(hook.result.current.olderError).toBe("");
+  expect(hook.result.current.hasMore).toBe(false);
+  expect(hook.result.current.notes.map((n) => n.id)).toEqual(["q1", "q2"]);
+  await act(async () => hook.result.current.reload());
+  expect(requestMock.mock.calls.some(([url]) => url.includes("after_sequence=3"))).toBe(true);
+  expect(hook.result.current.notes.map((n) => n.id)).toEqual(["q1", "q2"]);
+});
+
+it("ignores a late history response after switching accounts", async () => {
+  let release;
+  const slow = new Promise((resolve) => { release = resolve; });
+  requestMock.mockReturnValueOnce(slow).mockResolvedValue({ messages: [user("b", "B only")], latest_sequence: 1, has_more: false });
+  const hook = renderHook(({ account }) => useConversation(report, account), { initialProps: { account: "a" } });
+  hook.rerender({ account: "b" });
+  expect(hook.result.current.notes).toEqual([]);
+  await waitFor(() => expect(hook.result.current.notes[0]?.question.body).toBe("B only"));
+  await act(async () => release({ messages: [user("a", "private A")], latest_sequence: 1, has_more: false }));
+  expect(hook.result.current.notes.map((n) => n.question.body)).toEqual(["B only"]);
+});
+
+it("stops using the job id attached to its reply instead of fetching all jobs", async () => {
+  const state = server({ messages: [user("q", "Dừng"), { ...working("a"), job_id: "owned-job", reply_to_message_id: "q" }] });
+  const hook = renderHook(() => useConversation(report));
+  await waitFor(() => expect(hook.result.current.notes[0]?.reply?.job_id).toBe("owned-job"));
+  await act(async () => hook.result.current.stopReply(hook.result.current.notes[0].reply));
+  expect(state.cancels).toEqual(["/api/v1/jobs/owned-job/cancel"]);
+  expect(requestMock.mock.calls.some(([url]) => url === "/api/v1/jobs")).toBe(false);
+});
+
+it("keeps a cold conversation loading while a forced replacement read is still pending", async () => {
+  const waiting = [];
+  server({ getDelay: () => new Promise((resolve) => waiting.push(resolve)) });
+  const { result } = renderHook(() => useConversation(report, "person"));
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  let refresh;
+  act(() => { refresh = result.current.reload().catch((error) => error); });
+  await waitFor(() => expect(waiting).toHaveLength(2));
+  expect(result.current.loading).toBe(true); expect(result.current.error).toBe("");
+  await act(async () => { waiting[1](); await refresh; waiting[0](); });
+  expect(result.current.loading).toBe(false); expect(result.current.error).toBe("");
 });

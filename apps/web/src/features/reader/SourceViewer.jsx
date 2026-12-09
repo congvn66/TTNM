@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { PdfStage } from "./PdfStage.jsx";
+import { useNativeCitation } from "./useNativeCitation.js";
 import { Icon } from "./Icon.jsx";
+import { restoreScrollPosition, scrollPosition, useViewerPosition } from "./useViewerPosition.js";
+import { scrollBehavior } from "./format.js";
 import { queryCache, queryClient } from "../../shared/api/queryCache.js";
 
 const FORMAT_LABEL = { pdf: "PDF", markdown: "Markdown", docx: "Word", xlsx: "Excel" };
@@ -10,6 +13,8 @@ const SOURCE_PAGE_LIMIT = 40;
 const SOURCE_PAGE_CACHE_MAX = 12;
 const SOURCE_PAGE_CACHE_TTL_MS = 3 * 60 * 1000;
 const SOURCE_PAGE_CACHE = new Map();
+const accessLostError = (error) => [401, 403, 410].includes(error?.status)
+  || (error?.status === 404 && error?.code !== "XLSX_SHEET_NOT_FOUND");
 let sourceEpoch = 0;
 
 // Render a small, safe subset of Markdown as React nodes, keeping the source text unchanged.
@@ -70,7 +75,8 @@ function clearCachedDocumentPages(sessionId, documentId) {
   for (const key of SOURCE_PAGE_CACHE.keys()) if (key.startsWith(prefix)) SOURCE_PAGE_CACHE.delete(key);
 }
 
-async function fetchSourcePage(base, scope, offset, limit, signal) {
+async function fetchSourcePage(base, scope, offset, limit, signal, force = false) {
+  if (force) SOURCE_PAGE_CACHE.delete(`${scope}:${offset}:${limit}`);
   const cached = getCachedSourcePage(scope, offset, limit);
   if (cached) return cached;
   const epoch = sourceEpoch;
@@ -155,16 +161,18 @@ function columnName(value) {
 }
 
 function cellPosition(address) {
-  const match = String(address ?? "").replaceAll("$", "").match(/^([A-Z]+)(\d+)$/i);
-  return match ? { col: columnNumber(match[1]), row: Number(match[2]) } : null;
+  const match = String(address ?? "").match(/^\$?([A-Z]{1,3})\$?([1-9]\d{0,6})$/i);
+  if (!match) return null;
+  const point = { col: columnNumber(match[1]), row: Number(match[2]) };
+  return point.col <= 16_384 && point.row <= 1_048_576 ? point : null;
 }
 
 function rangeAround(address) {
   const point = cellPosition(address);
   if (!point) return "A1:P32";
-  const startCol = Math.max(1, point.col - 3);
+  const startCol = Math.min(16_384 - 7, Math.max(1, point.col - 3));
   const endCol = startCol + 7;
-  const startRow = Math.max(1, point.row - 4);
+  const startRow = Math.min(1_048_576 - 11, Math.max(1, point.row - 4));
   return `${columnName(startCol)}${startRow}:${columnName(endCol)}${Math.min(1_048_576, startRow + 11)}`;
 }
 
@@ -191,7 +199,7 @@ function renderNativeTable(block, activeId, choose) {
         const header = Boolean(origin.is_header);
         for (let mergedCol = col; mergedCol < col + colSpan; mergedCol += 1) coveredUntil.set(mergedCol, Math.max(coveredUntil.get(mergedCol) ?? 0, rowNo + rowSpan - 1));
         const Cell = header ? "th" : "td";
-        cells.push(<Cell key={region.id} scope={header ? "col" : undefined} rowSpan={rowSpan} colSpan={colSpan} data-source-region={region.id} className={activeId === region.id ? "focused" : ""}>
+        cells.push(<Cell key={region.id} scope={header ? "col" : undefined} rowSpan={rowSpan} colSpan={colSpan} data-source-region={region.id} data-source-offset={region._source_offset} className={activeId === region.id ? "focused" : ""}>
           <button type="button" onClick={() => choose(region)} aria-label={`${locationLabel(region)}: ${region.text || "ô trống"}`}>{region.text ? <SourceInline text={region.text} /> : <span className="rd-native-empty-cell">—</span>}</button>
         </Cell>);
         col += colSpan - 1;
@@ -204,7 +212,7 @@ function renderNativeTable(block, activeId, choose) {
 function mergeBounds(ref) {
   const [first, last = first] = String(ref ?? "").split(":");
   const a = cellPosition(first), b = cellPosition(last);
-  return a && b ? { first, row: a.row, col: a.col, rowSpan: b.row - a.row + 1, colSpan: b.col - a.col + 1 } : null;
+  return a && b && a.row <= b.row && a.col <= b.col ? { first: `${columnName(a.col)}${a.row}`, row: a.row, col: a.col, rowSpan: b.row - a.row + 1, colSpan: b.col - a.col + 1 } : null;
 }
 
 function SourceToolbar({ report, title, subtitle, children }) {
@@ -217,30 +225,46 @@ function SourceToolbar({ report, title, subtitle, children }) {
   </header>;
 }
 
-function NativeTextViewer({ report, source, focus, onFocus, onClearFocus, loading, error, retry, onMore, moreLoading }) {
+function NativeTextViewer({ report, memory, initialView, source, focus, onFocus, onClearFocus, loading, error, retry, onMore, moreLoading, moreError, accessLost, citation }) {
   const scrollRef = useRef(null);
   const blocks = useMemo(() => nativeBlocks(source?.source_regions), [source?.source_regions]);
-  const [focusedRegion, setFocusedRegion] = useState(null);
-  const base = API_PATH(report);
-
-  useEffect(() => {
-    const regionId = focus?.source_region_id;
-    if (!regionId) { setFocusedRegion(null); return; }
-    const visible = source?.source_regions?.find((item) => item.id === regionId);
-    if (visible) { setFocusedRegion(visible); return; }
-    let active = true;
-    request(`${base}/source-regions/${encodeURIComponent(regionId)}`)
-      .then((region) => { if (active) setFocusedRegion(region); })
-      .catch(() => { if (active) setFocusedRegion(null); });
-    return () => { active = false; };
-  }, [focus?.source_region_id, source?.source_regions, base]);
+  const anchorNodes = useRef([]);
+  useLayoutEffect(() => { anchorNodes.current = [...(scrollRef.current?.querySelectorAll("[data-source-region]") ?? [])]; }, [blocks]);
+  const [positionNote, setPositionNote] = useState("");
+  const focusedRegion = citation?.region;
+  const viewPosition = useViewerPosition({ memory, kind: "nativeText", initial: initialView, scrollRef,
+    ready: Boolean(source), priority: Boolean(focus?.source_region_id),
+    capture: (node) => {
+      const top = node.getBoundingClientRect().top;
+      const nodes = anchorNodes.current;
+      let low = 0, high = nodes.length - 1, index = 0;
+      while (low <= high) {
+        const middle = Math.floor((low + high) / 2);
+        if (nodes[middle].getBoundingClientRect().top <= top) { index = middle; low = middle + 1; }
+        else high = middle - 1;
+      }
+      if (nodes[index]?.getBoundingClientRect().bottom <= top && index + 1 < nodes.length) index += 1;
+      const item = nodes[index];
+      return item ? { representation: sourceCacheScope(report), anchorId: item.dataset.sourceRegion,
+        sourceOffset: Number(item.dataset.sourceOffset), offset: item.getBoundingClientRect().top - top } : null;
+    },
+    restore: (node, value) => {
+      const item = node.querySelector(`[data-source-region="${CSS.escape(value.anchorId)}"]`);
+      if (item) node.scrollTop += item.getBoundingClientRect().top - node.getBoundingClientRect().top - (value.offset || 0);
+      else { node.scrollTop = 0; setPositionNote("Đang hiển thị phần đầu tài liệu. Vị trí đọc trước đó không còn sẵn sàng."); }
+    },
+  });
 
   useEffect(() => {
     const id = focus?.source_region_id;
-    if (!id) return;
-    const frame = window.requestAnimationFrame(() => scrollRef.current?.querySelector(`[data-source-region="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" }));
+    if (!id || !["ready", "excerpt"].includes(citation?.status)) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = scrollRef.current?.querySelector(`[data-source-region="${CSS.escape(id)}"]`)
+        ?? scrollRef.current?.querySelector(`[data-citation-preview="${CSS.escape(id)}"]`);
+      target?.scrollIntoView({ block: "center", behavior: scrollBehavior() });
+    });
     return () => window.cancelAnimationFrame(frame);
-  }, [focus?.nonce, focus?.source_region_id, focusedRegion, blocks]);
+  }, [focus?.nonce, focus?.source_region_id, citation?.status, focusedRegion, blocks]);
 
   const choose = (region) => onFocus({
     source_region_id: region.id,
@@ -254,60 +278,95 @@ function NativeTextViewer({ report, source, focus, onFocus, onClearFocus, loadin
   return <div className="rd-native rd-native-text">
     <SourceToolbar report={report} subtitle={`${FORMAT_LABEL[report.source_format] ?? "Tài liệu"} · Nội dung tài liệu`}>
       {focus?.source_region_id && <button className="rd-button" type="button" onClick={onClearFocus}>Bỏ chọn căn cứ</button>}
-      <button className="rd-button" type="button" onClick={retry} disabled={loading}><Icon name="refresh" size={16} /> Làm mới</button>
+      <button className="rd-button" type="button" onClick={() => { viewPosition.remember(); retry(); }} disabled={loading}><Icon name="refresh" size={16} /> Làm mới</button>
     </SourceToolbar>
-    <div className="rd-native-scroll" ref={scrollRef}>
+    {loading && source && <p className="rd-native-refresh" role="status"><span className="rd-spinner" aria-hidden="true" />Đang cập nhật nội dung…</p>}
+    {error && source && <div className="rd-native-refresh error" role="alert"><span>Chưa cập nhật được nội dung. Bạn vẫn có thể đọc phần đã mở.</span><button className="rd-button" type="button" onClick={retry}>Thử lại</button></div>}
+    {citation?.status === "loading" && <p className="rd-native-refresh" role="status"><span className="rd-spinner" aria-hidden="true" />Đang mở vị trí được trích dẫn…</p>}
+    {["error", "excerpt"].includes(citation?.status) && <div className="rd-native-refresh error" role={citation.status === "error" ? "alert" : "status"}>
+      <span>{citation.status === "excerpt" ? "Đã xác minh đoạn trích, nhưng chưa mở được vị trí trong tài liệu. Đoạn trích được hiển thị bên dưới." : "Chưa mở được vị trí trích dẫn. Bạn vẫn có thể đọc phần tài liệu đã mở."}</span>
+      <button type="button" className="rd-button" onClick={() => { scrollRef.current?.focus({ preventScroll: true }); citation.retry(); }}>Thử mở vị trí</button>
+    </div>}
+    <div className="rd-native-scroll" role="region" aria-label="Nội dung tài liệu" tabIndex={0} ref={scrollRef} onScroll={viewPosition.onScroll}>
+      {positionNote && <p className="rd-history-position" role="status">{positionNote}</p>}
       {loading && !source && <div className="rd-native-state"><span className="rd-spinner" /> Đang mở tài liệu…</div>}
-      {error && <div className="rd-native-state error" role="alert"><b>Không mở được tài liệu</b><span>{error}</span><button className="rd-button" onClick={retry}>Thử lại</button></div>}
-      {!loading && !error && source && <article className={`rd-native-paper ${report.source_format}`}>
+      {error && !source && <div className="rd-native-state error" role="alert"><b>Chưa mở được tài liệu</b><span>{accessLost ? "Tài liệu không còn truy cập được. Chọn tài liệu khác hoặc thử mở lại." : "Kiểm tra kết nối và thử mở lại nội dung."}</span><button type="button" className="rd-button" onClick={retry}>Thử lại</button></div>}
+      {source && <article className={`rd-native-paper ${report.source_format}`}>
         <div className="rd-native-paper-head"><span>{FORMAT_LABEL[report.source_format]}</span><h1>{report.file_name}</h1></div>
-        {focusedRegion && !source.source_regions?.some((item) => item.id === focusedRegion.id) && <section className="rd-native-citation-focus" aria-live="polite">
-          <small>CĂN CỨ ĐƯỢC TRÍCH · {locationLabel(focusedRegion)}</small><p>{focusedRegion.text}</p>
+        {focusedRegion && !source.source_regions?.some((item) => item.id === focusedRegion.id) && <section className="rd-native-citation-focus" data-citation-preview={focusedRegion.id} aria-label="Đoạn trích đã xác minh">
+          <small>CĂN CỨ ĐƯỢC TRÍCH · {locationLabel(focusedRegion)}</small><p>{focusedRegion.text ?? focusedRegion.value ?? "Nguồn không có nội dung văn bản."}</p>
         </section>}
         {blocks.map((block) => block.type === "gap" ? <div className="rd-native-gap" key={block.key} role="note">Đã lược qua {block.count} đoạn nguồn chưa tải. Dùng “Tải thêm nội dung” để tiếp tục đọc theo thứ tự.</div>
           : block.type === "table" ? <section className="rd-native-table-wrap" key={block.key}>
           <h2>{block.title}</h2>{renderNativeTable(block, focus?.source_region_id, choose)}
-        </section> : <section key={block.key} data-source-region={block.region.id} className={`rd-native-region kind-${block.region.kind}${focus?.source_region_id === block.region.id ? " focused" : ""}`}>
+        </section> : <section key={block.key} data-source-region={block.region.id} data-source-offset={block.region._source_offset} className={`rd-native-region kind-${block.region.kind}${focus?.source_region_id === block.region.id ? " focused" : ""}`}>
         {block.region.kind === "heading" ? <h2><button type="button" className="rd-native-heading" onClick={() => choose(block.region)}>{block.region.text}</button></h2>
             : <button type="button" className="rd-native-region-content" onClick={() => choose(block.region)}><small>{locationLabel(block.region)}</small><span>{block.region.kind === "code" ? block.region.text : <SourceInline text={block.region.text} />}</span></button>}
         </section>)}
         {blocks.length === 0 && <p className="rd-native-empty">Tài liệu chưa có nội dung văn bản có thể hiển thị.</p>}
-        {source.next_offset != null && <div className="rd-native-more"><button className="rd-button" type="button" onClick={onMore} disabled={moreLoading}>{moreLoading ? "Đang tải…" : "Tải thêm nội dung"}</button></div>}
+        {source.next_offset != null && <div className="rd-native-more">
+          {moreError && <p role="alert">Chưa tải được nội dung tiếp theo. Phần đã mở vẫn được giữ.</p>}
+          <button className="rd-button" type="button" onClick={onMore} disabled={moreLoading || loading}>{moreLoading ? "Đang tải…" : moreError ? "Thử tải tiếp" : "Tải thêm nội dung"}</button>
+        </div>}
       </article>}
     </div>
   </div>;
 }
 
-function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingSource, sourceError, retrySource }) {
+function WorkbookViewer({ report, memory, source, focus, onFocus, onClearFocus, loadingSource, sourceError, retrySource, accessLost, onAccessLost }) {
   const base = API_PATH(report);
   const sheets = source?.manifest?.sheets ?? [];
-  const [sheet, setSheet] = useState("");
-  const [range, setRange] = useState("A1:P32");
-  const [rangeInput, setRangeInput] = useState("A1:P32");
+  const initialView = useMemo(() => {
+    const value = memory?.read().workbook;
+    return value?.representation === sourceCacheScope(report) && typeof value.sheet === "string" && /^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/.test(value.range)
+      ? value : null;
+  }, [memory]);
+  const scrollRef = useRef(null);
+  const [positionNote, setPositionNote] = useState("");
+  const [sheet, setSheet] = useState(initialView?.sheet ?? "");
+  const [range, setRange] = useState(initialView?.range ?? "A1:P32");
+  const [rangeInput, setRangeInput] = useState(initialView?.range ?? "A1:P32");
   const [windowData, setWindowData] = useState(null);
   const [loadingRange, setLoadingRange] = useState(false);
   const [rangeError, setRangeError] = useState("");
-  const [activeCell, setActiveCell] = useState("");
+  const [citationIssue, setCitationIssue] = useState("");
+  const lastRangeRequest = useRef(null);
+  const [activeCell, setActiveCell] = useState(initialView?.activeCell ?? "");
+  const scrollToActive = useRef(false);
   const requestSeq = useRef(0);
   const rangeController = useRef(null);
   const pendingFocusRange = useRef(null);
   const visibleSheets = sheets.filter((item) => item.state === "visible");
   const focusedHiddenSheet = sheets.find((item) => item.name === sheet && item.state !== "visible");
+  const viewPosition = useViewerPosition({ memory, kind: "workbook", initial: initialView, scrollRef,
+    ready: Boolean(source && windowData && windowData.sheet_name === sheet && windowData.cell_range === range),
+    priority: Boolean(focus?.source_region_id || positionNote),
+    capture: (node) => ({ representation: sourceCacheScope(report), sheet, range, activeCell, ...scrollPosition(node) }),
+    restore: restoreScrollPosition,
+  });
 
   useEffect(() => {
     const first = sheets.find((item) => item.state === "visible");
-    if (first && !sheets.some((item) => item.name === sheet)) setSheet(first.name);
-  }, [sheets, sheet]);
+    const citedSheet = (focus?.origins ?? []).find((item) => item.type === "xlsx_cell" || item.type === "xlsx_range")?.sheet_name;
+    if (first && (!sheets.some((item) => item.name === sheet) || (focusedHiddenSheet && citedSheet !== sheet))) {
+      if (sheet) {
+        setRange("A1:P32"); setRangeInput("A1:P32"); setActiveCell("");
+        setPositionNote("Trang tính trước đó không còn hiển thị. Đã mở trang tính đầu tiên.");
+      }
+      setSheet(first.name);
+    }
+  }, [sheets, sheet, focus?.source_region_id]);
 
   useEffect(() => {
     if (source) return;
-    setWindowData(null);
+    requestSeq.current += 1; rangeController.current?.abort(); pendingFocusRange.current = null;
+    setLoadingRange(false); setCitationIssue(""); setWindowData(null);
     setRangeError("");
-    setActiveCell("");
   }, [source]);
 
-  const loadRange = useCallback(async (sheetName = sheet, cellRange = range) => {
+  const loadRange = useCallback(async (sheetName = sheet, cellRange = range, force = false) => {
     if (!sheetName) return;
+    lastRangeRequest.current = { sheet: sheetName, range: cellRange };
     rangeController.current?.abort();
     const controller = new AbortController();
     rangeController.current = controller;
@@ -317,13 +376,17 @@ function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingS
       const query = new URLSearchParams({ cell_range: cellRange });
       const result = await queryCache(["source-range", sourceCacheScope(report), sheetName, cellRange],
         (signal) => request(`${base}/sheets/${encodeURIComponent(sheetName)}/range?${query}`, { signal }),
-        { staleTime: 60_000, gcTime: 180_000 });
+        { staleTime: 60_000, gcTime: 180_000, force });
       if (controller.signal.aborted) return;
+      if (result?.sheet_name !== sheetName) throw new Error("Vùng ô nhận được không thuộc trang tính đã chọn. Hãy thử mở lại.");
       if (seq === requestSeq.current) { setWindowData(result); setRange(cellRange); setRangeInput(cellRange); }
     } catch (reason) {
-      if (!controller.signal.aborted && seq === requestSeq.current) setRangeError(reason.message || "Không đọc được vùng ô này.");
+      if (reason?.name !== "AbortError" && !controller.signal.aborted && seq === requestSeq.current) {
+        if (accessLostError(reason)) { setWindowData(null); setActiveCell(""); onAccessLost(reason); }
+        else setRangeError(reason.message || "Không đọc được vùng ô này.");
+      }
     } finally { if (seq === requestSeq.current) setLoadingRange(false); }
-  }, [base, sheet, range]);
+  }, [base, sheet, range, onAccessLost]);
 
   useEffect(() => () => {
     requestSeq.current += 1;
@@ -332,28 +395,57 @@ function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingS
 
   useEffect(() => {
     if (!sheet || !source) return;
+    const citedSheet = (focus?.origins ?? []).find((item) => item.type === "xlsx_cell" || item.type === "xlsx_range")?.sheet_name;
+    if (!sheets.some((item) => item.name === sheet && (item.state === "visible" || citedSheet === sheet))) return;
     const targetRange = pendingFocusRange.current;
     pendingFocusRange.current = null;
     loadRange(sheet, targetRange ?? range);
-  }, [sheet, Boolean(source)]);
+  }, [sheet, source]);
 
   useEffect(() => {
+    if (!source) return;
     const origin = (focus?.origins ?? []).find((item) => item.type === "xlsx_cell" || item.type === "xlsx_range");
-    if (!origin?.sheet_name) return;
+    setCitationIssue("");
+    if (!origin) return;
+    const version = report.version_id ?? report.document_version_id;
     const address = origin.cell ?? origin.range?.split(":")[0];
+    const point = cellPosition(address);
+    const invalid = focus?.document_version_id && version && focus.document_version_id !== version
+      ? "Trích dẫn thuộc phiên bản tài liệu khác. Mở câu trả lời tương ứng với tài liệu hiện tại."
+      : !sheets.some((item) => item.name === origin.sheet_name)
+        ? "Trang tính được trích dẫn không còn trong tài liệu. Bạn vẫn có thể xem trang tính đang mở."
+        : !point ? "Địa chỉ ô được trích dẫn không hợp lệ. Hãy chọn căn cứ khác trong câu trả lời." : "";
+    if (invalid) {
+      pendingFocusRange.current = null; scrollToActive.current = false; setActiveCell(""); setCitationIssue(invalid);
+      return;
+    }
+    if (origin.sheet_name !== sheet) { requestSeq.current += 1; rangeController.current?.abort(); }
     setSheet(origin.sheet_name);
-    setActiveCell(address ?? "");
-    const targetRange = rangeAround(address);
+    scrollToActive.current = true;
+    const normalized = `${columnName(point.col)}${point.row}`;
+    setActiveCell(normalized);
+    const targetRange = rangeAround(normalized);
     if (origin.sheet_name !== sheet) pendingFocusRange.current = targetRange;
-    else if (!cellContains(range, address)) loadRange(origin.sheet_name, targetRange);
-  }, [focus?.nonce, focus?.source_region_id]);
+    else if (!cellContains(range, normalized)) loadRange(origin.sheet_name, targetRange);
+  }, [focus?.nonce, focus?.source_region_id, source]);
 
-  useEffect(() => {
-    if (activeCell && !loadingRange) window.requestAnimationFrame(() => document.querySelector(`[data-xlsx-cell="${CSS.escape(activeCell)}"]`)?.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" }));
-  }, [activeCell, windowData, loadingRange]);
-
-  const cells = windowData?.cells ?? [];
-  const gridColumns = windowData?.range
+  const chooseSheet = (name, keyboard = false) => {
+    if (sheet !== name) {
+      requestSeq.current += 1; rangeController.current?.abort();
+      setWindowData(null);
+    }
+    pendingFocusRange.current = null; setCitationIssue(""); setPositionNote("");
+    setSheet(name); scrollToActive.current = false; setActiveCell(""); onClearFocus();
+    if (keyboard) window.requestAnimationFrame(() => scrollRef.current?.closest(".rd-native")?.querySelector(`[data-sheet-tab="${CSS.escape(name)}"]`)?.focus());
+  };
+  const sheetKey = (event, index) => {
+    const last = visibleSheets.length - 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? last : event.key === "ArrowRight" ? (index + 1) % visibleSheets.length : event.key === "ArrowLeft" ? (index + last) % visibleSheets.length : null;
+    if (next === null) return;
+    event.preventDefault(); chooseSheet(visibleSheets[next].name, true);
+  };
+  const cells = source && windowData?.sheet_name === sheet ? windowData.cells ?? [] : [];
+  const gridColumns = source && windowData?.range
     ? Array.from({ length: windowData.range.column_end - windowData.range.column_start + 1 }, (_, index) => windowData.range.column_start + index)
     : [];
   const rows = useMemo(() => {
@@ -369,22 +461,46 @@ function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingS
   const mergeMap = useMemo(() => {
     const starts = new Map();
     const covered = new Set();
+    const windowBounds = mergeBounds(windowData?.cell_range ?? range);
+    if (!windowBounds) return { starts, covered };
     for (const ref of windowData?.merged_ranges ?? []) {
       const bounds = mergeBounds(ref);
       if (!bounds) continue;
-      if (cellContains(range, bounds.first)) starts.set(bounds.first, bounds);
-      for (let row = bounds.row; row < bounds.row + bounds.rowSpan; row += 1) {
-        for (let col = bounds.col; col < bounds.col + bounds.colSpan; col += 1) {
+      // Work only over the visible window, even if a merge spans a million rows.
+      const rowStart = Math.max(bounds.row, windowBounds.row);
+      const rowEnd = Math.min(bounds.row + bounds.rowSpan, windowBounds.row + windowBounds.rowSpan);
+      const colStart = Math.max(bounds.col, windowBounds.col);
+      const colEnd = Math.min(bounds.col + bounds.colSpan, windowBounds.col + windowBounds.colSpan);
+      if (rowStart >= rowEnd || colStart >= colEnd) continue;
+      const visibleAnchor = `${columnName(colStart)}${rowStart}`;
+      starts.set(visibleAnchor, { rowSpan: rowEnd - rowStart, colSpan: colEnd - colStart,
+        anchor: bounds.first, clipped: bounds.first !== visibleAnchor, ref });
+      for (let row = rowStart; row < rowEnd; row += 1) {
+        for (let col = colStart; col < colEnd; col += 1) {
           const address = `${columnName(col)}${row}`;
-          if (address !== bounds.first && cellContains(range, address)) covered.add(address);
+          if (address !== visibleAnchor) covered.add(address);
         }
       }
     }
     return { starts, covered };
-  }, [windowData?.merged_ranges, range]);
+  }, [windowData?.merged_ranges, windowData?.cell_range, range]);
+  const activeMerge = (windowData?.merged_ranges ?? []).find((ref) => activeCell && cellContains(ref, activeCell));
+  const activeAnchor = activeMerge?.split(":")[0] ?? activeCell;
+  const activeValue = cells.find((cell) => cell.origins?.[0]?.cell === activeAnchor);
+
+  useEffect(() => {
+    if (!activeCell || loadingRange || !scrollToActive.current) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const cell = scrollRef.current?.querySelector(`[data-xlsx-cell="${CSS.escape(activeAnchor)}"]`)
+        ?? scrollRef.current?.querySelector(`[data-merge-anchor="${CSS.escape(activeAnchor)}"]`);
+      if (cell) { scrollToActive.current = false; cell.scrollIntoView({ block: "center", inline: "center", behavior: scrollBehavior() }); }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeCell, activeAnchor, windowData, loadingRange]);
 
   const chooseCell = (cell) => {
     const origin = cell.origins?.[0] ?? {};
+    scrollToActive.current = true;
     setActiveCell(origin.cell ?? "");
     onFocus({ source_region_id: cell.id, origins: cell.origins ?? [], selector: cell.selector, label: `${origin.sheet_name}!${origin.cell}`, value: cell.value, formula: cell.formula, key: cell.id });
   };
@@ -392,10 +508,10 @@ function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingS
   return <div className="rd-native rd-native-xlsx">
     <SourceToolbar report={report} subtitle={`${sheets.length} trang tính · Chọn vùng cần xem`}>
       {focus?.source_region_id && <button className="rd-button" type="button" onClick={onClearFocus}>Bỏ chọn ô</button>}
-      <button className="rd-button" type="button" onClick={retrySource} disabled={loadingSource}><Icon name="refresh" size={16} /> Làm mới</button>
+      <button className="rd-button" type="button" onClick={() => { viewPosition.remember(); retrySource(); }} disabled={loadingSource}><Icon name="refresh" size={16} /> Làm mới</button>
     </SourceToolbar>
     <div className="rd-xlsx-toolbar">
-      <label>Trang tính<select value={sheet} onChange={(event) => { setWindowData(null); setSheet(event.target.value); setActiveCell(""); onClearFocus(); }} disabled={!visibleSheets.length}>
+      <label>Trang tính<select value={sheet} onChange={(event) => chooseSheet(event.target.value)} disabled={!visibleSheets.length}>
         {focusedHiddenSheet && <option value={focusedHiddenSheet.name} disabled>{focusedHiddenSheet.name} · ẩn (đang mở từ trích dẫn)</option>}
         {visibleSheets.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
       </select></label>
@@ -405,48 +521,61 @@ function WorkbookViewer({ report, source, focus, onFocus, onClearFocus, loadingS
       </form>
     </div>
     {loadingSource && !source && <div className="rd-native-loading" role="status"><span className="rd-spinner" /> Đang mở bảng tính…</div>}
-    {sourceError && <div className="rd-native-state error" role="alert">{sourceError}<button className="rd-button" onClick={retrySource}>Thử lại</button></div>}
-    {rangeError && <div className="rd-native-state error" role="alert">{rangeError}</div>}
+    {loadingSource && source && <p className="rd-native-refresh" role="status"><span className="rd-spinner" aria-hidden="true" />Đang cập nhật bảng tính…</p>}
+    {sourceError && <div className="rd-native-refresh error" role="alert"><span>{accessLost ? "Tài liệu không còn truy cập được. Chọn tài liệu khác hoặc thử mở lại." : source ? "Chưa cập nhật được bảng tính. Phần đã mở vẫn được giữ." : "Chưa mở được bảng tính. Kiểm tra kết nối rồi thử lại."}</span><button type="button" className="rd-button" onClick={retrySource}>Thử lại</button></div>}
+    {citationIssue && <p className="rd-native-refresh error" role="alert">{citationIssue}</p>}
+    {rangeError && <div className="rd-native-refresh error" role="alert"><span>{rangeError}</span><button type="button" className="rd-button" onClick={() => { const target = lastRangeRequest.current; if (target) { scrollRef.current?.focus({ preventScroll: true }); loadRange(target.sheet, target.range, true); } }} disabled={loadingRange}>Thử mở vùng ô</button></div>}
     {loadingRange && <div className="rd-native-loading" role="status"><span className="rd-spinner" /> Đang mở vùng ô…</div>}
     <div className="rd-xlsx-sheet-tabs" role="tablist" aria-label="Các trang tính trong bảng tính">
-      {visibleSheets.map((item) => <button key={item.name} type="button" role="tab" aria-selected={sheet === item.name} className={sheet === item.name ? "active" : ""} onClick={() => { if (sheet !== item.name) setWindowData(null); setSheet(item.name); setActiveCell(""); onClearFocus(); }}>{item.name}</button>)}
+      {visibleSheets.map((item, index) => <button key={item.name} type="button" role="tab" data-sheet-tab={item.name} tabIndex={sheet === item.name || (focusedHiddenSheet && index === 0) ? 0 : -1} aria-selected={sheet === item.name} className={sheet === item.name ? "active" : ""} onClick={() => chooseSheet(item.name)} onKeyDown={(event) => sheetKey(event, index)}>{item.name}</button>)}
       {focusedHiddenSheet && <button key={focusedHiddenSheet.name} type="button" role="tab" aria-selected="true" className="active" disabled>{focusedHiddenSheet.name} · ẩn</button>}
     </div>
     {source && !visibleSheets.length && !focusedHiddenSheet && <div className="rd-native-state" role="status">Tài liệu không có trang tính đang hiển thị. Bạn có thể mở trang tính ẩn từ trích dẫn cụ thể trong câu trả lời.</div>}
-    <div className="rd-xlsx-grid-wrap" aria-busy={loadingRange}>
+    {positionNote && <p className="rd-history-position" role="status">{positionNote}</p>}
+    <div className="rd-xlsx-grid-wrap" role="region" aria-label="Vùng ô đang xem" tabIndex={0} ref={scrollRef} onScroll={viewPosition.onScroll} aria-busy={loadingRange}>
       {rows.length > 0 && <table className="rd-xlsx-grid" aria-label={`Vùng ${windowData.sheet_name}!${windowData.cell_range}`}><thead><tr><th scope="col">#</th>{gridColumns.map((column) => <th key={column} scope="col">{columnName(column)}</th>)}</tr></thead><tbody>
         {rows.map(([rowNumber, rowCells]) => <tr key={rowNumber}><th scope="row">{rowNumber}</th>
           {rowCells.map(({ cell, row, col }) => {
             const address = cell.origins?.[0]?.cell;
             if (mergeMap.covered.has(address)) return null;
             const merge = mergeMap.starts.get(address);
-            return <td key={address} data-xlsx-cell={address} className={`${activeCell === address || focus?.source_region_id === cell.id ? "focused" : ""}${cell.value_kind === "formula" ? " formula" : ""}`} rowSpan={merge?.rowSpan} colSpan={merge?.colSpan}>
-              <button type="button" onClick={() => chooseCell(cell)} aria-label={`${address}: ${cell.formula ? `công thức ${cell.formula}, giá trị ${cell.value ?? "chưa có kết quả lưu"}` : cell.value ?? "ô trống"}`}>
-                <small>{address}</small><span>{cell.value ?? ""}</span>
+            return <td key={address} data-xlsx-cell={address} data-merge-anchor={merge?.anchor} className={`${activeAnchor === address || (merge && activeAnchor === merge.anchor) || (!citationIssue && focus?.source_region_id === cell.id) ? "focused" : ""}${cell.value_kind === "formula" ? " formula" : ""}`} rowSpan={merge?.rowSpan} colSpan={merge?.colSpan}>
+              <button type="button" onClick={() => merge?.clipped ? loadRange(sheet, rangeAround(merge.anchor)) : chooseCell(cell)} aria-label={merge?.clipped ? `Mở ô gốc ${merge.anchor} của vùng gộp ${merge.ref}` : `${address}: ${cell.formula ? `công thức ${cell.formula}, giá trị ${cell.value ?? "chưa có kết quả lưu"}` : cell.value ?? "ô trống"}`}>
+                <small>{merge?.clipped ? `${merge.anchor} · vùng gộp` : address}</small><span>{merge?.clipped ? "Mở ô gốc" : cell.value ?? ""}</span>
               </button>
             </td>;
           })}
         </tr>)}
       </tbody></table>}
-      {!loadingRange && !rangeError && !rows.length && <div className="rd-native-empty">Chọn sheet và phạm vi để xem dữ liệu.</div>}
+      {!loadingRange && !rangeError && !rows.length && <div className="rd-native-empty">Chọn trang tính và vùng ô để xem dữ liệu.</div>}
     </div>
-    {activeCell && <aside className="rd-xlsx-cell-detail" aria-live="polite"><b>{sheet}!{activeCell}</b>
-      {cells.find((cell) => cell.origins?.[0]?.cell === activeCell)?.formula && <code>{cells.find((cell) => cell.origins?.[0]?.cell === activeCell).formula}</code>}
-      <span>{cells.find((cell) => cell.origins?.[0]?.cell === activeCell)?.value ?? "Ô không có giá trị được lưu."}</span>
-      {cells.find((cell) => cell.origins?.[0]?.cell === activeCell)?.number_format && <small>Định dạng ô: {cells.find((cell) => cell.origins?.[0]?.cell === activeCell).number_format}</small>}
-      {cells.find((cell) => cell.origins?.[0]?.cell === activeCell)?.value_status === "missing_cache" && <small>Ô công thức chưa có kết quả đã lưu; SourceLens không tự chạy lại công thức Excel.</small>}
+    {activeCell && source && windowData?.sheet_name === sheet && <aside className="rd-xlsx-cell-detail" aria-live="polite"><b>{sheet}!{activeCell}</b>
+      {activeValue?.formula && <code>{activeValue.formula}</code>}
+      <span>{activeValue?.value ?? (activeMerge && !activeValue ? "Ô gốc nằm ngoài vùng đang mở." : "Ô không có giá trị được lưu.")}</span>
+      {activeValue?.number_format && <small>Định dạng ô: {activeValue.number_format}</small>}
+      {activeMerge && activeAnchor !== activeCell && <small>Ô {activeCell} thuộc vùng gộp {activeMerge}. Giá trị được lưu tại {activeAnchor}.</small>}
+      {activeMerge && !activeValue && <button className="rd-button" type="button" onClick={() => loadRange(sheet, rangeAround(activeAnchor))}>Xem ô gốc {activeAnchor}</button>}
+      {activeValue?.value_status === "missing_cache" && <small>Ô công thức chưa có kết quả đã lưu; SourceLens không tự chạy lại công thức Excel.</small>}
     </aside>}
   </div>;
 }
 
-export function SourceViewer({ report, focus, onFocus, onClearFocus, processing }) {
+export function SourceViewer({ report, memory = null, focus, onFocus, onClearFocus, processing }) {
   const format = report?.source_format ?? "pdf";
   const [source, setSource] = useState(null);
   const [loading, setLoading] = useState(false);
   const [moreLoading, setMoreLoading] = useState(false);
+  const [moreError, setMoreError] = useState("");
+  const [accessLost, setAccessLost] = useState(false);
+  const moreController = useRef(null);
   const [error, setError] = useState("");
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const base = API_PATH(report);
   const cacheScope = sourceCacheScope(report);
+  const savedTextView = useMemo(() => {
+    const value = memory?.read().nativeText;
+    return value?.representation === cacheScope && typeof value.anchorId === "string" && Number.isInteger(value.sourceOffset) && value.sourceOffset >= 0 ? value : null;
+  }, [memory, cacheScope, refreshNonce]);
   const sourceRequestSeq = useRef(0);
   const sourceController = useRef(null);
   const currentDocument = useRef({ sessionId: report?.sessionId, documentId: report?.id });
@@ -464,7 +593,7 @@ export function SourceViewer({ report, focus, onFocus, onClearFocus, processing 
       }
       SOURCE_PAGE_CACHE.clear();
       sourceEpoch += 1;
-      sourceController.current?.abort();
+      sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null;
       sourceRequestSeq.current += 1;
       setSource(null);
       setError(event.detail?.reload === false ? "Phiên đăng nhập đã hết hạn. Đăng nhập lại để mở tài liệu này." : "");
@@ -475,7 +604,7 @@ export function SourceViewer({ report, focus, onFocus, onClearFocus, processing 
       const documentId = event.detail?.documentId;
       clearCachedDocumentPages(sessionId, documentId);
       if (currentDocument.current.sessionId === sessionId && currentDocument.current.documentId === documentId) {
-        sourceController.current?.abort();
+        sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null;
         sourceRequestSeq.current += 1;
         setSource(null);
         setError("Tài liệu này đã bị xóa.");
@@ -498,76 +627,94 @@ export function SourceViewer({ report, focus, onFocus, onClearFocus, processing 
     };
   }, []);
 
+  const denySource = useCallback(() => {
+    sourceEpoch += 1;
+    sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null;
+    sourceRequestSeq.current += 1;
+    clearCachedDocumentPages(report?.sessionId, report?.id);
+    queryClient.removeQueries({ queryKey: ["source-range", cacheScope] });
+    setSource(null); setAccessLost(true); setError("SOURCE_ACCESS_LOST"); setLoading(false); setMoreLoading(false); setMoreError("");
+  }, [report?.sessionId, report?.id, cacheScope]);
+
   const loadSource = useCallback(async () => {
-    sourceController.current?.abort();
+    sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null;
     const controller = new AbortController();
     sourceController.current = controller;
     const seq = ++sourceRequestSeq.current;
-    setLoading(true); setError("");
-    setMoreLoading(false);
+    setLoading(true); setError(""); setAccessLost(false);
+    setMoreLoading(false); setMoreError("");
     try {
       const result = await fetchSourcePage(base, cacheScope, 0, SOURCE_PAGE_LIMIT, controller.signal);
-      if (seq === sourceRequestSeq.current) setSource(sourcePageWithOffsets(result, 0));
+      let page = sourcePageWithOffsets(result, 0);
+      if (savedTextView && savedTextView.sourceOffset >= SOURCE_PAGE_LIMIT) {
+        const offset = Math.max(0, savedTextView.sourceOffset - Math.floor(SOURCE_PAGE_LIMIT / 3));
+        try {
+          const resumed = await fetchSourcePage(base, cacheScope, offset, SOURCE_PAGE_LIMIT, controller.signal);
+          page = mergeSourcePage(page, sourcePageWithOffsets(resumed, offset));
+        } catch { /* A failed resume still leaves the first page readable, with an explicit position notice. */ }
+      }
+      if (seq === sourceRequestSeq.current) setSource((current) => {
+        const next = { ...page, _viewScope: cacheScope };
+        return current?._viewScope === cacheScope
+          ? mergeSourcePage({ ...current, ...next, source_regions: current.source_regions, next_offset: current.next_offset }, next)
+          : next;
+      });
     } catch (reason) {
-      if (seq === sourceRequestSeq.current) setError(reason.message || "Không mở được phần nội dung tài liệu.");
+      if (seq === sourceRequestSeq.current) {
+        if (accessLostError(reason)) denySource();
+        else setError(reason.message || "Không mở được phần nội dung tài liệu.");
+      }
     } finally {
       if (seq === sourceRequestSeq.current) setLoading(false);
     }
-  }, [base, cacheScope]);
+  }, [base, cacheScope, savedTextView, denySource]);
 
   const refreshSource = useCallback(() => {
     clearCachedDocumentPages(report?.sessionId, report?.id);
     queryClient.removeQueries({ queryKey: ["source-range", cacheScope] });
-    setSource(null);
-    return loadSource();
-  }, [loadSource, report?.sessionId, report?.id, cacheScope]);
+    sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null; sourceRequestSeq.current += 1;
+    setLoading(true); setError(""); setMoreError(""); setRefreshNonce((value) => value + 1);
+  }, [report?.sessionId, report?.id, cacheScope]);
 
   useEffect(() => {
-    setSource(null);
+    setSource((current) => current?._viewScope === cacheScope ? current : null);
     if (report?.extraction_status === "ready") loadSource();
-    return () => { sourceController.current?.abort(); sourceRequestSeq.current += 1; };
-  }, [report?.id, report?.extraction_status, loadSource, identityEpoch]);
-
-  // A citation may point beyond the first source page. Resolve its ordinal and
-  // load that page so clicking a citation navigates to the source in context.
-  useEffect(() => {
-    const regionId = focus?.source_region_id;
-    if (format === "xlsx" || !regionId || !source || source.source_regions?.some((item) => item.id === regionId)) return;
-    let active = true;
-    request(`${base}/source-regions/${encodeURIComponent(regionId)}`)
-      .then(async (region) => {
-        if (!active || !Number.isInteger(region.source_offset) || region.source_offset < 0) return;
-        const offset = Math.max(0, region.source_offset - Math.floor(SOURCE_PAGE_LIMIT / 3));
-        const page = await fetchSourcePage(base, cacheScope, offset, SOURCE_PAGE_LIMIT);
-        if (!active) return;
-        let windowPage = sourcePageWithOffsets(page, offset);
-        if (!windowPage.source_regions.some((item) => item.id === regionId)) {
-          const exact = await fetchSourcePage(base, cacheScope, region.source_offset, 1);
-          if (!active) return;
-          windowPage = mergeSourcePage(windowPage, sourcePageWithOffsets(exact, region.source_offset));
-        }
-        setSource((current) => mergeSourcePage(current, windowPage));
-      })
-      .catch(() => {});
-    return () => { active = false; };
-  }, [base, cacheScope, focus?.nonce, focus?.source_region_id, format, source]);
+    return () => { sourceController.current?.abort(); moreController.current?.abort(); moreController.current = null; sourceRequestSeq.current += 1; };
+  }, [report?.id, report?.extraction_status, loadSource, identityEpoch, refreshNonce]);
 
   const loadMore = useCallback(async () => {
-    if (source?.next_offset == null) return;
+    if (source?.next_offset == null || moreController.current || loading) return;
+    const controller = new AbortController(); moreController.current = controller;
     const seq = sourceRequestSeq.current;
-    setMoreLoading(true);
+    setMoreLoading(true); setMoreError("");
     try {
       const offset = source.next_offset;
-      const next = await fetchSourcePage(base, cacheScope, offset, SOURCE_PAGE_LIMIT);
-      if (seq === sourceRequestSeq.current) {
+      const next = await fetchSourcePage(base, cacheScope, offset, SOURCE_PAGE_LIMIT, controller.signal);
+      if (seq === sourceRequestSeq.current && !controller.signal.aborted) {
         setSource((current) => mergeSourcePage(current, sourcePageWithOffsets(next, offset), { advance: true }));
       }
     } catch (reason) {
-      if (seq === sourceRequestSeq.current) setError(reason.message || "Không tải thêm được nội dung.");
+      if (seq === sourceRequestSeq.current && !controller.signal.aborted) {
+        if (accessLostError(reason)) denySource();
+        else setMoreError("SOURCE_PAGE_UNAVAILABLE");
+      }
     } finally {
-      if (seq === sourceRequestSeq.current) setMoreLoading(false);
+      if (moreController.current === controller) {
+        moreController.current = null;
+        if (seq === sourceRequestSeq.current) setMoreLoading(false);
+      }
     }
-  }, [base, cacheScope, source?.next_offset]);
+  }, [base, cacheScope, source?.next_offset, loading, denySource]);
+  const visibleSource = source?._viewScope === cacheScope ? source : null;
+  const readCitationPage = useCallback(async (offset, limit, signal, force) =>
+    sourcePageWithOffsets(await fetchSourcePage(base, cacheScope, offset, limit, signal, force), offset), [base, cacheScope]);
+  const mergeCitationPages = useCallback((pages) => {
+    setSource((current) => current?._viewScope === cacheScope
+      ? pages.reduce((merged, page) => mergeSourcePage(merged, page), current) : current);
+  }, [cacheScope]);
+  const citation = useNativeCitation({ base, scope: `${memory?.scope}:${cacheScope}:${identityEpoch}`,
+    source: ["markdown", "docx"].includes(format) ? visibleSource : null, focus,
+    readPage: readCitationPage, onPages: mergeCitationPages, onAccessLost: denySource, pageSize: SOURCE_PAGE_LIMIT });
 
   if (report?.extraction_status !== "ready") {
     const failed = report?.extraction_status === "failed";
@@ -581,8 +728,8 @@ export function SourceViewer({ report, focus, onFocus, onClearFocus, processing 
     </div>;
   }
 
-  if (format === "pdf") return <PdfStage report={report} focus={focus} onClearFocus={onClearFocus} processing={processing} markedPages={new Set()} evidences={[]} />;
-  if (format === "xlsx") return <WorkbookViewer key={`${report?.sessionId}:${report?.id}`} report={report} source={source} focus={focus} onFocus={onFocus} onClearFocus={onClearFocus} loadingSource={loading} sourceError={error} retrySource={refreshSource} />;
-  if (format === "markdown" || format === "docx") return <NativeTextViewer key={`${report?.sessionId}:${report?.id}`} report={report} source={source} focus={focus} onFocus={onFocus} onClearFocus={onClearFocus} loading={loading} error={error} retry={refreshSource} onMore={loadMore} moreLoading={moreLoading} />;
+  if (format === "pdf") return <PdfStage memory={memory} report={report} focus={focus} onClearFocus={onClearFocus} processing={processing} markedPages={new Set()} evidences={[]} />;
+  if (format === "xlsx") return <WorkbookViewer key={`${memory?.scope}:${cacheScope}`} memory={memory} report={report} source={visibleSource} focus={focus} onFocus={onFocus} onClearFocus={onClearFocus} loadingSource={loading} sourceError={error} retrySource={refreshSource} accessLost={accessLost} onAccessLost={denySource} />;
+  if (format === "markdown" || format === "docx") return <NativeTextViewer key={`${memory?.scope}:${cacheScope}`} memory={memory} initialView={savedTextView} report={report} source={visibleSource} focus={focus} onFocus={onFocus} onClearFocus={onClearFocus} loading={loading} error={error} retry={refreshSource} onMore={loadMore} moreLoading={moreLoading} moreError={moreError} accessLost={accessLost} citation={citation} />;
   return <div className="rd-native"><SourceToolbar report={report} subtitle="Định dạng chưa được hỗ trợ" /><div className="rd-native-state" role="status"><b>Chưa có trình xem cho định dạng này</b><span>Hãy tải xuống tệp gốc hoặc chọn tài liệu PDF, Markdown, Word hay Excel.</span></div></div>;
 }

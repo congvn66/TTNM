@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CLIENT_ERRORS, request, sameLoopbackName } from "./client.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 function respond(status, body) {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status, headers: new Headers(), json: async () => body }));
@@ -42,4 +42,74 @@ describe("sameLoopbackName", () => {
     expect(sameLoopbackName("https://api.example.com", "localhost")).toBe("https://api.example.com/");
     expect(sameLoopbackName("http://127.0.0.1:8010", "app.example.com")).toBe("http://127.0.0.1:8010/");
   });
+});
+
+it("ignores an old account's 401 instead of requesting sign-in for a new account", async () => {
+  let finish;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { finish = resolve; })));
+  const auth = vi.fn(); window.addEventListener("sourcelens:auth-required", auth);
+  try {
+    const pending = request("/account").catch((error) => error);
+    window.dispatchEvent(new CustomEvent("sourcelens:identity-changed"));
+    finish({ ok: false, status: 401, headers: new Headers(), json: async () => ({}) });
+    expect(await pending).toMatchObject({ name: "AbortError" });
+    expect(auth).not.toHaveBeenCalled();
+  } finally { window.removeEventListener("sourcelens:auth-required", auth); }
+});
+it("rejects private response data that finishes after identity changed", async () => {
+  let finishBody;
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), json: () => new Promise((resolve) => { finishBody = resolve; }) })));
+  const pending = request("/private").catch((error) => error);
+  await Promise.resolve(); await Promise.resolve();
+  window.dispatchEvent(new CustomEvent("sourcelens:identity-changed"));
+  finishBody({ secret: "old-account" });
+  expect(await pending).toMatchObject({ name: "AbortError" });
+});
+it("treats deliberate cancellation as cancellation rather than a network timeout", async () => {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", vi.fn((_, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }))));
+  const metric = vi.fn(); window.addEventListener("sourcelens:request", metric);
+  try {
+    const pending = request("/cancel", { signal: controller.signal }).catch((error) => error);
+    controller.abort(); expect(await pending).toMatchObject({ name: "AbortError" });
+    expect(metric.mock.calls.at(-1)[0].detail.error).toBe("CANCELLED");
+  } finally { window.removeEventListener("sourcelens:request", metric); }
+});
+it("applies its deadline to the response body and does not pass timeoutMs into fetch", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), json: () => new Promise(() => {}) }));
+  vi.stubGlobal("fetch", fetch);
+  const finished = vi.fn();
+  const pending = request("/slow-body", { timeoutMs: 50 }).then(() => finished("unexpected success"), (error) => finished(error));
+  await vi.advanceTimersByTimeAsync(51);
+  expect(finished).toHaveBeenCalledTimes(1);
+  expect(finished.mock.calls[0][0]).toMatchObject({ code: "REQUEST_TIMEOUT", message: CLIENT_ERRORS.timeout });
+  expect(fetch.mock.calls[0][1].timeoutMs).toBeUndefined();
+  await pending;
+});
+it("does not start a request whose caller has already canceled it", async () => {
+  const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+  const controller = new AbortController(); controller.abort();
+  await expect(request("/unused", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+it("reports invalid successful JSON rather than converting it to empty data", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), json: async () => { throw new SyntaxError("Bad JSON"); } })));
+  await expect(request("/invalid-json")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+});
+
+it("preserves the current 401's local error even when its notification changes identity", async () => {
+  respond(401, { detail: { code: "SESSION_EXPIRED", message: "Phiên đăng nhập đã hết hạn." } });
+  const notify = vi.fn(() => window.dispatchEvent(new CustomEvent("sourcelens:identity-changed", { detail: { nonce: crypto.randomUUID() } })));
+  window.addEventListener("sourcelens:auth-required", notify);
+  try {
+    await expect(request("/private")).rejects.toMatchObject({ status: 401, code: "SESSION_EXPIRED" });
+    expect(notify).toHaveBeenCalledTimes(1);
+  } finally { window.removeEventListener("sourcelens:auth-required", notify); }
+});
+it("accepts an empty successful DELETE response without attempting to parse JSON", async () => {
+  const json = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 204, headers: new Headers(), json })));
+  await expect(request("/resource", { method: "DELETE" })).resolves.toEqual({});
+  expect(json).not.toHaveBeenCalled();
 });
