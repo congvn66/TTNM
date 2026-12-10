@@ -45,4 +45,47 @@ describe("useReports upload into a project", () => {
     expect(request.mock.calls.some(([path, options]) => path === "/api/v1/projects/p9/documents" && options?.method === "POST")).toBe(true);
     expect(result.current.reports.find((report) => report.id === "d9")?.projectId).toBe("p9");
   });
+
+  it("keeps GET sessions read-only and creates the default session only when upload needs it", async () => {
+    let sessions = [];
+    request.mockImplementation(async (path, options = {}) => {
+      if (path === "/api/v1/sessions" && options.method === "POST") {
+        const session = { id: "created-on-upload", title: "Báo cáo của tôi", documents: [] };
+        sessions = [session];
+        return { session };
+      }
+      if (path === "/api/v1/sessions") return { sessions };
+      if (path === "/api/v1/projects") return { projects: [] };
+      if (path === "/api/v1/sessions/created-on-upload/documents") {
+        const document = { id: "uploaded", file_name: "new.pdf", extraction_status: "queued" };
+        sessions = [{ ...sessions[0], documents: [document] }];
+        return { session_id: "created-on-upload", document };
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+    const { result } = renderHook(() => useReports({ user: { id: "u-empty" } }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(request.mock.calls.filter(([path, options]) => path === "/api/v1/sessions" && options?.method === "POST")).toHaveLength(0);
+
+    await act(async () => { await result.current.upload(new File(["%PDF"], "new.pdf", { type: "application/pdf" })); });
+
+    expect(request.mock.calls.filter(([path, options]) => path === "/api/v1/sessions" && options?.method === "POST")).toHaveLength(1);
+    expect(request.mock.calls.some(([path]) => path === "/api/v1/sessions/created-on-upload/documents")).toBe(true);
+  });
+});
+
+it("clears client document state for every archived project's document, leaving other projects alone", async () => {
+  request.mockResolvedValue({ sessions: [
+    { id: "s1", project_id: "p1", documents: [{ id: "d1", file_name: "A.pdf" }, { id: "d2", file_name: "B.pdf" }] },
+    { id: "s2", project_id: "p2", documents: [{ id: "d3", file_name: "C.pdf" }] },
+  ] });
+  const removed = []; const receive = (event) => removed.push(event.detail.documentId);
+  window.addEventListener("sourcelens:document-deleted", receive);
+  try {
+    const hook = renderHook(() => useReports({ user: { id: "u" } }));
+    await waitFor(() => expect(hook.result.current.reports).toHaveLength(3));
+    act(() => hook.result.current.discardProject("p1"));
+    expect(removed).toEqual(["d1", "d2"]);
+    expect(hook.result.current.reports.map((report) => report.id)).toEqual(["d3"]);
+  } finally { window.removeEventListener("sourcelens:document-deleted", receive); }
 });

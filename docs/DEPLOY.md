@@ -19,12 +19,21 @@ Cả hai chạy các dịch vụ sau bằng Docker Compose (`infra/compose/prod.
 |---|---|
 | `caddy` | Phục vụ web; chuyển `/api` và `/health` sang `api` |
 | `api` | Nhận request; mọi lượt đọc PDF được xếp vào hàng đợi |
-| `worker-read` | Đọc PDF, đọc trước biểu đồ, kiểm tra file tải lên, dọn dữ liệu hết hạn |
+| `worker-read` | Đọc PDF/Markdown/DOCX/XLSX, kiểm tra file tải lên, dọn dữ liệu khách hết hạn; biểu đồ chỉ đọc khi câu hỏi cần |
 | `worker-answer` | Chỉ trả lời câu hỏi, nên câu hỏi không phải chờ một lượt đọc PDF dài |
 | `migrate` | Cập nhật bảng trong database rồi dừng |
 | `db` | Chỉ ở máy nhà: Postgres |
 
 Key chỉ gõ thẳng vào `.env` trên máy chạy. Không dán vào nhóm chat.
+
+### Tương thích với bản đa định dạng (08/12/2026)
+
+- Nhánh tích hợp giữ migration 0017–0021, không checkout bản PDF-only lên database đã bỏ các cột payload nguồn. Code và schema phải được triển khai cùng phiên bản.
+- Dùng `scripts/preflight_evidence_text_migration.py` trước khi bỏ payload nguồn cũ: kiểm tra artifact R2 và SHA-256/locator còn đọc được. Script cần schema cũ có các cột cần kiểm tra; chỉ áp migration sau khi preflight và backup đạt.
+- Chart không tự đọc sau upload. Giữ `CHART_PREFETCH_WAIT_SECONDS` để phục hồi marker từ job cũ; các job `prefetch_chart` tồn đọng vẫn được xử lý tương thích.
+- Worker chỉ khai báo các kind đã có handler: `answer_question`, `extract_document`, `validate_uploaded_object`, `prefetch_chart`. Recalculation hiện đi qua use case/API; chưa quảng cáo một purge job chưa triển khai.
+- Docling tải sẵn trong process đọc: container `worker-read` hoặc child background trên máy dev. Process answer và supervisor không giữ model thừa.
+- Mẫu home dùng PostgreSQL/Docker volume và disk. Mẫu production dùng Supabase/R2. Chọn mẫu theo nơi lưu dữ liệu thực tế; không thay `.env` hiện có bằng mẫu một cách tự động.
 
 ## 1. Máy ở nhà (Debian 13 + Tailscale Funnel)
 

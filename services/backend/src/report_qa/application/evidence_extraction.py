@@ -155,17 +155,24 @@ def _folded(text: str) -> str:
     return plain.replace("đ", "d")
 
 
+def unit_notes(text: str) -> set[str]:
+    """All explicitly declared units; multiple declarations remain ambiguous."""
+    units = set()
+    for match in _UNIT_NOTE.finditer(_folded(text)):
+        if match["percent"]:
+            units.add("PERCENT")
+        elif match["plain"]:
+            units.add("USD" if match["plain"] == "usd" else "VND")
+        else:
+            scale = _FOLDED_SCALES[match["scale"]]
+            units.add(f"VND_{scale}" if match["money"] else f"{scale}_TONNE" if match["ton"] else scale)
+    return units
+
+
 def unit_note(text: str) -> str | None:
-    """Unit an explicit note states: "(đơn vị: triệu đồng)", "Đơn vị: nghìn đơn", "Đơn vị: %"."""
-    match = _UNIT_NOTE.search(_folded(text))
-    if not match:
-        return None
-    if match["percent"]:
-        return "PERCENT"
-    if match["plain"]:
-        return "USD" if match["plain"] == "usd" else "VND"
-    scale = _FOLDED_SCALES[match["scale"]]
-    return f"VND_{scale}" if match["money"] else f"{scale}_TONNE" if match["ton"] else scale
+    """The explicit unit when a note declares one unambiguous unit."""
+    units = unit_notes(text)
+    return next(iter(units)) if len(units) == 1 else None
 
 
 def label_unit(text: str) -> str | None:

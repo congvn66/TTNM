@@ -14,8 +14,11 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-import psycopg
-from psycopg.rows import dict_row
+from .connections import connection as database_connection
+from .owner_transaction import lock_owner
+from .schema_contract import require_schema
+
+from report_qa.application.file_formats import FORMATS, MAX_DOCUMENT_BYTES, FileFormatError, verify_declared_format
 
 
 class UploadRepositoryError(RuntimeError):
@@ -38,7 +41,7 @@ class PostgresUploadRepository:
         self.database_url = database_url
 
     def _connect(self):
-        return psycopg.connect(self.database_url, row_factory=dict_row)
+        return database_connection(self.database_url)
 
     @staticmethod
     def request_hash(*, project_id: UUID, target_chat_id: UUID | None, folder_id: UUID | None, file_name: str, byte_size: int, content_type: str, client_sha256: str | None) -> str:
@@ -60,14 +63,37 @@ class PostgresUploadRepository:
         return result
 
     def create(
-        self, *, owner_id: UUID, project_id: UUID, session_id: UUID | None, target_chat_id: UUID | None, folder_id: UUID | None,
-        file_name: str, byte_size: int, content_type: str, client_sha256: str | None, idempotency_key: str,
+        self,
+        *,
+        owner_id: UUID,
+        project_id: UUID,
+        session_id: UUID | None,
+        target_chat_id: UUID | None,
+        folder_id: UUID | None,
+        file_name: str,
+        byte_size: int,
+        content_type: str,
+        client_sha256: str | None,
+        idempotency_key: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if not 1 <= byte_size <= 100 * 1024 * 1024:
-            raise UploadRepositoryError("PDF_TOO_LARGE" if byte_size > 100 * 1024 * 1024 else "EMPTY_PDF", 413 if byte_size > 100 * 1024 * 1024 else 422)
-        if content_type != "application/pdf" or not file_name.lower().endswith(".pdf"):
-            raise UploadRepositoryError("PDF_REQUIRED", 422)
-        if client_sha256 is not None and (len(client_sha256) != 64 or any(char not in "0123456789abcdefABCDEF" for char in client_sha256)):
+        if not 1 <= byte_size <= MAX_DOCUMENT_BYTES:
+            raise UploadRepositoryError(
+                (
+                    "DOCUMENT_TOO_LARGE"
+                    if byte_size > MAX_DOCUMENT_BYTES
+                    else "EMPTY_DOCUMENT"
+                ),
+                413 if byte_size > MAX_DOCUMENT_BYTES else 422,
+            )
+        try:
+            file_format = verify_declared_format(file_name, content_type)
+        except FileFormatError as exc:
+            raise UploadRepositoryError(exc.code, 422) from exc
+        content_type = file_format.canonical_content_type
+        if client_sha256 is not None and (
+            len(client_sha256) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in client_sha256)
+        ):
             raise UploadRepositoryError("UPLOAD_HASH_INVALID", 422)
         if not 8 <= len(idempotency_key) <= 128:
             raise UploadRepositoryError("IDEMPOTENCY_KEY_INVALID", 422)
@@ -77,11 +103,20 @@ class PostgresUploadRepository:
         expiry = now + self.INTENT_TTL
         request_hash = ""
         with self._connect() as connection, connection.transaction():
-            user = connection.execute("SELECT is_guest,deleted_at FROM users WHERE id=%s FOR NO KEY UPDATE", (owner_id,)).fetchone()
+            user = connection.execute(
+                """SELECT is_guest,deleted_at,
+                (SELECT array_agg(version_num ORDER BY version_num) FROM public.alembic_version) AS schema_revisions
+                FROM users WHERE id=%s FOR NO KEY UPDATE""",
+                (owner_id,),
+            ).fetchone()
             if not user or user["deleted_at"] is not None:
                 raise UploadRepositoryError("UPLOAD_OWNER_NOT_FOUND", 404)
+            require_schema(user["schema_revisions"])
             if session_id is not None:
-                chat = connection.execute("SELECT id,project_id FROM chats WHERE id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL FOR KEY SHARE", (session_id, owner_id)).fetchone()
+                chat = connection.execute(
+                    "SELECT id,project_id FROM chats WHERE id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL FOR KEY SHARE",
+                    (session_id, owner_id),
+                ).fetchone()
                 if not chat:
                     raise UploadRepositoryError("SESSION_NOT_FOUND", 404)
                 project_id = chat["project_id"]
@@ -89,12 +124,18 @@ class PostgresUploadRepository:
                     raise UploadRepositoryError("PROJECT_NOT_FOUND", 404)
                 selected_chat_id, create_target_chat = session_id, False
             elif target_chat_id is not None:
-                chat = connection.execute("SELECT id FROM chats WHERE id=%s AND project_id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL FOR KEY SHARE", (target_chat_id, project_id, owner_id)).fetchone()
+                chat = connection.execute(
+                    "SELECT id FROM chats WHERE id=%s AND project_id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL FOR KEY SHARE",
+                    (target_chat_id, project_id, owner_id),
+                ).fetchone()
                 if not chat:
                     raise UploadRepositoryError("UPLOAD_TARGET_NOT_FOUND", 404)
                 selected_chat_id, create_target_chat = target_chat_id, False
             else:
-                chat = connection.execute("SELECT id FROM chats WHERE project_id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC,id LIMIT 1 FOR UPDATE", (project_id, owner_id)).fetchone()
+                chat = connection.execute(
+                    "SELECT id FROM chats WHERE project_id=%s AND owner_id=%s AND deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC,id LIMIT 1 FOR UPDATE",
+                    (project_id, owner_id),
+                ).fetchone()
                 selected_chat_id = chat["id"] if chat else uuid4()
                 create_target_chat = chat is None
 
@@ -135,18 +176,19 @@ class PostgresUploadRepository:
             connection.execute(
                 """INSERT INTO upload_intents
                    (id,owner_id,project_id,target_chat_id,create_target_chat,folder_id,document_id,version_id,file_name,expected_size,
-                    declared_content_type,client_sha256,idempotency_key,request_hash,status,intent_expires_at,cleanup_after)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'created',%s,%s)""",
+                    declared_content_type,source_format,client_sha256,idempotency_key,request_hash,status,intent_expires_at,cleanup_after)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'created',%s,%s)""",
                 (intent_id, owner_id, project_id, selected_chat_id, create_target_chat, folder_id, document_id, version_id, file_name,
-                 byte_size, content_type, client_sha256.lower() if client_sha256 else None, idempotency_key, request_hash, expiry, expiry + self.CLEANUP_GRACE),
+                 byte_size, content_type, file_format.key, client_sha256.lower() if client_sha256 else None, idempotency_key, request_hash, expiry, expiry + self.CLEANUP_GRACE),
             )
-            attempt = self._insert_attempt(connection, owner_id, intent_id, 1, now)
+            attempt = self._insert_attempt(connection, owner_id, intent_id, 1, now, file_format.key)
             row = connection.execute("SELECT * FROM upload_intents WHERE id=%s", (intent_id,)).fetchone()
             return self._object(row), attempt
 
     @staticmethod
-    def _insert_attempt(connection: Any, owner_id: UUID, upload_id: UUID, attempt_no: int, now: datetime) -> dict[str, Any]:
-        key = f"staging/{owner_id}/{upload_id}/{attempt_no}.pdf"
+    def _insert_attempt(connection: Any, owner_id: UUID, upload_id: UUID, attempt_no: int, now: datetime, source_format: str) -> dict[str, Any]:
+        extension = FORMATS[source_format].extensions[0]
+        key = f"staging/{owner_id}/{upload_id}/{attempt_no}{extension}"
         return connection.execute(
             """INSERT INTO upload_attempts(upload_id,attempt_no,staging_key,signed_expires_at)
                VALUES(%s,%s,%s,%s) RETURNING *""",
@@ -179,7 +221,7 @@ class PostgresUploadRepository:
                 attempt = connection.execute("SELECT * FROM upload_attempts WHERE upload_id=%s AND attempt_no=%s", (upload_id, row["current_attempt_no"])).fetchone()
             else:
                 attempt_no = int(row["current_attempt_no"]) + 1
-                attempt = self._insert_attempt(connection, owner_id, upload_id, attempt_no, datetime.now(timezone.utc))
+                attempt = self._insert_attempt(connection, owner_id, upload_id, attempt_no, datetime.now(timezone.utc), str(row["source_format"]))
                 row = connection.execute("UPDATE upload_intents SET current_attempt_no=%s,updated_at=now() WHERE id=%s RETURNING *", (attempt_no, upload_id)).fetchone()
             return self._object(row), dict(attempt)
 
@@ -215,7 +257,8 @@ class PostgresUploadRepository:
             attempt = connection.execute("SELECT * FROM upload_attempts WHERE upload_id=%s AND attempt_no=%s FOR UPDATE", (upload_id, attempt_no)).fetchone()
             if attempt["source_etag"] and attempt["source_etag"] != etag:
                 raise UploadRepositoryError("UPLOAD_SOURCE_CHANGED", 409)
-            final_key = attempt["final_key"] or f"verified/{row['owner_id']}/{row['document_id']}/{row['version_id']}.pdf"
+            extension = FORMATS[str(row["source_format"])].extensions[0]
+            final_key = attempt["final_key"] or f"verified/{row['owner_id']}/{row['document_id']}/{row['version_id']}{extension}"
             connection.execute(
                 """UPDATE upload_attempts SET source_etag=%s,source_size=%s,final_key=%s,finalization_token=%s
                    WHERE upload_id=%s AND attempt_no=%s""",
@@ -285,10 +328,11 @@ class PostgresUploadRepository:
 
     def publish_validated(
         self, *, connection: Any, owner_id: UUID, upload_id: UUID, validation_job_id: UUID, lease_token: UUID,
-        document_id: UUID, version_id: UUID, sha256_hex: str, verified_size: int, page_count: int, extraction_job_id: UUID,
+        document_id: UUID, version_id: UUID, sha256_hex: str, verified_size: int, page_count: int | None, extraction_job_id: UUID,
         queue: Any,
     ) -> None:
         """Commit upload publication, extraction enqueue and validation ack in one PostgreSQL transaction."""
+        if not lock_owner(connection,owner_id): raise UploadRepositoryError("UPLOAD_OWNER_NOT_FOUND",404)
         row = connection.execute("SELECT * FROM upload_intents WHERE id=%s AND owner_id=%s FOR UPDATE", (upload_id, owner_id)).fetchone()
         if not row or row["status"] != "validating" or row["validation_job_id"] != validation_job_id:
             raise UploadRepositoryError("UPLOAD_PUBLICATION_STALE", 409)

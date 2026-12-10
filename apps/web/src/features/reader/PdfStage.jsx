@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { API } from "../../shared/api/client.js";
+import { loadDocumentBytes } from "./documentBytes.js";
 import { cellBands, clampBox, quoteBoxes, textRunBoxes } from "./pdfHighlight.js";
 import { FormulaLine, InputTag, partColor, partInk, peekProps } from "./Calc.jsx";
 import { readableFormula } from "./formulaView.js";
 import { cellName, cellNumber, cellRange, cellUnsure, isNumberCell, neighbourCell, pageChartLabels, pageProse, pageTables, summarizeSelection } from "./cells.js";
 import { differsFromReading, formatNumber as formatValue, scrollBehavior, valueWithUnit } from "./format.js";
 import { Icon } from "./Icon.jsx";
+import { restoreScrollPosition, scrollPosition, useViewerPosition } from "./useViewerPosition.js";
 
 const SHOW_READ_KEY = "sourcelens-show-read-v1";
 const PAD = 3; // the cell fill reaches a little past the digits so none touch the edge
@@ -37,8 +38,22 @@ function showRaw(focus) {
 
 function Thumb({ pdf, number, active, marked, onOpen }) {
   const canvasRef = useRef(null);
+  const buttonRef = useRef(null);
+  const [visible, setVisible] = useState(false);
   useEffect(() => {
+    const node = buttonRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") { setVisible(true); return undefined; }
+    setVisible(false);
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) { setVisible(true); observer.disconnect(); }
+    }, { root: node.closest(".rd-rail"), rootMargin: "160px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [pdf, number]);
+  useEffect(() => {
+    if (!visible) return undefined;
     let cancelled = false;
+    let renderTask;
     pdf.getPage(number).then((page) => {
       if (cancelled || !canvasRef.current) return;
       const base = page.getViewport({ scale: 1 });
@@ -46,11 +61,12 @@ function Thumb({ pdf, number, active, marked, onOpen }) {
       const canvas = canvasRef.current;
       canvas.width = Math.floor(viewport.width);
       canvas.height = Math.floor(viewport.height);
-      page.render({ canvasContext: canvas.getContext("2d"), viewport });
+      renderTask = page.render({ canvasContext: canvas.getContext("2d"), viewport });
+      renderTask.promise.catch(() => {});
     }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [pdf, number]);
-  return <button type="button" className={`rd-thumb${active ? " active" : ""}`} onClick={() => onOpen(number)} aria-label={`Trang ${number}`} aria-current={active ? "page" : undefined}>
+    return () => { cancelled = true; renderTask?.cancel(); };
+  }, [pdf, number, visible]);
+  return <button ref={buttonRef} type="button" className={`rd-thumb${active ? " active" : ""}`} onClick={() => onOpen(number)} aria-label={`Trang ${number}`} aria-current={active ? "page" : undefined}>
     <canvas ref={canvasRef} aria-hidden="true" />
     <span>{number}{marked && <i title="Có số trong câu trả lời" aria-label="có số trong câu trả lời" />}</span>
   </button>;
@@ -261,15 +277,36 @@ function ProseLayer({ cells, size, page, openKey, picking, pickHover, onPickHove
   </div>;
 }
 
-export function PdfStage({ report, focus, onClearFocus, processing, markedPages, evidences = [], openKey = null, onOpenCell, onCloseCard, selection = [], onSelect, renderCard, checks = [], onDismissCheck, onAskSelection, askingSelection = false, onChartSelection = null, peekKey = null, onPeek, pick = null, onPickHover, onPickChoose, onPickCancel }) {
+/** A retry replaces only this document task; the chat and scoped position memory stay mounted. */
+export function PdfStage(props) {
+  const scope = props.memory?.scope ?? JSON.stringify([props.report?.sessionId, props.report?.id, props.report?.version_id, props.report?.sha256]);
+  const [reload, setReload] = useState({ scope: null, count: 0 });
+  const attempt = reload.scope === scope ? reload.count : 0;
+  // Legacy callers still preserve position during a retry, without a shared anonymous cache.
+  const temporary = useMemo(() => {
+    let value = {};
+    return { read: () => structuredClone(value), patch: (patch) => { value = structuredClone({ ...value, ...patch }); } };
+  }, [scope]);
+  return <PdfStageContent key={`${scope}:${attempt}`} {...props} memory={props.memory ?? temporary}
+    forceLoad={attempt > 0} onRetry={() => setReload({ scope, count: attempt + 1 })} />;
+}
+
+function PdfStageContent({ report, memory, forceLoad = false, onRetry, focus, onClearFocus, processing, markedPages, evidences = [], openKey = null, onOpenCell, onCloseCard, selection = [], onSelect, renderCard, checks = [], onDismissCheck, onAskSelection, askingSelection = false, onChartSelection = null, peekKey = null, onPeek, pick = null, onPickHover, onPickChoose, onPickCancel }) {
   const scrollRef = useRef(null);
   const canvasRef = useRef(null);
   const renderRef = useRef(null);
   const activePdfRef = useRef(null);
-  const autoFit = useRef(true);
+  const fitRequest = useRef(0);
+  const savedView = useMemo(() => {
+    const value = memory?.read().pdf;
+    return value && Number.isInteger(value.page) && value.page > 0 && Number.isFinite(value.scale)
+      ? { ...value, scale: Math.max(MIN_SCALE, Math.min(MAX_SCALE, value.scale)) } : null;
+  }, [memory]);
+  const autoFit = useRef(savedView?.autoFit !== false);
   const [pdf, setPdf] = useState(null);
-  const [page, setPage] = useState(1);
-  const [scale, setScale] = useState(null);
+  const [renderedPage, setRenderedPage] = useState(null);
+  const [page, setPage] = useState(savedView?.page ?? 1);
+  const [scale, setScale] = useState(savedView?.autoFit === false ? savedView.scale : null);
   const [size, setSize] = useState(null);
   const [items, setItems] = useState([]);
   const [error, setError] = useState("");
@@ -283,6 +320,23 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
   const [showRead, setShowRead] = useState(() => { try { return localStorage.getItem(SHOW_READ_KEY) === "yes"; } catch { return false; } });
   // A short note over the page after a dense tap zoomed in, so the zoom is seen and not only heard.
   const [hint, setHint] = useState(null);
+  const viewPosition = useViewerPosition({ memory, kind: "pdf", initial: savedView, scrollRef,
+    ready: Boolean(pdf && renderedPage === page && size?.page === page && size?.scale === scale), priority: Boolean(focus?.page),
+    capture: (node) => ({ page, scale, autoFit: autoFit.current, ...scrollPosition(node) }),
+    restore: (node, value) => { restoreScrollPosition(node, value); },
+  });
+  const retry = () => {
+    viewPosition.remember();
+    if (pdf && scale) {
+      const node = scrollRef.current;
+      memory.patch({ pdf: { page, scale, autoFit: autoFit.current,
+        ...(node && renderedPage === page ? scrollPosition(node) : { x: 0, y: 0 }) } });
+    }
+    onRetry();
+  };
+  useLayoutEffect(() => {
+    if (forceLoad) scrollRef.current?.closest(".rd-stage")?.focus({ preventScroll: true });
+  }, [forceLoad]);
   useEffect(() => {
     if (!hint) return undefined;
     const timer = window.setTimeout(() => setHint(null), 2600);
@@ -307,43 +361,50 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
   useEffect(() => {
     let disposed = false;
     let task;
+    const controller = new AbortController();
     activePdfRef.current = null;
-    setPdf(null); setPage(1); setError(""); setItems([]); setSize(null); setScale(null); autoFit.current = true;
+    setPdf(null); setRenderedPage(null); setPage(savedView?.page ?? 1); setError(""); setItems([]); setSize(null);
+    setScale(savedView?.autoFit === false ? savedView.scale : null); autoFit.current = savedView?.autoFit !== false;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
     if (!report) return undefined;
-    const url = new URL(report.file_url || `/api/v1/sessions/${report.sessionId}/documents/${report.id}/file`, API).toString();
-    import("pdfjs-dist").then((pdfjs) => {
+    Promise.all([import("pdfjs-dist"), loadDocumentBytes(report, { signal: controller.signal, force: forceLoad })]).then(([pdfjs, data]) => {
       if (disposed) return null;
       pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-      task = pdfjs.getDocument({ url, withCredentials: true });
+      task = pdfjs.getDocument({ data });
       return task.promise;
     }).then((loaded) => {
       if (loaded && !disposed) {
         activePdfRef.current = loaded;
+        setPage((current) => Math.min(Math.max(1, current), loaded.numPages));
         setPdf(loaded);
       }
     })
       .catch((reason) => { if (!disposed) setError(reason?.message || "Không mở được PDF"); });
     return () => {
       disposed = true;
+      controller.abort();
       activePdfRef.current = null;
-      task?.destroy();
+      const rendering = renderRef.current;
+      rendering?.cancel();
+      Promise.resolve(rendering?.promise).catch(() => {}).then(() => task?.destroy()).catch(() => {});
     };
-  }, [report?.id, report?.file_url]);
+  }, [report?.id, report?.version_id, report?.sha256, report?.file_url]);
 
   const fit = useCallback(async () => {
     const currentPdf = pdf;
     if (!currentPdf || !scrollRef.current || activePdfRef.current !== currentPdf) return;
+    const requestId = ++fitRequest.current;
     try {
       const first = await currentPdf.getPage(page);
       const node = scrollRef.current;
-      if (activePdfRef.current !== currentPdf || !node) return;
+      if (activePdfRef.current !== currentPdf || !autoFit.current || requestId !== fitRequest.current || !node) return;
       const base = first.getViewport({ scale: 1 });
+      if (!node.clientWidth) return;
       const next = Math.max(MIN_SCALE, Math.min(1.6, (node.clientWidth - 48) / base.width));
       setScale((current) => Math.abs(current - next) < 0.01 ? current : next);
     } catch (reason) {
       // ResizeObserver may finish a page request as its PDF task is destroyed on document switch.
-      if (activePdfRef.current !== currentPdf) return;
+      if (activePdfRef.current !== currentPdf || !autoFit.current || requestId !== fitRequest.current) return;
       setError(reason?.message || "Không thể điều chỉnh kích thước PDF");
     }
   }, [pdf, page]);
@@ -363,20 +424,26 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
     // Draw only once the page has its fitted size, so the zoom never jumps after loading.
     if (!pdf || !canvasRef.current || !scale) return undefined;
     let cancelled = false;
+    setError("");
     pdf.getPage(page).then((pdfPage) => {
       if (cancelled) return;
       const viewport = pdfPage.getViewport({ scale });
       const ratio = window.devicePixelRatio || 1;
       const canvas = canvasRef.current;
+      delete canvas.dataset.renderedPage;
       canvas.width = Math.floor(viewport.width * ratio);
       canvas.height = Math.floor(viewport.height * ratio);
       canvas.style.width = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
-      setSize({ width: viewport.width, height: viewport.height, transform: viewport.transform, scale });
-      pdfPage.getTextContent().then((content) => { if (!cancelled) setItems(content.items.filter((item) => item.str?.trim())); }).catch(() => setItems([]));
+      setSize({ width: viewport.width, height: viewport.height, transform: viewport.transform, scale, page });
+      pdfPage.getTextContent().then((content) => { if (!cancelled) setItems(content.items.filter((item) => item.str?.trim())); }).catch(() => { if (!cancelled) setItems([]); });
       renderRef.current?.cancel();
       renderRef.current = pdfPage.render({ canvasContext: canvas.getContext("2d"), viewport, transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0] });
-      renderRef.current.promise.catch(() => {});
+      renderRef.current.promise.then(() => {
+        if (!cancelled) { canvas.dataset.renderedPage = String(page); setRenderedPage(page); }
+      }).catch((reason) => {
+        if (!cancelled && reason?.name !== "RenderingCancelledException") setError(reason?.message || "Không vẽ được trang");
+      });
     }).catch((reason) => { if (!cancelled) setError(reason?.message || "Không vẽ được trang"); });
     return () => { cancelled = true; renderRef.current?.cancel(); };
   }, [pdf, page, scale]);
@@ -629,6 +696,8 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
 
   useEffect(() => {
     const onKey = (event) => {
+      const stage = scrollRef.current?.closest(".rd-stage");
+      if (event.defaultPrevented || !stage?.contains(event.target) || stage.closest("[hidden], [inert]")) return;
       if (event.target.closest?.("input, textarea, [contenteditable]")) return;
       // A panel, dialog or menu on top handles its own keys first.
       if (document.querySelector(".rd-panel, .rd-modal-back, .rd-popover")) return;
@@ -641,15 +710,15 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
       }
       // Inside a table the arrows move between cells, not pages.
       if (event.defaultPrevented || event.target.closest?.('[role="gridcell"], .rd-cellcard, .rd-chart')) return;
-      if (event.key === "ArrowRight" && pdf && page < pdf.numPages) goToPage(page + 1);
-      if (event.key === "ArrowLeft" && page > 1) goToPage(page - 1);
+      if (event.key === "ArrowRight" && pdf && page < pdf.numPages) { event.preventDefault(); goToPage(page + 1); }
+      if (event.key === "ArrowLeft" && page > 1) { event.preventDefault(); goToPage(page - 1); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [pdf, page, onClearFocus, cardHere, closeCard, selection.length, onSelect, pick, onPickCancel]);
 
 
-  return <section className="rd-stage" aria-label="Trang báo cáo">
+  return <section className="rd-stage" aria-label="Trang báo cáo" tabIndex={0}>
     {pdf && pdf.numPages > 1 && <nav className="rd-rail" aria-label="Các trang">
       {Array.from({ length: pdf.numPages }, (_, index) => <Thumb key={index} pdf={pdf} number={index + 1} active={page === index + 1} marked={markedPages?.has(index + 1)} onOpen={goToPage} />)}
     </nav>}
@@ -684,10 +753,16 @@ export function PdfStage({ report, focus, onClearFocus, processing, markedPages,
       {focusProblem && onDismissCheck && <button type="button" className="rd-button" onClick={() => onDismissCheck(focusProblem)}>Bỏ qua</button>}
     </div>}
     {hint && <p key={hint.nonce} className="rd-zoomhint" aria-hidden="true">{hint.text}</p>}
-    <div className="rd-scroll" ref={scrollRef}>
+    {error && <div className="rd-stage-error" role="alert">
+      <span className="rd-viewer-error-mark" aria-hidden="true"><Icon name="warning" size={22} /></span>
+      <strong>Chưa mở được tài liệu</strong>
+      <p>Chọn Thử lại để tải lại PDF. Nếu lỗi tiếp diễn, hãy thử một bản PDF khác.</p>
+      <button type="button" className="rd-button primary" onClick={retry}><Icon name="refresh" size={16} /> Thử lại</button>
+    </div>}
+    {!error && renderedPage !== page && <div className="rd-stage-loading" role="status"><span className="rd-spinner" aria-hidden="true" />Đang mở tài liệu…</div>}
+    <div className="rd-scroll" ref={scrollRef} onScroll={viewPosition.onScroll} aria-busy={!error && renderedPage !== page}>
       {!pdf && !error && <div className="rd-page-skeleton" aria-hidden="true" />}
-      {error && <p className="rd-stage-error" role="alert">Không mở được PDF này. {error}</p>}
-      <div className="rd-page" style={size ? { width: size.width, height: size.height } : undefined}>
+      <div className="rd-page" aria-hidden={Boolean(error || renderedPage !== page) || undefined} style={{ ...(size ? { width: size.width, height: size.height } : {}), visibility: error || renderedPage !== page ? "hidden" : undefined }}>
         <canvas ref={canvasRef} />
         {processing && pdf && <div className="rd-scan" aria-hidden="true"><span /><em><i className="rd-spinner small" />{report?.extraction_status === "queued" ? "Đang chờ đọc…" : "Đang đọc trang này…"}</em></div>}
         {rects.length > 0 && <svg className={`rd-spotlight${focus?.unsure ? " unsure" : ""}`} width={size.width} height={size.height} onClick={onClearFocus} role="presentation">

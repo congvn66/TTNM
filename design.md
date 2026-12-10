@@ -139,6 +139,7 @@ SourceLens
 | S07 | Cài đặt — Hồ sơ | Người đã đăng nhập | Xem/sửa tên và email | Profile menu, Settings nav | Preferences, Security, Library | `/app/settings/profile` |
 | S08 | Cài đặt — Tuỳ chọn | Người đã đăng nhập | Theme, locale, answer style | Settings nav, theme shortcut | Profile, Security, Library | `/app/settings/preferences` |
 | S09 | Cài đặt — Bảo mật | Người đã đăng nhập | Quản lý password/session | Settings nav, profile menu | Login sau revoke self, Settings | `/app/settings/security` |
+| T01 | Thùng rác | Người đã đăng nhập | Khôi phục tài liệu/dự án/thư mục/cuộc trò chuyện | Sidebar, toast sau xóa | Reader, Settings | `/app/trash` |
 | S10 | Không tìm thấy/không được phép | Mọi người | Phục hồi khi route/resource không hợp lệ | 404/403/owner mismatch | Library, Login, Back | `*` hoặc state của route |
 
 ### 2.8. Phân loại surface
@@ -1399,3 +1400,210 @@ flowchart LR
 | D05 | Có phát hành quản lý phiên đăng nhập ở mốc đầu? | Chưa; chỉ render khi sessions/revoke API hoàn tất | phạm vi S09 và backend token model |
 
 Nếu chưa có quyết định khác, đội triển khai dùng các mặc định trên để không chặn P0.
+
+
+## 9. Điều chỉnh triển khai 08/12/2026
+
+Khung hiện tại thống nhất Home/reader và sidebar dự án; S05 quản lý danh sách được triển khai trong Home/sidebar, không dựng Library riêng trùng vai trò. Reader mở bằng `/?r={document_id}`, Settings giữ các route `/app/settings/*`. T01 là scene độc lập để phục hồi dữ liệu; dialog trùng tên là trạng thái của T01. Đặc tả layout/action/form/state/responsive/acceptance tại [Plan 26](docs/PLAN/26-trash-restore-and-ui-acceptance.md). Sidebar entry luôn có đích; profile ở mép phải header trên reader và các scene tài khoản.
+
+Không áp mặc định retention 30 ngày hoặc nút purge từ đề xuất D03 khi chưa có protocol/config vận hành. UI chỉ hứa đưa vào thùng rác và khôi phục; không hứa đã xóa original. Xóa project là một thao tác atomic; thất bại giữ dialog và dự án, không xóa vài tài liệu trước. Khôi phục không tự gửi lại câu hỏi đã dừng. Mọi số kiểm thử trong tài liệu này là design gate; trạng thái thực thi phải đọc báo cáo Plan 24–26.
+
+
+## 10. Cơ sở HCI và điều chỉnh reader ngày 09/12/2026
+
+HCI là thiết kế tương tác giữa người và máy. Các nguyên tắc bên dưới là cơ sở ra quyết định, không phải tuyên bố đã được chứng nhận hay đã khảo sát người dùng. Giữ token, font Plus Jakarta Sans và hai theme hiện có; không đổi màu theo cảm tính để che vấn đề tương tác.
+
+### 10.1. Cơ sở và quyết định quan sát được
+
+| Cơ sở | Vấn đề quan sát trong code | Quyết định | Điều kiện kiểm tra |
+|---|---|---|---|
+| Phản hồi trạng thái, phục hồi lỗi — [Nielsen heuristics](https://www.nngroup.com/articles/ten-usability-heuristics/) | Cold load trống; lỗi lịch sử dễ giống chưa có cuộc trò chuyện | Skeleton có nhãn; lỗi tại chỗ, giữ nội dung/draft, có Thử lại | Chặn GET lịch sử rồi phục hồi; không mất câu đã soạn |
+| Người dùng kiểm soát thao tác — cùng nguồn trên | Hoàn tất answer hoặc prepend lịch sử cũ tự kéo xuống cuối, tự đổi vùng nguồn PDF | Giữ vị trí đang đọc; Tin nhắn mới là hành động chủ động; mở nguồn theo citation | Đang đọc phía trên rồi có kết quả: scroll/focus không nhảy |
+| Giảm việc phải nhớ — cùng nguồn trên | Kéo scrollbar không biết đang đến câu hỏi nào | Dải mốc câu hỏi kèm xem trước ngay bên trái | Rê đúng mốc thấy đúng câu; bấm đến đúng thẻ hỏi/đáp |
+| Vùng tác động — [WCAG 2.5.8](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) | Nhiều mốc nhỏ có thể tạo các hit target chồng nhau | Dải điều khiển liên tục rộng 28 px, cảm ứng 32 px; tick chỉ là minh họa | Một slider, không 1.001 nút chồng nhau; bàn phím đến được từng câu |
+| Điều hướng tab — [WAI-ARIA Tabs](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/) | Mobile ghép tài liệu dài và chat khiến ô nhập ở xa nội dung | ≤700 px: Tài liệu/Hỏi đáp; hai panel giữ mounted | Đổi tab không tải lại file hoặc mất draft; mũi tên/Home/End dùng được |
+| Focus không bị che — [WCAG 2.4.11](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html) | Menu, composer hoặc vùng cố định có thể che đích bàn phím | Focus ring, padding vùng cuộn; citation mobile mở đúng panel | Tab đến control nhìn thấy; Enter trên mốc đưa focus vào thẻ |
+
+350 ms cho hover, ngưỡng gần cuối 96 px, breakpoint 700 px và nút chạm 44 px là lựa chọn của sản phẩm để thử nghiệm. Chúng không phải con số bắt buộc chung của HCI. WCAG 2.5.8 có mức tối thiểu 24×24 CSS px cùng ngoại lệ; sản phẩm chọn vùng lớn hơn cho thao tác chính trên cảm ứng.
+
+### 10.2. Dải mốc câu hỏi thay thanh cuộn chat
+
+Phạm vi chỉ khung chat, không thay thanh cuộn PDF/Word/Excel. Khi có câu hỏi, ẩn hình scrollbar native nhưng giữ `overflow: auto`: wheel, trackpad, cảm ứng và bàn phím ở lịch sử vẫn hoạt động. Chưa có câu hỏi thì dùng scrollbar bình thường.
+
+| Tương tác | Phản hồi |
+|---|---|
+| Rê chuột vào dải bên phải | Sau 350 ms hiện ô xem trước: Câu hỏi x/n, nội dung tối đa 5 dòng, gợi ý bấm |
+| Chuyển giữa các mốc khi ô đã mở | Đổi nội dung ngay, không bắt chờ lại 350 ms từng mốc |
+| Đi sang ô xem trước | Ô vẫn mở để đọc; rời đi thì đóng sau khoảng đệm 150 ms |
+| Bấm hoặc chạm một vị trí | Đi đến đầu thẻ chứa câu hỏi tương ứng; không gọi API/AI |
+| Kéo trên dải | Di chuyển liên tục; dùng cuộn tức thời trong lúc kéo để tránh xếp hàng animation |
+| Cuộn chat bình thường | Mốc câu hỏi đang xem dài hơn và mang màu accent |
+| Focus dải bằng Tab | Hiện xem trước ngay; ↑/↓ đổi một câu, Page Up/Down đổi 5 câu; Home/End đến đầu/cuối |
+| Enter hoặc Space | Đi đến câu đang chọn và đưa focus vào thẻ đó |
+| Escape | Đóng xem trước, giữ focus và vị trí đọc |
+| Tải thêm lịch sử cũ | Giữ anchor theo ID thẻ; mốc cập nhật số thứ tự nhưng preview vẫn theo cùng ID câu hỏi |
+
+Tick có chiều dài 10 px, mốc active/preview 18 px; nét 2–3 px. Cả dải là một hit target. Khi có quá nhiều câu, giảm mật độ tick minh họa theo chiều cao; điều hướng vẫn dùng toàn bộ danh sách đã tải. Chuyển từng câu chính xác bằng bàn phím khi mật độ quá cao. Ô xem trước rộng tối đa 296 px, giới hạn theo chiều rộng chat, tự căn trong chiều cao dải. Chiều cao không vượt phần lịch sử đang hiển thị; khi dải dưới 140 px thì thu gọn padding và ẩn gợi ý phụ, dưới 80 px ưu tiên riêng nội dung câu hỏi, tránh đè composer. Không dùng tooltip native trùng với tooltip riêng. Mọi màu lấy từ token light/dark, không dùng màu vàng cố định. Tôn trọng reduced motion.
+
+Dải hiện chỉ mô tả lịch sử đã tải vào chat. Nút Xem tin nhắn trước vẫn ở đầu để lấy phần cũ hơn; không giả rằng browser đã có toàn bộ lịch sử. Câu đang gửi, đã dừng và thất bại vẫn có mốc nếu có nội dung câu hỏi. Thẻ assistant mồ côi không được đặt câu hỏi giả.
+
+### 10.3. Giữ ngữ cảnh và phòng lỗi
+
+- Desktop/tablet rộng: giữ tài liệu và chat cạnh nhau. Mobile ≤700 px chuyển tab tại chỗ, không route mới và không unmount viewer. Citation từ chat mở Tài liệu; không AI completion nào tự thay trang nguồn.
+- Header chat ghi Hỏi tài liệu, tên file và trạng thái ngắn. Không đưa DB/R2/indexing/trace vào giao diện đọc chính.
+- Câu mới gửi xuất hiện ngay và cuộn đến lượt mới. Hoàn tất trả lời chỉ cuộn khi người dùng còn theo dõi cuối cuộc hội thoại. Tin cũ thêm vào không được nhận nhầm là câu trả lời mới.
+- Dialog thao tác xóa bắt đầu focus ở Hủy, có mô tả hậu quả; request lỗi giữ dialog và cho thử lại. Tab/Escape và trả focus về nút mở được giữ.
+- Cache và state hội thoại được gắn account/session/document. Callback từ tài khoản hoặc tài liệu cũ không được ghi đè màn hình hiện tại.
+
+### 10.4. Nghiệm thu đợt này
+
+| ID | Kịch bản | Bằng chứng cần có |
+|---|---|---|
+| HCI-01 | Cold load, lỗi GET, thử lại | Component/hook test và nhìn màn hình lỗi; draft/nội dung còn nguyên |
+| HCI-02 | Gửi câu hỏi, dừng, hoàn tất trong khi đang đọc phía trên | Thẻ đúng thứ tự; không kéo người đọc đi; nút Tin nhắn mới hoạt động |
+| HCI-03 | Lấy trang lịch sử cũ | Cùng thẻ ở cùng offset trước/sau; không mất cặp hỏi/đáp |
+| HCI-04 | Hover mốc, preview, bấm/kéo, Escape | Test timer/pointer/keyboard; kiểm tra tooltip không bị cắt tại trên/dưới |
+| HCI-05 | 1.001 câu hỏi | Một control, tick giới hạn; Home/End/↑/↓ và ID đúng; không gọi AI khi nhảy |
+| HCI-06 | Mobile đổi tab/citation; desktop resize | DOM viewer/draft được giữ; hidden panel không còn trong focus sequence |
+| HCI-07 | Xóa/hủy/lỗi xác nhận | Focus khởi đầu an toàn; không gửi khi chỉ mở dialog; lỗi không đóng dialog |
+| HCI-08 | 375/768/1024/1440 px, theme sáng/tối và 200% zoom | Quan sát browser thật; không xem jsdom là bằng chứng pixel/layout |
+
+Ngày 09/12/2026 đã chạy được cửa sổ Chrome kiểm thử riêng với báo cáo mẫu giả lập: hover có độ trễ hiện câu hỏi ở bên trái, bấm/kéo tới hai câu hỏi, Home và Escape hoạt động. Đã xem giao diện sáng/tối trên desktop; bấm citation tới ô 18.240 và zoom PDF 160% → 175% vẫn đúng vị trí. Đây là bằng chứng cho các thao tác đã quan sát, chưa đóng toàn bộ HCI-08: còn ma trận 375/768/1024/1440 px, 200% browser zoom, lịch sử dài và các dạng tài liệu khác. Component tests không chứng minh mọi pixel, contrast hoặc thiết bị đều đạt. Chi tiết và proof DB/R2 tại Plan 28, mục 9.
+
+
+### 10.5. Kiểm tra token màu
+
+Đã tính contrast từ giá trị sRGB của CSS: tick dùng border-strong chỉ đạt 1,42:1 trên nền sáng và 1,83:1 trên nền tối, nên đổi sang muted (5,19:1 và 7,39:1). Spine mảnh chỉ là trang trí; tick mới mang ý nghĩa vị trí. Thêm token `--rd-on-accent`: sáng #ffffff, tối #101625, dùng chung cho primary/chip/avatar/nhãn quét. Primary tối vốn đã có override chữ đậm riêng; không coi phép tính trắng trên xanh 2,63:1 là bằng chứng primary trước đó bị lỗi thực tế. Token mới chuẩn hóa các thành phần dùng nền accent và giữ override primary qua cùng token. Cơ sở: [contrast chữ 1.4.3](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html) và [tín hiệu đồ họa 1.4.11](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html). Các tỷ lệ này kiểm tra cặp token, không thay cho audit CSS computed/overlay/disabled trên browser.
+
+
+### 10.6. Giữ ngữ cảnh khi đổi màn hình và phòng lỗi nhập
+
+Quyết định: giữ bản nháp và vị trí hội thoại khi chuyển tài liệu hoặc mở Cài đặt rồi quay lại. Không coi bản nháp chưa gửi là message server. Bộ nhớ UI tạm chỉ nằm trong RAM của tab, tối đa 30 ngữ cảnh, hết hạn sau 10 phút không ghi; không thêm local JSON, không ghi R2/PostgreSQL, không giữ qua reload trình duyệt. Context gồm account, session, document và version. Cache hội thoại hiện tại cũng có cửa sổ 10 phút, nên không phải tải toàn bộ lịch sử chỉ để khôi phục vị trí.
+
+| Trạng thái/thao tác | Hành vi cụ thể | Nghiệm thu |
+|---|---|---|
+| Đổi tài liệu A → B → A | B có draft riêng; A nhận lại draft chưa gửi của A | Không có một frame dùng câu hỏi B cho A |
+| Mở Cài đặt rồi quay lại reader | Giữ draft trong lượt làm việc hiện tại | Không bắt gõ lại, không tự gửi |
+| Gửi câu hỏi thành công vào luồng | Draft đã xóa không xuất hiện lại khi mở reader | Cache lưu chuỗi rỗng sau thao tác gửi; câu gửi thất bại vẫn theo failed-card hiện hành |
+| Đang đọc giữa một câu trả lời dài | Lưu ID lượt và offset so với đầu thẻ | Quay lại vẫn ở cùng lượt/offset; không nhảy về đầu/cuối chat |
+| Có tin mới khi đang ở tài liệu khác | Khôi phục chỗ đang đọc và hiện Tin nhắn mới | Không kéo xuống tự động hoặc giấu việc có tin mới |
+| Cache history không còn thẻ đã lưu | Hiện phần hội thoại gần nhất và thông báo tại chỗ | Không giả rằng đã khôi phục đúng phần cũ; Xem tin nhắn trước vẫn dùng được |
+| Panel chat đang ẩn trên mobile | Chờ vùng có kích thước rồi khôi phục | Không ghi đè offset bằng 0 khi hidden; ResizeObserver thực hiện restore lúc mở |
+| Đăng xuất/đổi identity | Xóa mọi UI snapshot; callback cũ bị từ chối ghi | Unmount muộn không làm sống lại draft của account cũ |
+| Xóa tài liệu hoặc lưu trữ dự án | Dùng cùng sự kiện invalidation cho các tài liệu bị ảnh hưởng | Xóa draft/scroll và file/source cache; không xóa nháp của dự án khác |
+
+Đã bổ sung vị trí reader qua unmount trong cùng tab:
+
+| Định dạng | Dữ liệu UI được giữ | Khi quay lại và khi không thể phục hồi |
+|---|---|---|
+| PDF | Trang, scale 0,25–3, chế độ vừa trang hay zoom tay, vị trí cuộn theo tỷ lệ | Chờ trang có kích thước rồi phục hồi; clamp trang theo số trang thật. Yêu cầu vừa trang trả muộn không ghi đè zoom tay mới. Citation mới được ưu tiên |
+| Word/Markdown | ID vùng nguồn, ordinal, offset tương đối, fingerprint representation | Lấy trang đầu và tối đa một cửa sổ 40 vùng quanh chỗ đọc; không tải toàn văn để tìm vị trí. Nếu cửa sổ bổ sung lỗi hoặc anchor mất, vẫn mở phần đầu và báo rõ vị trí cũ không sẵn sàng |
+| Excel | Trang tính, vùng ô đã tải thành công, ô chọn và vị trí cuộn hai chiều, fingerprint representation | Chờ đúng sheet/range trước khi phục hồi. Vùng nhập lỗi không thay snapshot vùng hợp lệ. Sheet đã ẩn/mất thì về sheet hiển thị đầu tiên và báo lý do; sheet ẩn chỉ mở bằng citation hiện hành. Giữ highlight ô cũ nhưng không tự cuộn về ô đó khi phục hồi |
+
+Các snapshot chỉ chứa metadata vị trí; không sao chép nội dung tài liệu, file, artifact hoặc signed URL vào readerMemory. Word/Markdown/Excel chỉ phục hồi khi fingerprint representation còn khớp; bản đọc lại có cấu trúc mới bắt đầu ngữ cảnh nguồn mới. PDF dùng bản gốc bất biến và version scope. Callback từ sheet cũ bị hủy hiệu lực ngay lúc đổi sheet, tránh đổi lại range sau response muộn. Nút Làm mới chụp vị trí hiện tại trước khi làm cache mất hiệu lực. Giữ DOM và nội dung đã mở khi cùng representation; cập nhật tại chỗ, không unmount reader chỉ vì đang làm mới. Chỉ thay ngữ cảnh viewer khi account/document/version/representation đổi. Không dùng lại vị trí cũ từ lúc vừa mở file. Tabs Excel có một Tab stop, ←/→/Home/End đổi trang tính và focus theo lựa chọn.
+
+Giới hạn còn lại: chưa giữ vị trí qua reload/đổi thiết bị; chưa giữ cuộn ngang riêng của từng bảng Word/Markdown hoặc toàn bộ các range của mọi sheet. Mô tả này không có nghĩa browser acceptance đa định dạng đã hoàn tất; các luồng mới có regression component, cần nghiệm thu với file thật và màn hình thật.
+
+Composer dùng đúng giới hạn API `SessionQuestionRequest.question.maxLength = 2000`. Đếm code point Unicode để đồng nhất Python/backend, tính sau trim khi gửi. Khi vượt giới hạn, giữ nguyên nội dung, chỉ rõ lỗi cạnh ô nhập, hiện số ký tự và không gửi. Không cắt nội dung paste một cách âm thầm. Ở ngưỡng hợp lệ, Enter gửi; Shift+Enter xuống dòng; IME tiếng Việt hoàn tất từ trước khi gửi như cũ. Kiểm thử HTTP thật ngày 09/12: OpenAPI xác nhận 2000; câu 2001 ký tự nhận 422 và không tạo thêm user/assistant message. Đây là test validation, không phải test provider AI.
+
+### 10.7. Phạm vi phím tắt và ưu tiên focus
+
+Phím ←/→ đổi trang và Escape tắt đánh dấu chỉ tác động khi focus ở vùng PDF còn hiển thị. Vùng PDF là một Tab stop có focus ring; input, bảng, card và control đã xử lý event được ưu tiên. Không bắt phím từ chat, mốc câu hỏi, tab hoặc panel bị hidden/inert. Mã cũ đã xét defaultPrevented cho mũi tên, nhưng xét sau nhánh Escape và vẫn nhận phím ở ngoài PDF. Regression tái hiện 3 lỗi trước khi sửa: arrow từ control ngoài đổi trang, Escape ngoài xóa đánh dấu, Escape đã được control con xử lý vẫn bị xử lý lần nữa.
+
+Ctrl+K, / và ? của App Shell không giành focus khi có dialog modal. Ctrl+K/Cmd+K trong modal còn phải preventDefault: chỉ return sẽ để Chrome chuyển focus lên thanh địa chỉ. Lỗi này đã quan sát trên browser; regression kiểm cả việc hủy hành vi mặc định, phần kiểm lại Chrome sau sửa chưa hoàn tất do người dùng dừng Computer Use. Khi dialog đóng, focus trở về control mở theo quy tắc chung. Test mở hộp Đổi tên và nhấn Ctrl+K phải giữ input trong dialog, không chuyển sang tìm kiếm sidebar phía sau. Các biện pháp này thực thi quyền kiểm soát và ưu tiên đúng ngữ cảnh; không thay thế kiểm tra thứ tự Tab/scroll/focus thật trên browser.
+
+### 10.8. Phục hồi lỗi mở PDF
+
+Không để người dùng phải reload cả website khi chỉ một PDF lỗi. Thông báo tại vùng tài liệu có tiêu đề “Chưa mở được tài liệu”, hướng dẫn thử lại hoặc dùng bản PDF khác và nút “Thử lại”. Không đưa stack trace, đường dẫn nội bộ hoặc URL từ thư viện PDF lên nội dung chính. Lỗi nằm cùng ô grid với viewer, không chèn vào dòng chảy trang để làm đổi vị trí cuộn.
+
+| Tình huống | Hành vi | Bằng chứng nghiệm thu |
+|---|---|---|
+| Download/parse/render lỗi | Giữ chat/draft; chỉ vùng tài liệu báo lỗi | Component mô phỏng network và getPage lỗi; không hiện URL kỹ thuật |
+| Bấm Thử lại | Thay PDF task của đúng file, hủy request/render cũ, tải lại bytes của file đó | Không xóa cache file khác; request cũ bị abort, response cũ không ghi đè cache mới |
+| Đang mở lại | Hiện spinner và “Đang mở tài liệu…”; không có nút gửi lại trùng trong lúc chuyển trạng thái | Focus quay về vùng PDF ngay, không đợi một callback RAF có thể giành focus muộn |
+| Trang mới chưa vẽ xong/lỗi | Không trình bày canvas trang trước như thể đó là trang mới | Trang chưa sẵn sàng/đã lỗi không nhận focus hoặc click vào overlay nguồn; trang số N chỉ hiện khi vẽ đúng N |
+| Lỗi ở trang đang định đọc | Retry đúng trang đích và mức zoom người dùng đã chọn | Clamp theo PDF mới tải; nếu cùng trang thì khôi phục tỷ lệ cuộn cũ |
+| 401 của identity cũ về muộn | Bỏ phản hồi cũ trước khi xử lý auth-required | Không đăng xuất/hiện login cho account mới, không xóa cache mới |
+| PDF trên 48 MiB | Không lưu vào cache bytes, không tạo thêm bản sao toàn tệp chỉ để trả vào worker | Tránh thêm một allocation cỡ tệp; đây không phải tuyên bố toàn bộ viewer có bộ nhớ cố định |
+
+Kiểm thử component/bộ nhớ đã qua. Chưa có bằng chứng browser cho recovery với R2 mất mạng hoặc PDF hỏng thật; còn trong gate HCI-01/U04. Các thao tác retry không gọi AI, không tạo extraction/job mới và không thay original.
+
+### 10.9. Tải tiếp, làm mới và mất quyền ở reader native
+
+Giữ vùng đọc ổn định khi tác vụ mạng phụ thất bại. Word/Markdown không dùng lỗi tải tiếp để che toàn bộ văn bản đã mở. Excel không xóa bảng đang xem chỉ vì yêu cầu làm mới metadata thất bại. Đây là trạng thái trong cùng reader, không phải scene/route mới.
+
+| Tình huống | Nội dung còn hiển thị | Phản hồi và thao tác tiếp |
+|---|---|---|
+| Tải thêm nội dung | Giữ đoạn/bảng đang đọc và offset cuộn | Nút Đang tải… khóa gửi trùng. Lỗi hiện tại footer, có Thử tải tiếp đúng cursor cũ |
+| Làm mới cùng representation | Giữ các vùng đã mở và bảng tính hiện tại | Thông báo Đang cập nhật; request thành công merge theo ID. Không reset về đầu hoặc bỏ các cửa sổ source đã tải |
+| Mạng lỗi/timeout/5xx khi làm mới | Giữ dữ liệu đã xem của cùng account/version | Banner “Chưa cập nhật được…” và Thử lại, không đổi thành empty state |
+| Server trả mất quyền/xóa tài liệu | Ẩn nội dung, sheet và ô đã xem; xóa cache nguồn của file | Báo “Tài liệu không còn truy cập được”; không giữ nội dung cũ như một bản refresh tạm lỗi |
+| Sheet không tồn tại, `XLSX_SHEET_NOT_FOUND` | Xử lý tại vùng ô, không tự coi cả tài liệu đã bị xóa | Cho đổi sheet hoặc làm mới; không gán lỗi sheet thành lỗi toàn hệ thống |
+| Chuyển account/document trong lúc đang tải | Hủy và vô hiệu callback/ghi cache cũ | Không hiện lỗi hủy ở tài liệu mới; request bị hủy không tự gửi lại |
+
+Mọi nội dung được giữ phải cùng fingerprint representation. Refresh nguồn không cho phép bỏ kiểm quyền server; danh tính đổi hoặc lỗi quyền có hiệu lực ngay ở giao diện. Việc giữ dữ liệu đã tải khi mất mạng không đồng nghĩa có chế độ offline được bảo đảm.
+
+### 10.10. Danh tính, đăng nhập và request không còn hợp lệ
+
+- Sai email/mật khẩu là lỗi ngay tại form, không xóa phiên khách, tài liệu hoặc draft trước đó. Kiểm tra mật khẩu hiện tại trong Cài đặt cũng không tự coi sai mật khẩu là đã đăng xuất.
+- Khi tab khác đổi tài khoản, đóng reader cũ, xóa cache UI, hỏi lại `/auth/me` rồi mở bằng user server trả về. Không chỉ thay nhãn avatar trong khi còn data của user trước. Không gửi ngược thông báo giữa các tab thành vòng lặp; nonce được nhớ có giới hạn.
+- Logout có trạng thái Đang đăng xuất. Chỉ hiện Đã đăng xuất sau khi server xác nhận hoặc trả session đã kết thúc. Mất mạng/5xx hiện “Chưa đăng xuất được…” và cho thử lại; không giả rằng server đã revoke cookie.
+- App subtree gắn với user ID. Đổi identity tháo nội dung cũ ngay; update tên cùng user không reset reader. Auth check/action cũ không được ghi đè identity mới; password/reset token trong form được xóa khi identity đổi.
+- HTTP mặc định có deadline 30 giây cho cả headers và body; đường upload multipart cũ có budget riêng 180 giây. AI chạy bằng job riêng, không kéo deadline mọi request metadata thành thời gian chờ model. Hủy do chuyển màn hình/identity có loại CANCELLED, không báo là timeout.
+- Phản hồi 200 không parse được JSON phải báo lỗi, không biến thành `{}` rồi hiển thị như chưa có dữ liệu. 204 không yêu cầu JSON. Query bị hủy/clear không tự chạy lại bằng closure của account cũ.
+
+Nghiệm thu bằng test scene dùng client thật với fetch và BroadcastChannel được kiểm soát: guest đăng nhập sai vẫn về guest; tab khác đổi Alice → Bob hoặc logout; logout lỗi không báo thành công; echo broadcast không tạo auth loop; subtree cũ bị bỏ khi phiên kết thúc. Đây là test logic component, chưa phải thử hai cửa sổ browser với cookie thật.
+
+
+### 10.11. Mở căn cứ Word/Markdown/Excel có phản hồi và đúng vị trí
+
+Đây là trạng thái trong reader hiện có. Căn cứ thiết kế: báo rõ hệ thống đang làm gì, không đánh tráo nguồn khi một vị trí không còn mở được, và cho thử lại ngay tại nơi lỗi. Không tạo một scene kỹ thuật hoặc bắt người dùng tải lại cả website.
+
+| Tình huống | Phản hồi và dữ liệu hiển thị | Nghiệm thu |
+|---|---|---|
+| Citation Word/Markdown đã có trong phần đang mở | Cuộn tới đoạn/ô bảng và đánh dấu; không gọi thêm API chỉ để lấy lại đoạn đã có | Giữ cùng source-region ID; có kiểm thử không phát detail request |
+| Citation ngoài phần đã tải | Hiện “Đang mở vị trí được trích dẫn…” phía trên vùng đọc; giữ nội dung hiện tại | Một detail request cho mỗi lần chọn; sau đó một cửa sổ tối đa 40 vùng. Nếu byte budget cắt trước đích, được lấy thêm đúng một vùng tại ordinal |
+| Tra cứu nguồn thất bại | “Chưa mở được vị trí trích dẫn…” và “Thử mở vị trí” | Không dùng quote do UI mang theo làm nguồn đã xác minh; không biến cả tài liệu thành lỗi hoặc rỗng |
+| Nguồn đã xác minh nhưng thiếu ordinal/cửa sổ hiện tại | Hiện đoạn trích riêng có nhãn “CĂN CỨ ĐƯỢC TRÍCH” và giải thích chưa mở được vị trí trong tài liệu | Cuộn tới đoạn trích này; không đánh dấu một đoạn khác là đúng nguồn; thử lại có thể tải lại cửa sổ thay vì lặp cache lỗi |
+| Chọn nguồn B khi A đang tải | B là ý định mới nhất, A bị hủy/bỏ kết quả | A trả muộn không đổi đánh dấu, đoạn trích hoặc nội dung của B. Đổi version/account cũng vô hiệu kết quả cũ |
+| Citation không tồn tại | Lỗi tại citation; vẫn giữ tài liệu | 404 SOURCE_REGION_NOT_FOUND không tự coi là tài liệu đã xóa. 401/403/410 hoặc document/session không tồn tại thì ẩn nội dung theo mục 10.9 |
+| Excel: sheet mất, địa chỉ sai hoặc citation ghi rõ version khác | Thông báo riêng bằng tiếng Việt; giữ sheet đang đọc | Không chọn sheet đầu tiên rồi gán vùng của sheet bị mất; không gửi range với cột sau XFD hoặc dòng sau 1.048.576 |
+| Excel: vùng đích ở mép workbook | Mở cửa sổ 8 cột × 12 dòng trong giới hạn workbook | Ô cuối XFD1048576 dùng XEW1048565:XFD1048576; địa chỉ có dấu $ được chuẩn hóa cho UI |
+| Excel: mở vùng lỗi | Giữ bảng đã mở của cùng sheet, hiện lỗi và “Thử mở vùng ô” | Thử lại đúng sheet/range vừa thất bại, bỏ cache sai; response thuộc sheet khác không được coi là thành công |
+| Excel: citation trỏ vào ô bị phủ bởi vùng gộp | Giữ địa chỉ được trích trong phần chi tiết, đánh dấu ô gốc và giải thích vùng gộp | Không biến ô bị phủ thành một số liệu trống hoặc thay ID đầu vào của câu trả lời |
+| Vùng gộp vượt xa cửa sổ đang xem | Chỉ vẽ phần giao với cửa sổ; nếu ô gốc ở ngoài, có “Mở ô gốc” | Không duyệt toàn bộ hàng/cột của vùng gộp. Placeholder không tạo citation hay giá trị giả |
+
+Vùng đọc native và vùng ô có thể nhận focus bằng Tab, có outline rõ, vẫn cuộn được bằng bàn phím. Khi bấm thử lại, focus chuyển về vùng đọc ngay trong thao tác; response trả muộn chỉ cuộn, không giành focus từ nơi người dùng vừa chuyển tới. Mobile giữ banner có xuống dòng/nút chạm đủ lớn; không mở thêm panel chồng lên chat. Light/dark dùng cùng token trạng thái và có nhãn chữ ngoài màu.
+
+Hợp đồng: ordinal chỉ hợp lệ nếu artifact đã kiểm hash trùng artifact đang hoạt động. Nguồn lịch sử hoặc sidecar vẫn đọc được theo quyền nhưng có thể không có ordinal; UI phải trình bày rõ đoạn trích riêng. Lượt này đã kiểm component và API/Supabase/R2; chưa nghiệm thu hình ảnh browser mới cho các tình huống lỗi/ô gộp. Xem [Plan 28, mục 13](docs/PLAN/28-latency-conversation-and-interaction.md#13-citation-native-và-vị-trí-trong-nguồn-thật).
+
+
+### 10.12. Cache đọc và sửa số liệu đáng tin cậy
+
+Mục đích: quay lại tài liệu nhanh mà không dùng nhầm số liệu hoặc che giấu lỗi. Số liệu/tóm tắt là dữ liệu đọc của một phiên bản; thao tác lưu sửa là request ghi riêng, không cache như GET.
+
+| Tác vụ/trạng thái | Thiết kế tương tác | Nghiệm thu |
+|---|---|---|
+| A → B → A | Hiện lại số liệu/tóm tắt đã đọc trong 30 giây; cache theo account/session/document/version/run/artifact | Không gọi lại hai GET trong cửa sổ fresh. B không nhận một frame số liệu của A |
+| Quá 30 giây, cửa sổ nhận focus hoặc Làm mới | Tải lại khi cache stale; refresh đang xem giữ dữ liệu cùng fingerprint | Không coi cache là cập nhật thời gian thực tự động. Không tạo AI job chỉ vì mở lại file |
+| Cache lớn | Tối đa 12 resource entry; 4 MiB mỗi entry, tổng 8 MiB payload UTF-8 | Bỏ entry quá lớn khỏi cache nhưng view hiện tại vẫn đọc được. Budget này không phải tổng heap browser |
+| Đổi identity/xóa file | Xóa resource cache, hủy/bỏ callback cũ | Không hiện dữ liệu đã bỏ quyền; retry rõ ràng kiểm server lại |
+| Sửa số liệu được server xác nhận | Cập nhật ô ngay, refresh GET và phát sự kiện theo đúng owner/session/document tới view/tab khác | Không dựa vào giá trị client để ghi đè lịch sử; request vẫn gửi expected revision |
+| Save của file cũ trả về sau chuyển file | Vô hiệu cache của file cũ; không ghi ô/toast thành công cho file mới | Có regression giữ B trong khi ACK của A về muộn |
+| GET số liệu lỗi | Banner “Chưa tải được…” hoặc “Chưa cập nhật được…” cùng Thử tải số liệu | Không dùng lỗi mạng làm trạng thái “không có số nào”; dữ liệu cũ cùng scope còn đọc được khi lỗi tạm |
+| Không có dữ liệu sau GET thành công | “Chưa có số liệu để hiển thị”; vẫn hỏi tài liệu được | Response 200 sai cấu trúc phải là INVALID_RESPONSE, không thành empty |
+| Bộ lọc Chỉ bảng không có kết quả | Giải thích và nút Xem tất cả số liệu nếu văn bản có số | Không bắt người dùng tự đoán bộ lọc đang che dữ liệu |
+| Tổng quan GET lỗi | Thử tải tóm tắt chỉ GET; giữ bản đã mở nếu còn cùng nguồn | Không biến retry mạng thành yêu cầu AI mới. Tạo tóm tắt là hành động riêng, khóa gọi trùng |
+| Correction đến lúc đang tạo tổng quan | Chờ một POST đang chạy, sau đó đọc lại state server | Không kẹt loading và không tạo POST thứ hai do invalidation |
+
+Bảng Số liệu là **inspector không khóa trang**: vùng phụ cho xem/sửa, không phải modal. Có label landmark, focus vào nút đóng khi mở nếu người dùng chưa chuyển focus, Escape chỉ xử lý khi ở trong inspector. Có thể nhìn và tương tác vị trí PDF phía sau; không khai aria-modal rồi để focus đi ra ngoài. Dùng Tab bình thường, không trap focus như hộp xác nhận xóa. Trên mobile inspector rộng tối đa viewport, có cuộn riêng và nút đóng rõ.
+
+Form sửa giữ nguyên số/ghi chú khi lỗi. Trong giai đoạn kiểm và lưu, khóa input, lựa chọn cách đọc, Hủy và đóng inspector/cell card; hiển thị “Đang kiểm tra…” hoặc “Đang lưu…”. Một ref khóa đồng bộ ngăn submit hai lần trước render. Preview cũ bị hủy khi gõ lại; đổi revision xóa preview nhưng giữ phần người dùng đang sửa. Conflict yêu cầu đọc revision mới và kiểm lại, không gửi lại âm thầm. Request ghi đã gửi có thể vẫn commit khi rời app; ACK phải vô hiệu cache đúng file, không được coi đóng form là đã hủy ghi trên server.
+
+Lịch sử sửa có loading, lỗi và Thử tải lịch sử ngay tại hàng số liệu; lỗi lịch sử không làm mất giá trị hiện tại. Response muộn sau khi đổi căn cứ bị hủy/bỏ. Việc sửa số liệu native Word/Markdown/Excel vẫn chưa được nối revision graph đầy đủ; inspector này hiện dành cho PDF, không hiển thị nút Sửa giả cho các định dạng khác.
+
+### 10.13. Trạng thái xử lý không có phần trăm giả
+
+Backend hiện báo queued/processing/ready/failed, chưa cung cấp tổng đơn vị đã làm/tổng đơn vị cần làm. Reader dùng spinner và tên giai đoạn tương ứng; khi processing có thời gian đã xử lý, không dùng thời gian/số trang để dựng phần trăm 0–95%. Đồng hồ không phải countdown hoặc cam kết thời gian xong, có nhãn “Chưa có ước tính thời gian hoàn tất”. Queued không hiển thị đồng hồ thực thi. Thông báo live không đọc lại mỗi giây; elapsed có aria-live=off. Người dùng vẫn đọc file, soạn câu hỏi và chuyển tài liệu.
+
+Nghiệm thu: không có aria-valuenow hoặc progressbar mang giá trị ước đoán, không báo ready khi chỉ hết thời gian ước tính. Trạng thái upload có bytes thật vẫn theo luồng upload hiện hành. Các yêu cầu cơ sở và bằng chứng mới tại [Plan 28 mục 14](docs/PLAN/28-latency-conversation-and-interaction.md#14-đổi-tài-liệu-và-sửa-số-liệu-đợt-triển-khai-tiếp).

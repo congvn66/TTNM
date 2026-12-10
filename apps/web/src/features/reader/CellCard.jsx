@@ -12,6 +12,9 @@ import { differsFromReading, formatNumber, scrollBehavior, valueWithUnit } from 
  */
 export function CellCard({ cell, evidences, paragraph = null, notes, checks, basePath, narrow, onClose, onAsk, onGotoAnswer, onGotoCheck, onDismissCheck = null, onSaved, onConflict }) {
   const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const markSaving = (value) => { savingRef.current = value; setSaving(value); };
   const ref = useRef(null);
   useEffect(() => { setEditing(false); }, [cell.evidence_key]);
   useEffect(() => {
@@ -35,15 +38,15 @@ export function CellCard({ cell, evidences, paragraph = null, notes, checks, bas
   const shown = value != null ? valueWithUnit(cell) : raw && !/^[-–—.]+$/.test(raw) ? `«${raw}»` : "—";
   const spoken = value != null ? valueWithUnit(cell) : raw ? `chưa rõ, PDF ghi ${raw}` : "không có số";
 
-  return <div ref={ref} tabIndex={-1} className={`rd-cellcard${narrow ? " sheet" : ""}`} role="dialog" aria-label={`${name}: ${spoken}`}>
+  return <div ref={ref} tabIndex={-1} className={`rd-cellcard${narrow ? " sheet" : ""}`} onKeyDownCapture={(event) => { if (event.key === "Escape" && savingRef.current) { event.preventDefault(); event.stopPropagation(); } }} role="dialog" aria-label={`${name}: ${spoken}`}>
     <div className="rd-cellcard-head">
       <div><b className={value == null && shown !== "—" ? "raw" : undefined}>{shown}</b><span>{name} · trang {cell.page_number}</span></div>
-      <button type="button" className="rd-icon-button" onClick={onClose} aria-label="Đóng">×</button>
+      <button type="button" className="rd-icon-button" onClick={() => { if (!savingRef.current) onClose(); }} disabled={saving} aria-label="Đóng">×</button>
     </div>
     {edited && <p className="rd-cellcard-status">Đã sửa · gốc «{cell.raw_text || formatNumber(cell.original_numeric_value)}»</p>}
     {!edited && cellUnsure(cell) && <p className="rd-cellcard-status unsure"><i className="rd-mark unsure" aria-hidden="true">?</i>{value == null ? "Chưa rõ là số nào, xem trên trang rồi sửa nếu cần" : "Có thể đọc sai"}</p>}
     {editing
-      ? <EditForm evidence={cell} all={evidences} basePath={basePath} onCancel={() => setEditing(false)} onConflict={onConflict} onSaved={(item, result) => { setEditing(false); onSaved(item, result); }} />
+      ? <EditForm key={cell.evidence_key} evidence={cell} onBusyChange={markSaving} all={evidences} basePath={basePath} onCancel={() => setEditing(false)} onConflict={onConflict} onSaved={(item, result) => { setEditing(false); onSaved(item, result); }} />
       : <>
         {sentence && <section><h4>Trong đoạn văn</h4><p className="rd-cellcard-quote">{sentence.before}<mark>{sentence.number}</mark>{sentence.after}</p></section>}
         {lines.length > 0 && <section><ul>{lines.map((line, index) => <li key={index} className={line.bad ? "bad" : line.unusual ? "unusual" : ""}>{line.bad && <i className="rd-mark bad" aria-hidden="true">!</i>}{line.unusual && !line.bad && <span>Đáng chú ý: </span>}{line.text}</li>)}</ul></section>}

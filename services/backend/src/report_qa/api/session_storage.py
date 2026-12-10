@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import threading
+import time
 from hashlib import sha256
 from datetime import datetime, timezone
 from pathlib import Path
@@ -161,7 +162,20 @@ def write_text_atomically(path: Path, data: str) -> None:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    # Windows may briefly deny replacing a file while another handle (for
+    # example, an antivirus scanner) is closing it. Retry only that transient
+    # publish error; the destination remains untouched until replace succeeds.
+    try:
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def save_catalog(catalog: dict[str, Any]) -> None:

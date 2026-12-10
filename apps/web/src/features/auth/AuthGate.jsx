@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { clearQueryCache } from "../../shared/api/queryCache.js";
 import "../reader/reader.css";
@@ -12,6 +12,29 @@ export const MOVED_KEY = "sourcelens-moved-reports";
 const modeOf = (path) => (path === "/register" ? "register" : path === "/forgot-password" ? "forgot" : path === "/reset-password" ? "reset" : "login");
 
 const ACCOUNT_PAGES = ["/app/library", "/app/settings"];
+// Credential mistakes are local form errors, not evidence that the current guest session ended.
+const authRequest = (path, options = {}) => request(path, { ...options, notifyUnauthorized: false });
+const identityNotices = new Set();
+function rememberIdentity(nonce) {
+  if (!nonce) return true;
+  if (identityNotices.has(nonce)) return false;
+  identityNotices.add(nonce);
+  while (identityNotices.size > 32) identityNotices.delete(identityNotices.values().next().value);
+  return true;
+}
+
+function announceIdentityChanged(reload = true) {
+  const nonce = crypto.randomUUID();
+  rememberIdentity(nonce);
+  window.dispatchEvent(new CustomEvent("sourcelens:identity-changed", { detail: { reload, nonce } }));
+  if ("BroadcastChannel" in window) {
+    try {
+      const channel = new BroadcastChannel("sourcelens-session-events");
+      channel.postMessage({ type: "identity", reload, nonce });
+      channel.close();
+    } catch { /* cross-tab cache invalidation is best-effort */ }
+  }
+}
 
 /**
  * Leave the sign-in address for the page the person came from (or the reader).
@@ -76,14 +99,14 @@ function AuthMark() {
 }
 
 /** A short confirmation after signing up, shown over the page the person returns to. */
-function AuthNotice({ text, onClose }) {
+function AuthNotice({ text, kind = "success", onClose }) {
   useEffect(() => {
-    if (!text) return undefined;
-    const timer = window.setTimeout(onClose, 6000);
+    if (!text || kind === "busy") return undefined;
+    const timer = window.setTimeout(onClose, kind === "error" ? 9000 : 6000);
     return () => window.clearTimeout(timer);
-  }, [text, onClose]);
+  }, [text, kind, onClose]);
   if (!text) return null;
-  return <div className="auth-toast" role="status"><span aria-hidden="true">✓</span><p>{text}</p><button type="button" aria-label="Đóng" onClick={onClose}>×</button></div>;
+  return <div className={`auth-toast ${kind}`} role={kind === "error" ? "alert" : "status"}><span aria-hidden="true">{kind === "busy" ? <i className="rd-spinner" /> : kind === "error" ? "!" : "✓"}</span><p>{text}</p><button type="button" aria-label="Đóng" onClick={onClose}>×</button></div>;
 }
 
 /**
@@ -101,16 +124,25 @@ export default function AuthGate({ children }) {
   const [success, setSuccess] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [notice, setNotice] = useState("");
+  const [noticeKind, setNoticeKind] = useState("success");
+  const alive = useRef(true);
+  const checkSequence = useRef(0);
+  const checkController = useRef(null);
+  const actionSequence = useRef(0);
+  const actionBusy = useRef(false);
   const closeNotice = useCallback(() => setNotice(""), []);
 
   /** Ask the server who is signed in, giving up after BOOT_TIMEOUT_MS with the reason. */
   const checkSession = useCallback((isActive = () => true) => {
-    const controller = new AbortController();
+    checkController.current?.abort();
+    const controller = new AbortController(); checkController.current = controller;
+    const sequence = ++checkSequence.current;
+    const current = () => alive.current && sequence === checkSequence.current && isActive();
     const timer = window.setTimeout(() => controller.abort(), BOOT_TIMEOUT_MS);
-    return request("/api/v1/auth/me", { signal: controller.signal })
-      .then((body) => isActive() && setState({ status: "authenticated", user: body.user }))
+    return authRequest("/api/v1/auth/me", { signal: controller.signal })
+      .then((body) => current() && setState({ status: "authenticated", user: body.user }))
       .catch((reason) => {
-        if (!isActive()) return;
+        if (!current()) return;
         if (reason?.status === 401) setState({ status: "public", user: null });
         else setState({ status: "unavailable", user: null, reason: bootFailure(reason, controller.signal.aborted) });
       })
@@ -118,22 +150,35 @@ export default function AuthGate({ children }) {
   }, []);
 
   useEffect(() => {
-    let active = true;
-    checkSession(() => active);
-    return () => { active = false; };
+    alive.current = true;
+    checkSession();
+    return () => { alive.current = false; checkSequence.current += 1; checkController.current?.abort(); };
   }, [checkSession]);
 
-  // A 401 on any other call means the session ended (expired, signed out in
-  // another tab, cookie not sent): ask again so the app drops to signed out.
   useEffect(() => {
-    if (state.status !== "authenticated") return undefined;
-    const onRequest = (event) => {
-      const { status, path: requestPath = "" } = event.detail ?? {};
-      if (status === 401 && !requestPath.startsWith("/api/v1/auth/")) checkSession();
+    const changed = () => {
+      checkSequence.current += 1; checkController.current?.abort();
+      actionSequence.current += 1; actionBusy.current = false; setBusy(false);
+      setForm((current) => ({ ...current, password: "", token: "" }));
+      setError(""); setSuccess("");
     };
-    window.addEventListener("sourcelens:request", onRequest);
-    return () => window.removeEventListener("sourcelens:request", onRequest);
-  }, [state.status, checkSession]);
+    window.addEventListener("sourcelens:identity-changed", changed);
+    let channel;
+    if ("BroadcastChannel" in window) {
+      try {
+        channel = new BroadcastChannel("sourcelens-session-events");
+        channel.onmessage = ({ data }) => {
+          if (data?.type !== "identity" || !rememberIdentity(data.nonce)) return;
+          clearQueryCache(); setNotice("");
+          // Translate the remote change once; never rebroadcast it back to other tabs.
+          window.dispatchEvent(new CustomEvent("sourcelens:identity-changed", { detail: data }));
+          setState({ status: "checking", user: null });
+          checkSession();
+        };
+      } catch { /* server authorization remains authoritative without cross-tab support */ }
+    }
+    return () => { window.removeEventListener("sourcelens:identity-changed", changed); channel?.close(); };
+  }, [checkSession]);
 
   useEffect(() => {
     const follow = () => { setPath(window.location.pathname); setMode(modeOf(window.location.pathname)); };
@@ -164,35 +209,48 @@ export default function AuthGate({ children }) {
   /** Become a guest: called on the first upload, so a visitor who only looks creates nothing. */
   const startGuest = async () => {
     if (state.user) return state.user;
-    const body = await request("/api/v1/auth/guest", { method: "POST" });
+    const action = actionSequence.current;
+    const body = await authRequest("/api/v1/auth/guest", { method: "POST" });
+    if (!alive.current || action !== actionSequence.current) throw new DOMException("Identity changed", "AbortError");
     clearQueryCache();
+    announceIdentityChanged();
     setState({ status: "authenticated", user: body.user });
     return body.user;
   };
 
   useEffect(() => {
-    const onAuthRequired = () => { clearQueryCache(); setState({ status: "public", user: null }); };
+    const onAuthRequired = () => { clearQueryCache(); setNotice(""); announceIdentityChanged(false); setState({ status: "public", user: null }); };
     window.addEventListener("sourcelens:auth-required", onAuthRequired);
     return () => window.removeEventListener("sourcelens:auth-required", onAuthRequired);
   }, []);
 
   const signOut = async () => {
-    setBusy(true);
+    if (actionBusy.current) return false;
+    const action = ++actionSequence.current;
+    actionBusy.current = true; setBusy(true); setNoticeKind("busy"); setNotice("Đang đăng xuất…");
     try {
-      await request("/api/v1/auth/logout", { method: "POST" });
+      await authRequest("/api/v1/auth/logout", { method: "POST" });
+    } catch (reason) {
+      if (!alive.current || action !== actionSequence.current) return false;
+      if (reason?.status !== 401) {
+        setNoticeKind("error"); setNotice("Chưa đăng xuất được. Kiểm tra kết nối rồi thử lại.");
+        return false;
+      }
     } finally {
-      setBusy(false);
-      clearQueryCache();
-      setState({ status: "public", user: null });
-      window.history.replaceState({}, "", "/");
-      setPath("/");
+      if (action === actionSequence.current) { actionBusy.current = false; if (alive.current) setBusy(false); }
     }
+    if (!alive.current || action !== actionSequence.current) return false;
+    clearQueryCache(); announceIdentityChanged();
+    setState({ status: "public", user: null });
+    setNoticeKind("success"); setNotice("Đã đăng xuất");
+    window.history.replaceState({}, "", "/"); setPath("/");
+    return true;
   };
 
   if (state.status === "checking") return <BootScreen />;
   if (!showForm && (state.status === "authenticated" || state.status === "public")) {
     const props = { user: state.user, signOut, startGuest, openSignIn, updateUser };
-    return <>{typeof children === "function" ? children(props) : children}<AuthNotice text={notice} onClose={closeNotice} /></>;
+    return <Fragment key={state.user?.id ?? "public"}>{typeof children === "function" ? children(props) : children}<AuthNotice text={notice} kind={noticeKind} onClose={closeNotice} /></Fragment>;
   }
   if (state.status === "unavailable" || state.status === "retrying") {
     const retrying = state.status === "retrying";
@@ -215,27 +273,38 @@ export default function AuthGate({ children }) {
     setFieldErrors(errors);
     const firstInvalid = Object.keys(errors)[0];
     if (firstInvalid) { event.currentTarget.elements.namedItem(firstInvalid)?.focus(); return; }
+    if (actionBusy.current) return;
+    const action = ++actionSequence.current; actionBusy.current = true;
+    const perform = async (path, options) => {
+      const body = await authRequest(path, options);
+      if (!alive.current || action !== actionSequence.current) throw new DOMException("Identity changed", "AbortError");
+      return body;
+    };
     setBusy(true); setError("");
     try {
       if (mode === "forgot") {
-        await request("/api/v1/auth/forgot-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: form.email }) });
+        await perform("/api/v1/auth/forgot-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: form.email }) });
         setSuccess("Nếu email đã đăng ký, bạn sẽ nhận được liên kết đặt lại.");
       } else if (mode === "reset") {
-        const body = await request("/api/v1/auth/reset-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: form.token, password: form.password }) });
+        const body = await perform("/api/v1/auth/reset-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: form.token, password: form.password }) });
         clearQueryCache();
+        announceIdentityChanged();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       } else {
-        const body = await request(`/api/v1/auth/${mode}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mode === "register" ? form : { email: form.email, password: form.password }) });
+        const body = await perform(`/api/v1/auth/${mode}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mode === "register" ? form : { email: form.email, password: form.password }) });
         if (body.moved_reports) { try { sessionStorage.setItem(MOVED_KEY, String(body.moved_reports)); } catch { /* storage blocked */ } }
-        if (mode === "register") setNotice("Đã tạo tài khoản");
+        if (mode === "register") { setNoticeKind("success"); setNotice("Đã tạo tài khoản"); }
         clearQueryCache();
+        announceIdentityChanged();
         setState({ status: "authenticated", user: body.user });
         setPath(leaveAuthPath());
       }
     } catch (reason) {
-      setError(reason.message);
-    } finally { setBusy(false); }
+      if (alive.current && action === actionSequence.current && reason?.name !== "AbortError") setError(reason.message);
+    } finally {
+      if (action === actionSequence.current) { actionBusy.current = false; if (alive.current) setBusy(false); }
+    }
   };
 
   const fieldErrorId = (name) => `auth-${name}-error`;

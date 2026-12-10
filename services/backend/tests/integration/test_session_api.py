@@ -97,6 +97,9 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
         "/api/v1/sessions/{session_id}/documents",
         "/api/v1/sessions/{session_id}/documents/{document_id}",
         "/api/v1/sessions/{session_id}/documents/{document_id}/file",
+        "/api/v1/sessions/{session_id}/documents/{document_id}/source",
+        "/api/v1/sessions/{session_id}/documents/{document_id}/source-regions/{source_region_id}",
+        "/api/v1/sessions/{session_id}/documents/{document_id}/sheets/{sheet_name}/range",
         "/api/v1/sessions/{session_id}/documents/{document_id}/extraction",
         "/api/v1/sessions/{session_id}/documents/{document_id}/evidences",
         "/api/v1/sessions/{session_id}/documents/{document_id}/brief",
@@ -111,12 +114,16 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
         "/api/v1/jobs/{job_id}/retry",
         "/api/v1/projects/{project_id}/folders",
         "/api/v1/folders/{folder_id}",
+        "/api/v1/trash",
+        "/api/v1/trash/{operation_id}/restore",
         "/api/v1/projects",
         "/api/v1/projects/{project_id}",
         "/api/v1/projects/{project_id}/library",
         "/api/v1/sessions/{session_id}/project",
         "/api/v1/projects/{project_id}/documents/{document_id}",
+        "/api/v1/projects/{project_id}/documents/{document_id}/project",
         "/api/v1/projects/{project_id}/documents",
+        "/api/v1/folders/{folder_id}/project",
         "/api/v1/auth/sessions",
         "/api/v1/auth/sessions/{session_id}",
         "/api/v1/auth/sessions/revoke-others",
@@ -131,6 +138,10 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
         "/api/v1/settings/profile",
         "/api/v1/settings/preferences",
         }
+    trash = schema["paths"]["/api/v1/trash"]["get"]
+    assert trash["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TrashListResponse")
+    restore = schema["paths"]["/api/v1/trash/{operation_id}/restore"]["post"]
+    assert restore["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("RestoreRequest")
     assert schema["paths"]["/api/v1/sessions/{session_id}/messages"]["post"]["summary"] == (
         "Ask a grounded document question"
     )
@@ -142,7 +153,7 @@ def test_health_docs_and_openapi_expose_only_the_main_flow() -> None:
     )
     assert {"get", "patch", "delete"} <= set(schema["paths"]["/api/v1/sessions/{session_id}"])
     assert {"patch", "delete"} <= set(schema["paths"]["/api/v1/sessions/{session_id}/documents/{document_id}"])
-    assert {tag["name"] for tag in schema["tags"]} == {"runtime", "sessions", "documents", "auth", "settings", "jobs", "library"}
+    assert {tag["name"] for tag in schema["tags"]} == {"runtime", "sessions", "documents", "auth", "settings", "jobs", "library", "trash"}
 
 
 def test_session_and_document_crud_archives_without_mutating_pdf_bytes() -> None:
@@ -204,6 +215,7 @@ def test_session_owns_documents_and_serves_the_uploaded_binary() -> None:
             "binary_retained": True,
             "max_bytes": 100 * 1024 * 1024,
             "max_pages": 500,
+            "source_format": "pdf",
         }
         session = client.get(f"/api/v1/sessions/{session_id}").json()["session"]
         assert session["documents"][0]["file_name"] == "quarter.pdf"
@@ -218,7 +230,9 @@ def test_session_owns_documents_and_serves_the_uploaded_binary() -> None:
 
 def test_upload_rejects_malformed_pdf_and_page_limit() -> None:
     created = client.post("/api/v1/sessions", json={"title": "Upload limits"}).json()["session"]
-    previous_limit = api_main.MAX_PDF_PAGES
+    from report_qa.application import file_formats
+
+    previous_limit = file_formats.MAX_PDF_PAGES
     try:
         malformed = client.post(
             f"/api/v1/sessions/{created['id']}/documents",
@@ -228,7 +242,7 @@ def test_upload_rejects_malformed_pdf_and_page_limit() -> None:
         assert malformed.json()["detail"]["code"] == "INVALID_PDF"
         assert client.get(f"/api/v1/sessions/{created['id']}").json()["session"]["documents"] == []
 
-        api_main.MAX_PDF_PAGES = 1
+        file_formats.MAX_PDF_PAGES = 1
         writer = PdfWriter()
         writer.add_blank_page(width=595, height=842)
         writer.add_blank_page(width=595, height=842)
@@ -242,7 +256,7 @@ def test_upload_rejects_malformed_pdf_and_page_limit() -> None:
         assert too_many.json()["detail"]["code"] == "PDF_TOO_MANY_PAGES"
         assert client.get(f"/api/v1/sessions/{created['id']}").json()["session"]["documents"] == []
     finally:
-        api_main.MAX_PDF_PAGES = previous_limit
+        file_formats.MAX_PDF_PAGES = previous_limit
         cleanup_session(created["id"])
 
 

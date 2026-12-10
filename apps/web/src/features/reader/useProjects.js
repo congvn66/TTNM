@@ -2,65 +2,121 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { request } from "../../shared/api/client.js";
 import { invalidateQueries, queryCache } from "../../shared/api/queryCache.js";
 
-const JSON_HEADERS = { "Content-Type": "application/json" };
-// The names the server gives an account's default project (config.DEFAULT_PROJECT_NAMES).
-const DEFAULT_NAMES = ["Báo cáo của tôi", "Workspace cá nhân"];
+import { notifyLibraryChange, onLibraryChange } from "../../shared/api/libraryEvents.js";
 
+const JSON_HEADERS = { "Content-Type": "application/json" };
+const DEFAULT_NAMES = ["Báo cáo của tôi", "Workspace cá nhân"];
 export const isDefaultProject = (project) => DEFAULT_NAMES.includes(project?.name);
 
-// The server keeps no projects here (local JSON mode answers 503; older servers 404/405).
-const NO_PROJECTS = [404, 405, 503];
-
-/**
- * The account's projects for the sidebar. `available` is false where the server keeps no
- * projects: the sidebar then shows one plain list. Any other failure (a network blip, a 500)
- * keeps the last list, so the groups do not vanish until the next load.
- */
+/** Owner-scoped projects and lazy folder trees. A failed refresh keeps the last good list. */
 export function useProjects({ user = null, enabled = true } = {}) {
   const scope = user?.id ?? "public";
+  const identity = useRef(scope);
+  identity.current = scope;
   const [projects, setProjects] = useState([]);
+  const [foldersByProject, setFoldersByProject] = useState({});
+  const [folderStatus, setFolderStatus] = useState({});
   const [available, setAvailable] = useState(false);
-  // Only the latest load may change the list: a late reply (e.g. for an account just signed out
-  // of) must not show that account's projects.
+  const [error, setError] = useState("");
+  const [loadedScope, setLoadedScope] = useState(scope);
   const latest = useRef(0);
+  const inFlight = useRef(new Map());
 
   const load = useCallback(async ({ force = false } = {}) => {
     const ticket = ++latest.current;
-    if (!enabled || !user) { setProjects([]); setAvailable(false); return []; }
+    if (!enabled || !user) { setProjects([]); setFoldersByProject({}); setFolderStatus({}); setAvailable(false); setLoadedScope(scope); return []; }
     try {
       const list = await queryCache(["account", scope, "projects"], async (signal) => (await request("/api/v1/projects", { signal })).projects ?? [], { staleTime: 5000, gcTime: 600000, force });
-      if (ticket === latest.current) { setProjects(list); setAvailable(true); }
+      if (ticket === latest.current && identity.current === scope) { setProjects(list); setAvailable(true); setError(""); setLoadedScope(scope); }
       return list;
-    } catch (error) {
-      if (ticket === latest.current && NO_PROJECTS.includes(error?.status)) { setProjects([]); setAvailable(false); }
+    } catch (failure) {
+      if (failure?.name === "AbortError") return [];
+      if (ticket === latest.current && identity.current === scope) {
+        if ([404, 405].includes(failure?.status) || failure?.code === "LIBRARY_REQUIRES_POSTGRES") { setProjects([]); setAvailable(false); }
+        else setError(failure.message || "Chưa tải được danh sách dự án.");
+      }
       return [];
     }
-  }, [enabled, user, scope]);
+  }, [enabled, Boolean(user), scope]);
 
-  useEffect(() => { load(); }, [load]);
-
-  const refresh = useCallback(() => { invalidateQueries(["account", scope]); return load({ force: true }); }, [load, scope]);
-
+  useEffect(() => { setFoldersByProject({}); setFolderStatus({}); setError(""); load(); return () => { latest.current += 1; }; }, [load]);
+  const refresh = useCallback(() => { invalidateQueries(["account", scope, "projects"]); return load({ force: true }); }, [load, scope]);
+  useEffect(() => onLibraryChange(scope, () => refresh().catch(() => {})), [scope, refresh]);
   const create = useCallback(async (name) => {
     const body = await request("/api/v1/projects", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name: name.trim() }) });
-    setProjects((current) => [body.project, ...current]);
-    refresh().catch(() => {});
+    if (identity.current === scope) { setProjects((current) => [body.project, ...current]); refresh().catch(() => {}); }
     return body.project;
-  }, [refresh]);
-
+  }, [refresh, scope]);
   const rename = useCallback(async (project, name) => {
     await request(`/api/v1/projects/${project.id}`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ name: name.trim() }) });
-    setProjects((current) => current.map((item) => (item.id === project.id ? { ...item, name: name.trim() } : item)));
-    refresh().catch(() => {});
-  }, [refresh]);
-
+    if (identity.current === scope) { setProjects((current) => current.map((item) => item.id === project.id ? { ...item, name: name.trim() } : item)); refresh().catch(() => {}); }
+  }, [refresh, scope]);
   const remove = useCallback(async (project) => {
-    await request(`/api/v1/projects/${project.id}`, { method: "DELETE" });
-    setProjects((current) => current.filter((item) => item.id !== project.id));
-    refresh().catch(() => {});
-  }, [refresh]);
+    const result = await request(`/api/v1/projects/${project.id}?include_documents=true`, { method: "DELETE" });
+    if (identity.current === scope) { setProjects((current) => current.filter((item) => item.id !== project.id)); notifyLibraryChange(scope); }
+    return result;
+  }, [refresh, scope]);
 
-  return { projects, available, reload: refresh, create, rename, remove };
+  const loadFolders = useCallback((project, { force = false } = {}) => {
+    const key = `${scope}:${project.id}`;
+    if (!force && inFlight.current.has(key)) return inFlight.current.get(key);
+    if (identity.current === scope) setFolderStatus((current) => ({ ...current, [project.id]: { loading: true, error: "" } }));
+    const task = queryCache(["account", scope, "folders", project.id], async (signal) => {
+      const body = await request(`/api/v1/projects/${project.id}/folders`, { signal });
+      return (body.folders ?? []).map((folder) => ({ ...folder, project_id: project.id }));
+    }, { staleTime: 30_000, gcTime: 600_000, force }).then((folders) => {
+      if (identity.current === scope && inFlight.current.get(key) === task) { setFoldersByProject((current) => ({ ...current, [project.id]: folders })); setFolderStatus((current) => ({ ...current, [project.id]: { loading: false, error: "" } })); }
+      return folders;
+    }).catch((failure) => {
+      if (identity.current === scope && inFlight.current.get(key) === task) setFolderStatus((current) => ({ ...current, [project.id]: { loading: false, error: failure?.name === "AbortError" ? "" : failure.message || "Chưa tải được thư mục." } }));
+      throw failure;
+    }).finally(() => { if (inFlight.current.get(key) === task) inFlight.current.delete(key); });
+    inFlight.current.set(key, task);
+    return task;
+  }, [scope]);
+
+  const saveFolder = useCallback(async (project, { id = null, name, parent_id = null, version = 1 }) => {
+    const body = await request(id ? `/api/v1/folders/${id}` : `/api/v1/projects/${project.id}/folders`, {
+      method: id ? "PATCH" : "POST", headers: JSON_HEADERS,
+      body: JSON.stringify({ name: name.trim(), parent_id, ...(id ? { expected_version: version } : {}) }),
+    });
+    if (identity.current === scope) {
+      const folder = { ...body.folder, project_id: project.id };
+      setFoldersByProject((current) => ({ ...current, [project.id]: [...(current[project.id] ?? []).filter((item) => item.id !== folder.id), folder] }));
+      invalidateQueries(["account", scope, "folders", project.id]);
+    }
+    return body.folder;
+  }, [scope]);
+  const removeFolder = useCallback(async (folder) => {
+    const body = await request(`/api/v1/folders/${folder.id}`, { method: "DELETE" });
+    if (identity.current === scope) {
+      const ids = new Set(body.archived_folder_ids ?? [folder.id]);
+      setFoldersByProject((current) => ({ ...current, [folder.project_id]: (current[folder.project_id] ?? []).filter((item) => !ids.has(item.id)) }));
+      invalidateQueries(["account", scope, "folders", folder.project_id]);
+      invalidateQueries(["account", scope, "sessions"]);
+    }
+    return body;
+  }, [scope]);
+  const placeDocument = useCallback(async (report, folderId) => {
+    const body = await request(`/api/v1/projects/${report.projectId}/documents/${report.id}`, {
+      method: "PATCH", headers: JSON_HEADERS,
+      body: JSON.stringify({ folder_id: folderId || null, expected_version: report.library_version ?? 1 }),
+    });
+    if (identity.current === scope) invalidateQueries(["account", scope, "sessions"]);
+    return body.document;
+  }, [scope]);
+  const moveFolder = useCallback(async (folder, targetProject) => {
+    const source = projects.find((item) => item.id === folder.project_id);
+    if (!source || source.id === targetProject.id) return;
+    await request(`/api/v1/folders/${folder.id}/project`, { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ project_id: targetProject.id, expected_version: folder.version ?? 1 }) });
+    await Promise.allSettled([loadFolders(source, { force: true }), loadFolders(targetProject, { force: true })]);
+    refresh().catch(() => {});
+    return targetProject;
+  }, [loadFolders, projects, refresh]);
+
+  return { projects: loadedScope === scope ? projects : [], available: loadedScope === scope && available, error,
+    foldersByProject: loadedScope === scope ? foldersByProject : {}, folderStatus: loadedScope === scope ? folderStatus : {},
+    loadFolders, saveFolder, removeFolder, placeDocument, moveFolder, reload: refresh, create, rename, remove };
 }
 
 /**

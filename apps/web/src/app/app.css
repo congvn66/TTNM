@@ -613,3 +613,11 @@ body { background: var(--canvas); }
   .auth-toast { left: 50%; transform: translateX(-50%); }
 }
 @media (pointer: coarse) { .auth-switch, .auth-primary, .auth-form input { min-height: 44px; } }
+
+/* Authentication operations report pending/failure without pretending a session was revoked. */
+.auth-toast.busy, .auth-toast.error { border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text); }
+.auth-toast.error { border-color: color-mix(in srgb, var(--color-danger) 45%, var(--color-border)); color: var(--color-danger); }
+.auth-toast.busy .rd-spinner { border-color: var(--color-border); border-top-color: var(--color-cta); }
+.auth-toast button { min-width: 36px; min-height: 36px; border-radius: 8px; }
+.auth-toast button:focus-visible { outline: 2px solid var(--color-cta); outline-offset: 2px; }
+@media (pointer: coarse) { .auth-toast button { min-width: 44px; min-height: 44px; } }

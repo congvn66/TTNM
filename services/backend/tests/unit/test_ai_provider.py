@@ -315,3 +315,19 @@ def test_a_call_gets_the_time_left_as_its_timeout_and_none_once_it_is_used_up(mo
     else:
         raise AssertionError("expected ProviderError")
     assert timeouts[0] <= 3 and timeouts[1] == 20 and len(timeouts) == 2
+
+
+
+def test_a_transient_timeout_leaves_budget_for_one_retry(monkeypatch):
+    ai_provider, client = _gemini_client(monkeypatch,REPORT_QA_AI_TIMEOUT_SECONDS="60",REPORT_QA_AI_RETRIES="1")
+    _capture_request(monkeypatch,ai_provider)
+    capture = ai_provider.urlopen
+    timeouts = []
+    def flaky(request,timeout):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            raise TimeoutError("transient network timeout")
+        return capture(request,timeout)
+    monkeypatch.setattr(ai_provider,"urlopen",flaky)
+    assert client.complete("system","user",timeout=10) == '{"ok": true}'
+    assert len(timeouts) == 2 and 0 < timeouts[0] <= 5 and 0 < timeouts[1] <= 10

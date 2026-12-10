@@ -122,7 +122,7 @@ function SecuritySettings({ onSignOut }) {
     if (form.new_password !== form.confirm_password) { setError("Mật khẩu nhập lại không khớp."); return; }
     setStatus("saving");
     try {
-      await request("/api/v1/auth/change-password", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ current_password: form.current_password, new_password: form.new_password }) });
+      await request("/api/v1/auth/change-password", { notifyUnauthorized: false, method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ current_password: form.current_password, new_password: form.new_password }) });
       setForm({ current_password: "", new_password: "", confirm_password: "" });
       setStatus("success");
       loadSessions();

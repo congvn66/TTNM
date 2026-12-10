@@ -38,7 +38,7 @@ def _extraction_setup(monkeypatch, *, result, persistence_error=False):
     monkeypatch.setattr(main, "_runtime_for_owner", lambda owner: Store())
     monkeypatch.setattr(main, "catalog", {"sessions": {sid: {"documents": []}}})
     monkeypatch.setattr(main, "cache_pdf", lambda key: key)
-    monkeypatch.setattr(main, "extract_pdf_pages", lambda *args: result)
+    monkeypatch.setattr(main, "extract_pdf_pages", lambda *args, **kwargs: result)
     monkeypatch.setattr(main, "read_extraction", lambda key: {"evidence_batch": {"extraction_run_id": "run-1", "evidences": []}})
     monkeypatch.setattr(main, "ensure_document_evidence_state", lambda *args: None)
     def save(*args):
@@ -57,9 +57,7 @@ def test_extraction_reloads_session_for_second_upload(monkeypatch):
     assert writes == ["processing", "ready"]
 
 
-def test_ready_extraction_queues_chart_prefetch_and_marks_it_processing(monkeypatch):
-    from report_qa.application.chart_tool import CHART_READER_VERSION
-
+def test_ready_extraction_does_not_read_all_charts_in_background(monkeypatch):
     result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
     main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
     region = {"chart_region_key": "page-2-picture-0"}
@@ -93,15 +91,11 @@ def test_ready_extraction_queues_chart_prefetch_and_marks_it_processing(monkeypa
 
     main.complete_document_extraction(sid, did, owner_id=owner)
 
-    assert queued[0]["kind"] == "prefetch_chart"
-    assert queued[0]["payload"]["chart_region_key"] == region["chart_region_key"]
-    assert cached[0]["reader_version"] == CHART_READER_VERSION
-    assert cached[0]["chart_record"]["status"] == "processing"
+    assert queued == []
+    assert cached == []
 
 
-def test_ready_extraction_queues_chart_prefetch_for_gemini_backend(monkeypatch):
-    from report_qa.application.chart_tool import CHART_READER_VERSION
-
+def test_ready_extraction_does_not_call_gemini_for_unused_charts(monkeypatch):
     result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
     main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
     region = {"chart_region_key": "page-2-picture-0"}
@@ -135,10 +129,8 @@ def test_ready_extraction_queues_chart_prefetch_for_gemini_backend(monkeypatch):
 
     main.complete_document_extraction(sid, did, owner_id=owner)
 
-    assert queued[0]["kind"] == "prefetch_chart"
-    assert cached[0]["reader_version"] == CHART_READER_VERSION
-    assert cached[0]["chart_record"]["status"] == "processing"
-    assert cached[0]["chart_record"]["reader_backend"] == "gemini"
+    assert queued == []
+    assert cached == []
 
 
 def test_failed_extraction_is_not_acknowledged_as_success(monkeypatch):
@@ -212,25 +204,59 @@ def test_a_worker_whose_running_job_is_cancelled_exits_to_stop_the_work(monkeypa
     assert lost.is_set()
 
 
-def test_read_ahead_takes_captioned_charts_first_up_to_the_limit(monkeypatch):
-    from report_qa.api.main import chart_prefetch_regions
+def test_default_worker_lanes_are_isolated_processes(monkeypatch):
+    from report_qa.worker import runner
 
-    regions = [
-        {"chart_region_key": "page-1-picture-0", "page_number": 1, "text": ""},
-        {"chart_region_key": "page-3-picture-2", "page_number": 3, "text": "Biểu đồ 2: Lợi nhuận"},
-        {"chart_region_key": "page-2-picture-1", "page_number": 2, "text": "Hình 1. Doanh thu"},
-        {"chart_region_key": "", "page_number": 1, "text": "Hình 9"},
-    ]
-    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "2")
-    assert [r["chart_region_key"] for r in chart_prefetch_regions(regions)] == ["page-2-picture-1", "page-3-picture-2"]
-    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "0")
-    assert chart_prefetch_regions(regions) == []
-    monkeypatch.delenv("CHART_PREFETCH_MAX_PER_FILE")
-    many = [{"chart_region_key": f"page-1-picture-{i}", "page_number": 1, "text": ""} for i in range(19)]
-    assert len(chart_prefetch_regions(many)) == 6
+    started = []
+
+    class FakeProcess:
+        def __init__(self, *, target, args, name, daemon):
+            self.target, self.args, self.name, self.daemon = target, args, name, daemon
+            self.pid = len(started) + 100
+            self.exitcode = None
+
+        def start(self):
+            started.append(self)
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def terminate(self):
+            pass
+
+    class FakeContext:
+        Event = staticmethod(lambda: type("Event", (), {"set": lambda self: None})())
+        Process = FakeProcess
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda _method: FakeContext())
+    monkeypatch.setattr(runner, "STOP", True)
+
+    runner._supervise_worker_lanes(0.1)
+
+    assert len(started) == 2
+    assert started[0].name.endswith("-answers")
+    assert started[0].args[2] == ["answer_question"]
+    assert started[1].name.endswith("-background")
+    assert set(started[1].args[2]) == {"extract_document", "validate_uploaded_object", "prefetch_chart"}
+    assert all(process.daemon is False for process in started)
 
 
-def test_read_ahead_switched_off_queues_nothing(monkeypatch):
+def test_worker_refuses_to_advertise_unimplemented_job_kinds(monkeypatch):
+    import pytest
+
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "settings", SimpleNamespace(persistence_backend="postgres", database_url="test"))
+    monkeypatch.setattr(runner, "PostgresJobQueue", lambda _url: object())
+
+    with pytest.raises(ValueError, match="unsupported worker job kinds: purge_resource"):
+        runner.run(once=True, kinds_override=["purge_resource"])
+
+
+def test_base_extraction_never_queues_chart_reads(monkeypatch):
     result = {"status": "ready", "extraction_name": "file.run-1.json", "page_count": 2, "numeric_evidence_count": 3, "error": None}
     main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
     monkeypatch.setattr(
@@ -247,7 +273,7 @@ def test_read_ahead_switched_off_queues_nothing(monkeypatch):
 
     monkeypatch.setattr(main, "durable_job_queue", Queue())
     monkeypatch.setenv("CHART_READER_BACKEND", "gemini")
-    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "0")
+    monkeypatch.setenv("CHART_PREFETCH_MAX_PER_FILE", "6")
 
     main.complete_document_extraction(sid, did, owner_id=owner)
 
@@ -260,3 +286,139 @@ def test_answers_only_worker_leaves_cleanup_to_the_reading_worker():
     assert _does_housekeeping(None)
     assert _does_housekeeping(["extract_document", "prefetch_chart"])
     assert not _does_housekeeping(["answer_question"])
+
+
+
+def test_cancelled_answer_cannot_publish_a_late_failure(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from report_qa.worker import runner
+    placeholder = {"id":"assistant","status":"processing"}
+    session = {"id":"chat","messages":[placeholder]}
+    monkeypatch.setattr(runner,"get_session",lambda *args: session)
+    def provider_failure(*args):
+        raise HTTPException(502,detail={"code":"AI_PROVIDER_UNAVAILABLE"})
+    monkeypatch.setattr(runner,"ask_session_document",provider_failure)
+    writes = []
+    monkeypatch.setattr(runner,"save_session",lambda *args: writes.append(args))
+    with pytest.raises(runner.StaleJobError):
+        runner.complete_answer_job(
+            {
+                "session_id": "chat",
+                "assistant_message_id": "assistant",
+                "document_id": "document",
+                "owner_id": "owner",
+            },
+            publish_guard=lambda: False,
+        )
+    assert writes == [] and placeholder["status"] == "processing"
+
+
+def test_replayed_completed_reading_does_not_reparse_or_overwrite_artifact(monkeypatch):
+    from uuid import uuid4
+    from report_qa.api import main
+
+    sid, did, owner = [str(uuid4()) for _ in range(3)]
+    document = {
+        "id": did,
+        "extraction_status": "ready",
+        "extraction_sha256": "a" * 64,
+        "representation_id": str(uuid4()),
+    }
+    session = {"id": sid, "owner_id": owner, "documents": [document]}
+    monkeypatch.setattr(main, "postgres_runtime", True)
+    monkeypatch.setattr(
+        main,
+        "_runtime_for_owner",
+        lambda _: SimpleNamespace(load_session=lambda _: session),
+    )
+    monkeypatch.setattr(main, "catalog", {"sessions": {}})
+    monkeypatch.setattr(
+        main,
+        "extract_pdf_pages",
+        lambda *_a, **_kw: __import__("pytest").fail("must not reparse"),
+    )
+    main.complete_document_extraction(
+        sid, did, owner_id=owner, publish_guard=lambda: True
+    )
+
+
+def test_extraction_attempt_uses_run_key_instead_of_mutable_version_alias(monkeypatch):
+    result = {
+        "status": "ready",
+        "extraction_name": "file.run-1.json",
+        "page_count": 2,
+        "numeric_evidence_count": 3,
+        "error": None,
+    }
+    main, sid, did, owner, _, _ = _extraction_setup(monkeypatch, result=result)
+    calls = []
+    monkeypatch.setattr(
+        main,
+        "extract_pdf_pages",
+        lambda *args, **kwargs: (calls.append(kwargs) or result),
+    )
+    main.complete_document_extraction(sid, did, owner_id=owner)
+    assert calls == [{}]
+
+
+def test_extraction_does_not_resurrect_a_session_missing_from_postgres(monkeypatch):
+    from uuid import uuid4
+    import pytest
+    from report_qa.api import main
+
+    sid, did = str(uuid4()), str(uuid4())
+    monkeypatch.setattr(main, "postgres_runtime", True)
+    monkeypatch.setattr(
+        main,
+        "_runtime_for_owner",
+        lambda _: SimpleNamespace(load_session=lambda _: None),
+    )
+    monkeypatch.setattr(
+        main, "catalog", {"sessions": {sid: {"documents": [{"id": did}]}}}
+    )
+    with pytest.raises(RuntimeError, match="EXTRACTION_SESSION_NOT_FOUND"):
+        main.complete_document_extraction(sid, did)
+    assert sid not in main.catalog["sessions"]
+
+
+def test_heartbeat_ignores_a_response_arriving_after_own_completion(
+    monkeypatch, caplog
+):
+    import threading
+    from uuid import uuid4
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0)
+    stop, lost = threading.Event(), threading.Event()
+
+    class Queue:
+        def heartbeat(self, **kwargs):
+            stop.set()
+            return False
+
+        def status(self, job_id):
+            raise AssertionError("No status read after intentional completion")
+
+    runner._heartbeat_loop(Queue(), uuid4(), uuid4(), stop, lost)
+    assert not lost.is_set() and "lease lost" not in caplog.text
+
+
+def test_heartbeat_rechecks_completion_after_slow_status_read(monkeypatch, caplog):
+    import threading
+    from uuid import uuid4
+    from report_qa.worker import runner
+
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0)
+    stop, lost = threading.Event(), threading.Event()
+
+    class Queue:
+        def heartbeat(self, **kwargs):
+            return False
+
+        def status(self, job_id):
+            stop.set()
+            return "completed"
+
+    runner._heartbeat_loop(Queue(), uuid4(), uuid4(), stop, lost)
+    assert not lost.is_set() and "lease lost" not in caplog.text

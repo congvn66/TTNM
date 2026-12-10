@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTheme } from "../theme/ThemeProvider.jsx";
-import { Sidebar } from "../reader/Chrome.jsx";
+import { AccountMenu, Sidebar } from "../reader/Chrome.jsx";
 import { Icon } from "../reader/Icon.jsx";
 import { setSoundEnabled, soundEnabled } from "../reader/signals.js";
 import { useProjects } from "../reader/useProjects.js";
@@ -41,12 +41,12 @@ export function WorkspaceShell({ page, title, reports, user = null, guest = fals
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports?.reports ?? []} selected={null}
       onOpen={openReport} onHome={() => { reports?.select(null); go("/"); }} onNew={onUpload ?? (() => go("/?upload=1"))}
       projects={projects.available ? projects.projects : null}
-      user={account} guest={guest} onSignIn={openSignIn} onSettings={() => go("/app/settings/profile")} onSignOut={onSignOut}
+      user={account} guest={guest} onSignIn={openSignIn} onSettings={() => go("/app/settings/profile")} onTrash={() => go("/app/trash")} activeScene={page} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <header className="rd-top ws-top">
       {!sidebarOpen && <button type="button" className="rd-icon-button" aria-label="Hiện thanh bên" title="Hiện thanh bên" onClick={() => setSidebarOpen(true)}><Icon name="sidebar" /></button>}
       <h1 className="ws-top-title">{title}</h1>
-      {actions && <div className="rd-top-actions">{actions}</div>}
+      <div className="rd-top-actions">{actions}{account ? <AccountMenu top user={account} onSettings={() => go("/app/settings/profile")} onSignOut={onSignOut} /> : openSignIn && <button type="button" className="rd-button" onClick={() => openSignIn("login")}>Đăng nhập</button>}</div>
     </header>
     <main className="ws-main" id="main-content">{children}</main>
   </div>;

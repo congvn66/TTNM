@@ -1,14 +1,28 @@
 # Bo tai lieu thiet ke - Report QA co provenance va correction
 
+> UI cập nhật 09/12/2026: reader có phân trang hội thoại, phục hồi lỗi, tab Tài liệu/Hỏi đáp trên mobile, dải mốc câu hỏi và giữ ngữ cảnh đọc theo tài liệu. Chrome thật đã hỏi hai câu PDF/citation/rail, có readback Supabase/R2; ma trận browser đa định dạng vẫn còn mở. Cơ sở HCI/acceptance tại [design.md, mục 10](../design.md), triển khai và đo latency tại [Plan 28](PLAN/28-latency-conversation-and-interaction.md). Đã bổ sung progress/retry citation Word/Markdown/Excel và đối chiếu ordinal native qua HTTP Supabase/R2 thật (Plan 28 mục 13); frontend hiện 53 file / 411 test qua; số liệu/tổng quan có cache ngắn theo phiên bản, form sửa có khóa lưu và phục hồi lỗi (mục 14). Test component không thay thế nghiệm thu hình ảnh browser.
+
+> Trạng thái live cập nhật 08/12/2026: Supabase đã commit schema **0023**, 97 artifact backfill đã publish/verify trên R2; 12.977 nguồn và lịch sử được bảo toàn. [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md), mục 8 ghi proof và giới hạn. Smoke Supabase thật 135 request / 51 nhóm và persistence sau restart đã qua, nguồn bốn format và ba mẫu legacy/chart đọc lại được. Latency còn chậm; các snapshot cũ bên dưới không phải trạng thái hiện tại.
+
+
+
+> Tiếp tục 08/12/2026: [27 — Cutover có kiểm chứng và nguồn legacy](PLAN/27-verified-cutover-and-source-backfill.md). Đã restore backup Supabase vào clone, backfill/preflight 12.977 nguồn và upgrade clone 0023; 135 HTTP request / 51 nhóm và 4 hash artifact qua. Supabase live vẫn 0018, chưa compact.
+> Cập nhật tiếp 08/12/2026: [26 — Trash, API retry và persistence qua restart](PLAN/26-trash-restore-and-ui-acceptance.md). QA schema 0023; Supabase chưa đổi; có lỗi Gemini 503 được ghi rõ.
+> Snapshot lượt đầu 08/12/2026: [25 — API acceptance](PLAN/25-direct-api-acceptance.md), kèm [24 — Hợp nhất và hoàn thiện](PLAN/24-merge-and-product-completion.md). 239 request / 74 bước kiểm tra qua trên PostgreSQL QA + R2/Gemini thật; Supabase live vẫn ở 0018 và chưa migrate.
+
+> Bộ plan chi tiết: [19 — Migration](PLAN/19-multi-format-migration-plan.md), [20 — Multi-type handling](PLAN/20-multi-type-file-handling-plan.md), [21 — UI refining](PLAN/21-multi-format-ui-refining-plan.md). Branch có migrations 0017–0023; phải xác minh/apply các revision còn thiếu trên từng PostgreSQL mục tiêu. Báo cáo trước và giới hạn còn lại tại [báo cáo 23](PLAN/23-reader-latency-and-multi-format-fixes.md).
+
+> Mở rộng ngày 04/12/2026: PDF, Markdown, DOCX, XLSX. Xem [thiết kế đa định dạng](multi-format-design.md) và [Plan 18](PLAN/18-multi-format-implementation-plan.md). Các thống kê test bên dưới là baseline lịch sử; báo cáo 23 ghi lượt kiểm tra mới.
+
 ## 1. Trang thai va muc dich
 
 Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh deterministic, correction theo chat va recalculation co version fence.
 
-- Trạng thái tài liệu: thiết kế và code có vertical slice JSON offline/PostgreSQL; migration `0015_upload_intents` đã viết nhưng chưa apply lên database mục tiêu.
+- Trạng thái tài liệu: code có vertical slice PDF/Markdown/DOCX/XLSX; không xác nhận trạng thái schema trên Supabase trong thay đổi này. Chưa hoàn tất toàn bộ acceptance production của Plan 22.
 - Data design: PostgreSQL là source of truth cho metadata và trạng thái khi `PERSISTENCE_BACKEND=postgres`; PDF gốc dùng R2 khi `STORAGE_BACKEND=r2`, thư mục runtime local chỉ là cache xử lý.
 - Week 1 evidence-revision slice: giá trị gốc, giá trị sửa, lịch sử append-only và answer-input snapshot đã được ghi vào revision graph PostgreSQL; JSON vẫn giữ làm adapter offline cho test.
-- Kiểm thử mới nhất: frontend 209/209 test và production build pass; backend 606 pass, 3 fail, 2 skip. Chưa chạy live Supabase/R2 hoặc browser E2E presigned upload.
-- Khong nam trong pham vi: multi-user collaboration, format ngoai PDF va chart ngoai tap MVP.
+- Baseline test được ghi ở lượt kiểm tra trước: frontend 209/209 test và production build pass; backend 606 pass, 3 fail, 2 skip. Đây không phải kết quả kiểm tra của lượt triển khai này; chưa chạy live Supabase/R2 hoặc browser E2E presigned upload.
+- Khong nam trong pham vi: multi-user collaboration, `.doc`/`.xls` cu, macro, workbook recalculation va document merge. Các khả năng ngoài bốn định dạng đang hỗ trợ cần plan riêng.
 
 ## 2. Ban do tai lieu
 
@@ -43,8 +57,8 @@ Bo tai lieu nay la source of truth cho MVP hoi dap tren PDF co can cu, phep tinh
 
 | Tai lieu | Noi dung |
 |---|---|
-| [data-model.md](data-model.md) | ERD, data dictionary 29 bảng sau migration 0015, JSONB contract, transaction, query, retention, migration |
-| [storage-and-data-runtime.md](storage-and-data-runtime.md) | Luu runtime hien tai, quyet dinh PostgreSQL/Redis/object storage va khoang trong data |
+| [data-model.md](data-model.md) | ERD, baseline qua migration 0015, representation/binding/rendition 0018, loại bỏ payload nguồn trùng và chuẩn hóa chart cache ở 0019–0021 |
+| [storage-and-data-runtime.md](storage-and-data-runtime.md) | Ranh giới lưu trữ hiện tại giữa PostgreSQL, R2 và cache runtime; publication, deletion và phần còn thiếu |
 | [cloudflare-r2-setup.md](cloudflare-r2-setup.md) | Setup bucket, scoped token, runtime environment va readiness probe R2 |
 | [postgres-revision-graph.md](postgres-revision-graph.md) | Transaction graph, cutover contract va capability matrix cho PostgreSQL/OCR/chart |
 | [initial-schema.sql](initial-schema.sql) | PostgreSQL 16 baseline voi FK/check/index/trigger |

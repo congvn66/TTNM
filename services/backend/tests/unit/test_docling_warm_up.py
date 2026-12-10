@@ -66,3 +66,16 @@ def test_only_a_worker_that_reads_pdfs_warms_up():
     assert _reads_pdfs("")
     assert _reads_pdfs("extract_document, answer_question")
     assert not _reads_pdfs("answer_question")
+
+
+def test_spawned_worker_warms_only_its_reading_lane(monkeypatch):
+    from report_qa.worker import runner
+
+    warmed, ran = [], []
+    monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(runner, "warm_up_in_background", lambda: warmed.append(True))
+    monkeypatch.setattr(runner, "run", lambda **kwargs: ran.append(kwargs))
+    runner._run_worker_lane(0.1, "reader", ["extract_document"], None)
+    runner._run_worker_lane(0.1, "answer", ["answer_question"], None)
+    assert warmed == [True]
+    assert [call["worker_id"] for call in ran] == ["reader", "answer"]

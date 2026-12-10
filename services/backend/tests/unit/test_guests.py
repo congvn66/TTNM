@@ -308,6 +308,7 @@ def test_the_worker_takes_the_owner_from_the_job_row(monkeypatch):
 def _adopt_connection(fail_on=None, guest=True):
     return FakeConnection([
         ("FROM users WHERE id=%s AND is_guest AND deleted_at IS NULL AND guest_expires_at > now() FOR UPDATE", [{"id": "guest"}] if guest else []),
+        ("AS schema_revisions FROM users WHERE id=%s", [{"id":"account","schema_revisions":["0023_archive_operations"]}]),
         ("SELECT count(*) AS n FROM documents", [{"n": 2}]),
         ("SELECT id FROM projects WHERE owner_id=%s", iter([[{"id": "account-default"}], [{"id": "guest-default"}]])),
         ("FROM folders WHERE project_id = ANY", [
@@ -327,7 +328,7 @@ def test_signing_in_moves_every_owned_table_and_folds_the_default_project():
     connection = _adopt_connection()
     assert auth.adopt_guest(connection, "guest", "account") == 2
     statements = connection.statements()
-    assert "FOR UPDATE" in statements[0] and statements[1] == "SET CONSTRAINTS ALL DEFERRED"
+    assert "FOR UPDATE" in statements[0] and "FOR NO KEY UPDATE" in statements[1] and statements[2] == "SET CONSTRAINTS ALL DEFERRED"
     # The deferred owner pairs are checked inside the transaction, not at a later commit.
     assert statements[-1] == "SET CONSTRAINTS ALL IMMEDIATE" and connection.log[-1] == "COMMIT"
     moved = {sql.split()[1] for sql in statements if "SET owner_id" in sql}
@@ -499,24 +500,25 @@ def test_an_expired_guest_cookie_no_longer_signs_in(monkeypatch):
 
 # Upload limit ---------------------------------------------------------------------------------------
 
-def _slot_connection(is_guest=True, gone=False, used=0, everyone=0):
+def _slot_connection(is_guest=True, gone=False, used=0, everyone=0, reserved=0):
     return FakeConnection([
         ("FOR NO KEY UPDATE", [{"is_guest": is_guest, "gone": gone}]),
         ("SELECT is_guest FROM users", [{"is_guest": is_guest}]),
         ("FROM documents WHERE owner_id", [{"n": used}]),
+        ("FROM upload_intents WHERE owner_id", [{"n": reserved}]),
         ("FROM documents d JOIN users u", [{"n": everyone}]),
     ])
 
 
-def test_a_guest_upload_holds_the_guest_row_until_it_is_stored(postgres):
+def test_guest_preflight_releases_the_row_before_storage_io(postgres):
     postgres.connection = _slot_connection(used=2)
     with auth.guest_upload_slot("g"):
-        assert postgres.connection.log[-1] != "COMMIT"
+        assert postgres.connection.log[-1] == "COMMIT"
         assert any("FOR NO KEY UPDATE" in sql for sql in postgres.connection.log)
     assert postgres.connection.log[-1] == "COMMIT"
 
 
-@pytest.mark.parametrize("kwargs", [{"used": auth.GUEST_UPLOADS_PER_DAY}, {"everyone": 500}, {"gone": True}])
+@pytest.mark.parametrize("kwargs", [{"used": auth.GUEST_UPLOADS_PER_DAY}, {"reserved":3}, {"everyone": 500}, {"gone": True}])
 def test_a_guest_without_a_slot_is_refused_before_the_upload_runs(postgres, kwargs):
     postgres.connection = _slot_connection(**kwargs)
     ran = []

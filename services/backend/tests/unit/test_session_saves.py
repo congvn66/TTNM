@@ -126,6 +126,8 @@ def test_enqueue_joins_a_given_transaction_without_committing_it():
 
 
 def test_a_new_default_project_gets_the_current_default_name(monkeypatch):
+    monkeypatch.setattr("report_qa.infrastructure.postgres.runtime_store.lock_owner", lambda connection, owner: True)
+    monkeypatch.setattr("report_qa.infrastructure.postgres.runtime_store.enforce_new_document_quota", lambda *args: None)
     from report_qa.config import DEFAULT_PROJECT_NAMES
     from report_qa.infrastructure.postgres.runtime_store import PostgresRuntimeStore
     store = PostgresRuntimeStore("postgresql://unused", uuid4())

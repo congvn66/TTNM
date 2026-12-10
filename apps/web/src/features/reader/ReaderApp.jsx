@@ -3,21 +3,30 @@ import { request } from "../../shared/api/client.js";
 import { useTheme } from "../theme/ThemeProvider.jsx";
 import { MOVED_KEY } from "../auth/AuthGate.jsx";
 import { AskBox } from "./AskBox.jsx";
+import { Icon } from "./Icon.jsx";
 import { ConfirmDialog, DropOverlay, HelpDialog, RenameDialog, Sidebar, Toasts, TopBar } from "./Chrome.jsx";
 import { DataPanel, withSavedRevision } from "./DataPanel.jsx";
 import { Home, SAMPLE_URL } from "./Home.jsx";
-import { AnswerCard, BriefCard, FailedCard, PendingCard, ReadingCard, showNumber } from "./Notes.jsx";
+import { DocumentFolderDialog, FolderDialog } from "./LibraryDialogs.jsx";
+import { AnswerCard, BriefCard, FailedCard, PendingCard, ReadingCard } from "./Notes.jsx";
 import { CellCard } from "./CellCard.jsx";
 import { ChartCard } from "./ChartCard.jsx";
 import { chartData, loadCharts, MAX_CHARTS, saveCharts } from "./charts.js";
 import { cellName, cellUnsure, selectionQuestions } from "./cells.js";
 import { scrollBehavior, valueWithUnit } from "./format.js";
 import { PdfStage } from "./PdfStage.jsx";
+import { SourceViewer } from "./SourceViewer.jsx";
 import { isOpenProblem, useDismissed } from "./dismissed.js";
 import { buildBriefing, readingCells } from "./reportChecks.js";
 import { setSoundEnabled, soundEnabled, unlockSound, useReadySignal } from "./signals.js";
 import { isProcessing, useReports } from "./useReports.js";
 import { useConversation } from "./useConversation.js";
+import { useScopedState } from "../../shared/hooks/useScopedState.js";
+import { useReportResource } from "./useReportResource.js";
+import { useReaderDraft } from "./useReaderDraft.js";
+import { conversationTimeline } from "./conversationTimeline.js";
+import { ConversationViewport } from "./ConversationViewport.jsx";
+import { ReaderPanels } from "./ReaderPanels.jsx";
 import { groupReports, useProjects } from "./useProjects.js";
 import { useSwaps } from "./useSwaps.js";
 import "./reader.css";
@@ -26,11 +35,6 @@ import "./reader.css";
 export function rereadSummary(report) {
   const flagged = report.extraction_history?.at(-1)?.affected_message_ids?.length ?? 0;
   return `Đã đọc lại ${report.file_name}${flagged ? ` · ${flagged} câu trả lời cần hỏi lại` : ""}`;
-}
-
-function firstDataSource(reply) {
-  const item = (reply?.structured_answer?.evidence ?? []).find((evidence) => evidence.kind === "data" && evidence.page);
-  return item ? { page: item.page, boxes: item.bbox ? [item.bbox] : [], label: item.label, value: showNumber(item.value ?? item.raw_text), key: item.evidence_key, unsure: Boolean(item.data_status && item.data_status !== "valid") } : null;
 }
 
 const SIDEBAR_KEY = "sourcelens-sidebar";
@@ -48,19 +52,20 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const account = user && !isGuest ? user : null;
   const projects = useProjects({ user });
   const { selected } = reports;
-  const reportRef = useRef(selected);
-  reportRef.current = selected;
   const conversation = useConversation(selected, user?.id ?? "anonymous");
+  const activeReply = conversation.notes.findLast((note) => note.reply?.status === "processing" || note.reply?.structured_answer?.presentation === "processing_v1")?.reply;
+  const activePending = conversation.pending.findLast((item) => ["asking", "sent"].includes(item.status));
+  const timeline = useMemo(() => conversationTimeline(conversation.notes, conversation.pending), [conversation.notes, conversation.pending]);
   const [focus, setFocus] = useState(null);
   const [openCell, setOpenCell] = useState(null);
   const [selection, setSelection] = useState([]);
   const [askingSelection, setAskingSelection] = useState(false);
-  const [question, setQuestion] = useState("");
+  const { question, setQuestion, memory: readerUi, scope: draftKey } = useReaderDraft(selected, user?.id ?? "anonymous");
+  const [folderDialog, setFolderDialog] = useState(null);
+  const [locating, setLocating] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [dataOpen, setDataOpen] = useState(false);
-  const [evidence, setEvidence] = useState({ key: null, data: null, loading: false });
-  const [revision, setRevision] = useState(0);
+  const [dataOpen, setDataOpen] = useScopedState(draftKey, false);
   const [sound, setSound] = useState(soundEnabled);
   const [sidebarOpen, setSidebarOpenState] = useState(initialSidebar);
   const setSidebarOpen = useCallback((open) => {
@@ -83,7 +88,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   // The chart bar a cell card was opened from, to return to when it closes.
   const chartReturn = useRef(null);
   const askRef = useRef(null);
-  const notesRef = useRef(null);
+  const readerPanelsRef = useRef(null);
   const uploadRef = useRef(null);
 
   const toast = useCallback((item) => {
@@ -106,9 +111,10 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const closePrompt = () => { setPromptClosed(true); try { sessionStorage.setItem(PROMPT_KEY, "1"); } catch { /* storage blocked */ } };
 
   const focusOn = useCallback((next) => {
-    setFocus(next?.page ? { ...next, nonce: Date.now() } : null);
+    if (next?.page || next?.source_region_id || next?.origins?.length) readerPanelsRef.current?.showDocument({ focus: true });
+    setFocus(next?.page || next?.source_region_id || next?.origins?.length ? { ...next, nonce: Date.now() } : null);
     // On narrow screens the page sits above the notes: bring it into view.
-    if (next?.page && window.matchMedia?.("(max-width: 1000px)").matches) document.querySelector(".rd-stage-wrap")?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+    if ((next?.page || next?.source_region_id || next?.origins?.length) && window.matchMedia?.("(max-width: 1000px)").matches) document.querySelector(".rd-stage-wrap")?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   }, []);
   const clearFocus = useCallback(() => setFocus(null), []);
   useEffect(() => { setChartState({ report: selected?.id ?? null, list: selected ? loadCharts(selected.id) : [] }); setPeekKey(null); }, [selected?.id]);
@@ -119,7 +125,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     saveCharts(selected.id, list);
     return { ...state, list };
   }), [selected?.id]);
-  useEffect(() => { setFocus(null); setOpenCell(null); setSelection([]); setAskingSelection(false); setQuestion(""); setDataOpen(false); document.title = selected ? `${selected.file_name} · SourceLens` : "SourceLens"; }, [selected?.id]);
+  useEffect(() => { setFocus(null); setOpenCell(null); setSelection([]); setAskingSelection(false); document.title = selected ? `${selected.file_name} · SourceLens` : "SourceLens"; }, [selected?.id]);
 
   // Only reports this tab uploaded or re-read, or the one open: on a shared account other people's uploads stay quiet.
   useReadySignal(reports.reports, useCallback((event) => {
@@ -140,74 +146,22 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     reports.clearLost();
   }, [reports.lost]);
 
-  // One fetch of the numbers feeds both the briefing and the data panel.
-  const ready = selected?.extraction_status === "ready";
-  // A re-read changes the numbers, so its result count is part of the key.
-  const evidenceKey = ready ? `${selected.id}:${revision}:${selected.numeric_evidence_count ?? ""}:${selected.extraction_history?.length ?? 0}` : null;
-  useEffect(() => {
-    if (!evidenceKey || evidence.key === evidenceKey) return;
-    const reportId = selected?.id;
-    let live = true;
-    // A reload of the same report keeps the old numbers on screen until the new ones arrive: charts and the data panel do not blink empty.
-    setEvidence((prev) => ({ key: evidenceKey, data: prev.key?.split(":")[0] === reportId ? prev.data : null, loading: true }));
-    request(`/api/v1/sessions/${selected.sessionId}/documents/${selected.id}/evidences`)
-      .then((data) => { if (live && reportRef.current?.id === reportId) setEvidence({ key: evidenceKey, data, loading: false }); })
-      .catch(() => { if (live && reportRef.current?.id === reportId) setEvidence({ key: evidenceKey, data: null, loading: false }); });
-    return () => { live = false; };
-  }, [evidenceKey, selected?.id, selected?.sessionId]);
-  // Load a saved AI overview when opening a report; generation is user-triggered.
-  const [brief, setBrief] = useState({ key: null, status: "idle" });
-  const briefKey = ready ? `${selected.id}:${selected.extraction_history?.length ?? 0}` : null;
-  const loadBrief = useCallback(async (key, report, generate = false) => {
-    setBrief({ key, status: "loading" });
-    try {
-      const base = `/api/v1/sessions/${report.sessionId}/documents/${report.id}/brief`;
-      let result = await request(base);
-      if (result?.status !== "ready" && generate) result = await request(base, { method: "POST" });
-      const answer = result?.brief?.structured_answer;
-      if (!answer) {
-        setBrief((current) => current.key === key ? { key, status: result?.status === "unavailable" ? "unavailable" : "idle" } : current);
-        return;
-      }
-      setBrief((current) => current.key === key ? { key, status: "ready", answer } : current);
-    } catch (error) {
-      setBrief((current) => current.key === key ? { key, status: error.code === "BRIEF_UNAVAILABLE" ? "unavailable" : "error", error: { message: error.message, code: error.code, status: error.status, detail: error.detail } } : current);
-    }
-  }, []);
-  useEffect(() => { if (briefKey && brief.key !== briefKey) loadBrief(briefKey, selected); }, [briefKey]);
-
-  const briefing = useMemo(() => evidence.data && evidence.key === evidenceKey ? buildBriefing(evidence.data.evidences ?? []) : null, [evidence, evidenceKey]);
+  // The same bounded, version-scoped resources feed the reader, summary and inspector.
+  const pdfReady = selected?.extraction_status === "ready" && (selected?.source_format ?? "pdf") === "pdf";
+  const evidence = useReportResource("evidences", selected, user?.id ?? "anonymous");
+  const overview = useReportResource("brief", selected, user?.id ?? "anonymous");
+  const briefAnswer = overview.data?.brief?.structured_answer;
+  const brief = { status: briefAnswer ? "ready" : overview.loading ? "loading" : overview.error ? overview.error.code === "BRIEF_UNAVAILABLE" ? "unavailable" : "error" : overview.data?.status === "unavailable" ? "unavailable" : "idle",
+    answer: briefAnswer, error: overview.error, refreshing: Boolean(overview.loading && briefAnswer), refreshError: Boolean(overview.error && briefAnswer) };
+  const briefing = useMemo(() => evidence.data ? buildBriefing(evidence.data.evidences ?? []) : null, [evidence.data]);
   const problems = useDismissed(selected?.id);
   // Line codes and note numbers are labels, not amounts: the page, cards, sums and charts never use them.
-  const currentEvidences = useMemo(() => (selected && evidence.key?.startsWith(`${selected.id}:`) ? readingCells(evidence.data?.evidences) : []), [selected, evidence]);
+  const currentEvidences = useMemo(() => (selected ? readingCells(evidence.data?.evidences) : []), [selected, evidence]);
   // The paragraphs that hold a number, by key: a text number's card shows its sentence.
-  const paragraphs = useMemo(() => new Map((selected && evidence.key?.startsWith(`${selected.id}:`) ? evidence.data?.paragraphs ?? [] : []).map((item) => [item.paragraph_key, item])), [selected, evidence]);
+  const paragraphs = useMemo(() => new Map((selected ? evidence.data?.paragraphs ?? [] : []).map((item) => [item.paragraph_key, item])), [selected, evidence]);
   const swaps = useSwaps({ basePath: selected ? `/api/v1/sessions/${selected.sessionId}/documents/${selected.id}` : "", evidences: currentEvidences, dataKey: evidence.key, focusOn, toast });
   // Checks the reader has not dismissed: the page marks, the cell card and the page rail use these.
   const openChecks = useMemo(() => (briefing?.checks ?? []).filter((check) => check.ok || isOpenProblem(check, problems.dismissed)), [briefing, problems.dismissed]);
-
-  // A fresh answer lights up its first number on the page by itself.
-  const seenReplies = useRef({ report: null, ids: new Set() });
-  useEffect(() => {
-    if (!selected || conversation.loadedId !== selected.id) return;
-    const replies = conversation.notes.map((note) => note.reply).filter(Boolean);
-    if (seenReplies.current.report !== selected.id) { seenReplies.current = { report: selected.id, ids: new Set(replies.map((reply) => reply.id)) }; return; }
-    const seen = seenReplies.current.ids;
-    const fresh = replies.filter((reply) => !seen.has(reply.id) && reply.status !== "processing");
-    fresh.forEach((reply) => seen.add(reply.id));
-    if (!fresh.length) return;
-    // Show the start of the newest answer.
-    window.requestAnimationFrame(() => { const node = notesRef.current; const card = node?.querySelector(".rd-qa:last-of-type"); if (node && card) node.scrollTo({ top: card.offsetTop - 12, behavior: scrollBehavior() }); });
-    const source = firstDataSource(fresh.at(-1));
-    if (source) focusOn(source); else setFocus(null);
-  }, [conversation.notes, conversation.loadedId, selected, focusOn]);
-
-  // Opening a report shows the top; asking scrolls to the newest card.
-  useEffect(() => { notesRef.current?.scrollTo({ top: 0 }); }, [selected?.id]);
-  useEffect(() => {
-    const node = notesRef.current;
-    if (node && conversation.pending.length) node.scrollTo({ top: node.scrollHeight, behavior: scrollBehavior() });
-  }, [conversation.pending.length]);
 
   // The page in view stays while a file goes up; a toast says where it goes, and the new report opens when it is in.
   // `project` (from a project's upload button in the sidebar) puts the report there; every other
@@ -216,17 +170,21 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     if (!file) return;
     unlockSound();
     const target = project ? { many: true, title: project.name } : reports.uploadTarget;
-    const busy = /\.pdf$/i.test(file.name ?? "") || file.type === "application/pdf" ? toast({ busy: true, group: "upload", text: `Đang tải lên ${file.name}${target?.many ? ` vào ${target.title}` : ""}…` }) : null;
+    const busy = toast({ busy: true, group: "upload", text: `Đang tải lên ${file.name}${target?.many ? ` vào ${target.title}` : ""}…` });
     try {
-      const document = await reports.upload(file, { projectId: project?.id ?? null });
-      if (document) toast({ group: `report-${document.id}`, text: `Đang đọc ${document.file_name}…` });
+      const document = await reports.upload(file, { projectId: project?.id ?? null, folderId: project?.folderId ?? null });
+      if (document) {
+        toast({ group: `report-${document.id}`, text: `Đã tải lên ${document.file_name}. Bạn có thể mở tài liệu ngay.` });
+        if (document.location_error) toast({ kind: "error", text: document.location_error });
+        if (project) projects.loadFolders(project).catch(() => {});
+      }
     } catch (error) {
       // A guest at the daily limit can sign in to upload more: the toast offers it and stays longer.
       toast({ kind: "error", group: "upload", text: error.message, action: error.code === "GUEST_UPLOAD_LIMIT" && openSignIn ? { label: "Đăng nhập", onClick: () => openSignIn("login") } : null, life: error.code === "GUEST_UPLOAD_LIMIT" ? 15000 : undefined });
     } finally {
       if (busy) window.setTimeout(() => closeToast(busy), 0);
     }
-  }, [reports, toast, closeToast, openSignIn]);
+  }, [reports, toast, closeToast, openSignIn, projects.loadFolders]);
 
   const useSample = useCallback(async () => {
     unlockSound();
@@ -247,19 +205,19 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   }, []);
 
   const ask = useCallback(async (text) => {
-    if (!text.trim() || !selected) return;
+    if (!text.trim() || !selected || activeReply || activePending) return;
     setQuestion("");
     await conversation.ask(text);
-  }, [conversation, selected]);
+  }, [conversation, selected, activeReply, activePending, setQuestion]);
 
   const onEvidenceSaved = useCallback(async (item, result) => {
     // The saved value shows at once; the full reload follows.
-    setEvidence((prev) => ({ ...prev, data: withSavedRevision(prev.data, item.evidence_key, result) }));
-    setRevision((value) => value + 1);
+    if (!evidence.update((data) => withSavedRevision(data, item.evidence_key, result))) return;
+    evidence.load({ force: true });
     await conversation.reload().catch(() => {});
     const affected = result?.affected_message_ids?.length ?? 0;
     toast({ text: affected ? `Đã lưu · ${affected} câu trả lời cần hỏi lại` : "Đã lưu" });
-  }, [conversation, toast]);
+  }, [conversation, toast, evidence.update, evidence.load]);
 
   // Re-reading is offered only where the server says it can do it.
   const [canReread, setCanReread] = useState(false);
@@ -295,6 +253,17 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
 
   useEffect(() => {
     const onKey = (event) => {
+      if (event.defaultPrevented) return;
+      const searchShortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k";
+      if (document.querySelector('[aria-modal="true"]')) {
+        // Returning alone leaves Chrome's native Ctrl+K free to take focus from the dialog.
+        if (searchShortcut) event.preventDefault();
+        return;
+      }
+      if (searchShortcut) {
+        event.preventDefault(); setSidebarOpen(true);
+        window.requestAnimationFrame(() => document.querySelector('.rd-side-search input')?.focus()); return;
+      }
       if (event.target.closest?.("input, textarea, [contenteditable]")) return;
       if (event.key === "/" && selected) { event.preventDefault(); askRef.current?.focus(); }
       if (event.key === "?") { event.preventDefault(); setHelpOpen(true); }
@@ -312,29 +281,23 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   });
   const confirmDelete = (report) => setConfirm({
     title: `Xóa ${report.file_name}?`,
-    text: "Các câu hỏi về báo cáo này cũng bị xóa.",
+    text: "Tài liệu sẽ được chuyển vào Thùng rác. Bạn có thể khôi phục tài liệu cùng lịch sử câu hỏi khi cần.",
     confirmLabel: "Xóa",
     busyLabel: "Đang xóa…",
     danger: true,
-    onConfirm: () => reports.remove(report).then(() => toast({ text: `Đã xóa ${report.file_name}` })).catch((error) => toast({ kind: "error", text: error.message })),
+    onConfirm: () => reports.remove(report).then(() => toast({ text: `Đã chuyển ${report.file_name} vào thùng rác.`, action: { label: "Xem", onClick: () => onNavigate?.("/app/trash") } })),
   });
-  // Deleting a project deletes its reports first: the server keeps a project that still has one.
+  // One request archives the project and exact active children atomically.
   const confirmDeleteProject = (project) => {
     const items = groupReports(reports.reports, projects.projects).find((group) => group.project.id === project.id)?.reports ?? [];
     setConfirm({
-      title: `Xóa dự án ${project.name}?`,
-      text: items.length ? `${items.length} báo cáo trong dự án và các câu hỏi về chúng cũng bị xóa.` : "Dự án chưa có báo cáo nào.",
-      confirmLabel: "Xóa",
-      busyLabel: "Đang xóa…",
-      danger: true,
+      title: `Đưa dự án ${project.name} vào thùng rác?`,
+      text: items.length ? `${items.length} tài liệu và các cuộc trò chuyện trong dự án sẽ được ẩn. Bạn có thể khôi phục cả dự án từ Thùng rác.` : "Dự án sẽ được chuyển vào Thùng rác. Bạn có thể khôi phục khi cần.",
+      confirmLabel: "Đưa vào thùng rác", busyLabel: "Đang chuyển…", danger: true,
       onConfirm: async () => {
-        try {
-          for (const report of items) await reports.remove(report);
-          await projects.remove(project);
-          toast({ text: `Đã xóa dự án ${project.name}` });
-        } catch (error) {
-          toast({ kind: "error", text: error.message });
-        }
+        await projects.remove(project);
+        reports.discardProject(project.id);
+        toast({ text: `Đã chuyển ${project.name} vào thùng rác.`, action: { label: "Xem", onClick: () => onNavigate?.("/app/trash") } });
       },
     });
   };
@@ -344,10 +307,20 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     uploadTo: (project) => pickFile(project),
     renameProject: setRenamingProject,
     deleteProject: confirmDeleteProject,
+    loadFolders: projects.loadFolders,
+    createFolder: (project, parent = null) => setFolderDialog({ project, parent }),
+    editFolder: (project, folder) => setFolderDialog({ project, folder }),
+    deleteFolder: (project, folder) => setConfirm({
+      title: `Xóa thư mục ${folder.name}?`,
+      text: "Các thư mục con cũng được đưa khỏi danh sách. Tài liệu và cuộc trò chuyện được giữ lại tại gốc dự án.",
+      confirmLabel: "Xóa thư mục", busyLabel: "Đang xóa…", danger: true,
+      onConfirm: async () => { await projects.removeFolder(folder); await reports.reload({ force: true }); toast({ text: "Đã xóa thư mục; tài liệu vẫn được giữ lại" }); },
+    }),
+    chooseFolder: (report) => setLocating(report),
     createProject: account ? (name) => projects.create(name).then((project) => { toast({ text: `Đã tạo dự án ${project.name}` }); return project; }) : null,
   };
   const menuItems = [
-    { label: "Số liệu", onClick: () => setDataOpen(true), disabled: !ready },
+    { label: "Số liệu", onClick: () => setDataOpen(true), disabled: !pdfReady },
     { label: "Đổi tên", onClick: () => setRenaming(selected) },
     (canReread || selected?.can_retry) && { label: "Đọc lại", onClick: confirmReread },
     { label: "Xóa", danger: true, onClick: () => confirmDelete(selected) },
@@ -449,43 +422,46 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const renderCard = (cell, { narrow, onClose }) => <CellCard cell={cell} evidences={evidences} paragraph={paragraphs.get(cell.paragraph_locator?.paragraph_key) ?? null} notes={conversation.notes} checks={openChecks} basePath={basePath} narrow={narrow} onClose={onClose}
     onAsk={(text) => { setOpenCell(null); setQuestion(text); window.requestAnimationFrame(() => askRef.current?.focus()); }}
     onGotoAnswer={gotoAnswer} onDismissCheck={dismissProblem} onGotoCheck={(check) => { const key = openCell; setOpenCell(null); focusOn(check.chip); window.requestAnimationFrame(() => document.querySelector(`[data-cell="${CSS.escape(key)}"]`)?.focus({ preventScroll: true })); }}
-    onSaved={onEvidenceSaved} onConflict={() => setRevision((value) => value + 1)} />;
+    onSaved={onEvidenceSaved} onConflict={() => evidence.load({ force: true })} />;
   return <div className={`rd-app${sidebarOpen ? " side-open" : ""}`}>
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => pickFile()}
-      projects={projects.available ? projects.projects : null} actions={user ? sidebarActions : null}
-      user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut}
+      projects={projects.available ? projects.projects : null} projectFolders={projects.foldersByProject} folderStatus={projects.folderStatus} projectError={projects.error} onRetryProjects={projects.reload} actions={user ? sidebarActions : null}
+      user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onTrash={() => onNavigate?.("/app/trash")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
-    <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} />
-    <input ref={uploadRef} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { const project = uploadProject.current; uploadProject.current = null; upload(event.target.files?.[0], project); event.target.value = ""; }} />
+    <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} onHome={() => pickReport(null)} user={account} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut} />
+    <input ref={uploadRef} type="file" accept=".pdf,.md,.markdown,.docx,.xlsx,application/pdf,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(event) => { const project = uploadProject.current; uploadProject.current = null; upload(event.target.files?.[0], project); event.target.value = ""; }} />
     {!selected
-      ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} account={account} onSignIn={openSignIn} />
-      : <div className="rd-main"><main className="rd-work" id="main-content">
-        <div className="rd-stage-wrap"><PdfStage key={selected.id} report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
+      ? <Home onFile={upload} onSample={useSample} uploading={reports.uploading} project={reports.uploadTarget?.many ? reports.uploadTarget.title : ""} account={account} onSignIn={openSignIn} reports={reports.reports} onOpen={pickReport} />
+      : <div className="rd-main"><ReaderPanels ref={readerPanelsRef} scope={draftKey} busy={Boolean(activeReply || activePending)} document={(selected.source_format ?? "pdf") === "pdf" ? <PdfStage key={draftKey} memory={readerUi} report={selected} focus={focus} onClearFocus={clearFocus} processing={processing} markedPages={markedPages} evidences={evidences}
           openKey={openCell} onOpenCell={openCellCard} onCloseCard={closeCellCard} selection={selection} onSelect={selectCells} renderCard={renderCard}
           checks={openChecks} onDismissCheck={dismissProblem} peekKey={peekKey} onPeek={setPeekKey}
-          pick={swaps.pick} onPickHover={swaps.hover} onPickChoose={swaps.choose} onPickCancel={swaps.cancel} onAskSelection={selectionQuestionList.length ? askAboutSelection : null} askingSelection={askingSelection} onChartSelection={canChart ? drawChart : null} /></div>
-        <aside className="rd-notes" aria-label="Câu trả lời">
-          <div className="rd-notes-scroll" ref={notesRef}>
+          pick={swaps.pick} onPickHover={swaps.hover} onPickChoose={swaps.choose} onPickCancel={swaps.cancel} onAskSelection={selectionQuestionList.length ? askAboutSelection : null} askingSelection={askingSelection} onChartSelection={canChart ? drawChart : null} />
+          : <SourceViewer key={draftKey} memory={readerUi} report={selected} focus={focus} onFocus={focusOn} onClearFocus={clearFocus} processing={processing} />} conversation={<>
+          <header className="rd-conversation-head"><span className="rd-conversation-mark"><Icon name="message" size={18} /></span><div><h2>Hỏi tài liệu</h2><p title={selected.file_name}>{selected.file_name}</p></div><span className={`rd-conversation-status${activeReply || activePending ? " busy" : ""}`}>{activeReply || activePending ? "Đang trả lời" : "Theo tài liệu"}</span></header>
+          <ConversationViewport key={draftKey} memory={readerUi} entries={timeline} loading={conversation.loading} error={conversation.error} onRetry={conversation.reload} hasMore={conversation.hasMore} loadingOlder={conversation.loadingOlder} olderError={conversation.olderError} onLoadOlder={conversation.loadOlder}>
             {processing && <ReadingCard report={selected} />}
             {selected.extraction_status === "failed" && <FailedCard report={selected} onRetry={canReread || selected.can_retry ? (report) => reports.reextract(report).catch((error) => toast({ kind: "error", text: error.message })) : null} />}
-            {ready && <BriefCard brief={brief.key === briefKey ? brief : { status: "idle" }} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => loadBrief(briefKey, selected, true)} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
-            {conversation.notes.map((note) => <AnswerCard key={note.id} note={note} evidences={evidences} activeKey={focus?.key} onFocus={focusOn} onPeek={setPeekKey} onPick={swaps.start} pickBusy={Boolean(swaps.busy)} swap={swaps.swaps[note.id]}
-              onUndoSwap={(id) => { swaps.undo(id); window.requestAnimationFrame(() => document.querySelector(`#note-${CSS.escape(id)} .rd-headline-value`)?.focus({ preventScroll: true })); }} onAsk={ask} onOpenData={() => setDataOpen(true)} onStop={stopAnswer} scanned={briefing?.scanned} onEdit={(text) => { setQuestion(text); askRef.current?.focus(); }} />)}
-            {ready && charts.map((chart) => <ChartCard key={chart.id} chart={chart} evidences={evidences} loading={evidence.loading || !evidence.data} activeKey={openCell ?? focus?.key} onPeek={setPeekKey}
+            {pdfReady && <BriefCard brief={brief} briefing={briefing} dismissed={problems.dismissed} onDismiss={dismissProblem} onRestore={problems.restore} activeKey={focus?.key} onFocus={focusOn} onAsk={ask} onRetry={() => overview.load({ force: true, generate: brief.status === "idle" || overview.error?.operation === "generate" })} onOpenData={() => setDataOpen(true)} asked={askedQuestions} collapsed={conversation.notes.length > 0} scanned={briefing?.scanned} />}
+            {!conversation.loading && !conversation.error && !timeline.length && !pdfReady && !processing && selected.extraction_status !== "failed" && <section className="rd-chat-empty"><Icon name="message" size={28} /><h2>Bạn muốn tìm hiểu điều gì?</h2><p>Đặt câu hỏi về tài liệu. Mỗi câu trả lời sẽ kèm nguồn dẫn để bạn kiểm tra.</p></section>}
+            {timeline.map((entry) => <div className="rd-turn" data-turn-id={entry.id} tabIndex={-1} key={entry.id}>{entry.kind === "pending" ? <PendingCard key={entry.id} item={entry.item} onRetry={(item) => conversation.ask(item.question, item.id)} onDismiss={conversation.dismiss} /> : ((note) => <AnswerCard key={entry.id} note={note} evidences={evidences} activeKey={focus?.key} onFocus={focusOn} onPeek={setPeekKey} onPick={swaps.start} pickBusy={Boolean(swaps.busy)} swap={swaps.swaps[note.id]}
+              onUndoSwap={(id) => { swaps.undo(id); window.requestAnimationFrame(() => document.querySelector(`#note-${CSS.escape(id)} .rd-headline-value`)?.focus({ preventScroll: true })); }} onAsk={ask} onOpenData={() => setDataOpen(true)} onStop={stopAnswer} scanned={briefing?.scanned} onEdit={(text) => { setQuestion(text); askRef.current?.focus(); }} />)(entry.note)}</div>)}
+            {pdfReady && charts.map((chart) => <ChartCard key={chart.id} chart={chart} evidences={evidences} loading={evidence.loading || !evidence.data} activeKey={openCell ?? focus?.key} onPeek={setPeekKey}
               onOpenCell={openFromChart} onShowCells={showChartCells}
               onChange={(id, patch) => changeCharts((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)))} onRemove={removeChart} />)}
             {isGuest && openSignIn && !promptClosed && conversation.notes.some((note) => note.reply?.status === "completed") && <section className="rd-card rd-signin" aria-label="Đăng nhập">
               <p>Đăng nhập để giữ báo cáo này</p>
               <div><button type="button" className="rd-button primary" onClick={() => openSignIn("login")}>Đăng nhập</button><button type="button" className="rd-button" onClick={() => openSignIn("register")}>Đăng ký</button><button type="button" className="rd-button" onClick={closePrompt}>Để sau</button></div>
             </section>}
-            {conversation.pending.map((item) => <PendingCard key={item.id} item={item} onRetry={(entry) => conversation.ask(entry.question, entry.id)} onDismiss={conversation.dismiss} />)}
-          </div>
-          <AskBox ref={askRef} value={question} onChange={setQuestion} onSubmit={ask} asking={conversation.asking} disabled={selected.extraction_status === "failed"} note={processing ? "Đang đọc báo cáo…" : undefined}
+          </ConversationViewport>
+          <AskBox ref={askRef} value={question} onChange={setQuestion} onSubmit={ask} asking={conversation.asking || Boolean(activeReply || activePending)} onStop={activePending ? () => conversation.stop(activePending.id).catch((error) => toast({ kind: "error", text: error.message })) : activeReply ? () => stopAnswer(activeReply) : null} disabled={selected.extraction_status === "failed"} note={processing ? "Bạn có thể nhập câu hỏi trong lúc tài liệu đang được chuẩn bị." : undefined}
             suggestions={selectionSuggestions} suggestionsLabel="Gợi ý" />
-        </aside>
-      </main></div>}
-    <DataPanel open={dataOpen} data={evidence.data} loading={evidence.loading} basePath={selected ? `/api/v1/sessions/${selected.sessionId}/documents/${selected.id}` : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => setRevision((value) => value + 1)} />
+        </>} /></div>}
+    {pdfReady && <DataPanel key={evidence.scope} open={dataOpen} data={evidence.data} loading={evidence.loading} error={evidence.error} basePath={selected ? "/api/v1/sessions/" + selected.sessionId + "/documents/" + selected.id : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => evidence.load({ force: true })} />}
+    {folderDialog && <FolderDialog key={folderDialog.folder?.id ?? `${folderDialog.project.id}:${folderDialog.parent?.id ?? "root"}`} {...folderDialog} folders={projects.foldersByProject[folderDialog.project.id] ?? []}
+      onClose={() => setFolderDialog(null)} onSave={async (value) => { await projects.saveFolder(folderDialog.project, value); toast({ text: folderDialog.folder ? "Đã cập nhật thư mục" : "Đã tạo thư mục" }); }} />}
+    {locating && projects.projects.find((project) => project.id === locating.projectId) && <DocumentFolderDialog report={locating} project={projects.projects.find((project) => project.id === locating.projectId)} loadFolders={projects.loadFolders}
+      onClose={() => setLocating(null)} onSave={async (folderId) => { const updated = await projects.placeDocument(locating, folderId); reports.patchDocument(locating, { folder_id: updated.folder_id, library_version: updated.version }); reports.reload({ force: true }).catch(() => {}); toast({ text: "Đã lưu vị trí tài liệu" }); }} />}
     {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" maxLength={120} initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
     {renaming && <RenameDialog report={renaming} onClose={() => setRenaming(null)} onSave={async (report, name) => { await reports.rename(report, name); toast({ text: "Đã đổi tên" }); }} />}
     <ConfirmDialog dialog={confirm} onClose={() => setConfirm(null)} />

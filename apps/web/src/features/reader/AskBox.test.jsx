@@ -36,3 +36,32 @@ it("keeps Shift+Enter for a new line", () => {
   fireEvent.keyDown(screen.getByLabelText("Câu hỏi về báo cáo"), { key: "Enter", shiftKey: true });
   expect(onSubmit).not.toHaveBeenCalled();
 });
+
+
+it("offers an immediate stop control while keeping the next draft editable", () => {
+  const stop = vi.fn(); const submit = vi.fn();
+  render(<AskBox value="Câu hỏi tiếp theo" asking onChange={vi.fn()} onSubmit={submit} onStop={stop} />);
+  const input = screen.getByLabelText("Câu hỏi về báo cáo");
+  expect(input.disabled).toBe(false);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Dừng trả lời" }));
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+it("keeps an oversized draft and explains the API limit before sending", () => {
+  const submit = vi.fn(); const value = "a".repeat(2001);
+  render(<AskBox value={value} onChange={vi.fn()} onSubmit={submit} />);
+  const input = screen.getByLabelText("Câu hỏi về báo cáo");
+  expect(input.value).toBe(value); expect(input.getAttribute("aria-invalid")).toBe("true");
+  expect(screen.getByRole("alert").textContent).toContain("2.000");
+  fireEvent.keyDown(input, { key: "Enter" }); expect(submit).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Gửi" }).disabled).toBe(true);
+});
+it("counts Unicode code points like the backend and accepts the exact boundary", () => {
+  const submit = vi.fn(); const value = "😀".repeat(2000);
+  render(<AskBox value={value} onChange={vi.fn()} onSubmit={submit} />);
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.keyDown(screen.getByLabelText("Câu hỏi về báo cáo"), { key: "Enter" });
+  expect(submit).toHaveBeenCalledWith(value);
+});

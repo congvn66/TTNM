@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import ReaderApp from "../features/reader/ReaderApp.jsx";
-import SettingsScreen from "../features/workspace/SettingsScreen.jsx";
+const SettingsScreen = lazy(() => import("../features/workspace/SettingsScreen.jsx"));
+const TrashScreen = lazy(() => import("../features/workspace/TrashScreen.jsx"));
 import AccountOnly from "../features/workspace/AccountOnly.jsx";
 
 function currentPath() {
@@ -10,7 +11,7 @@ function currentPath() {
 // "/app/workspace" is the reader's older address, kept so saved links still open it.
 const READER_PATHS = ["/", "/app", "/app/workspace"];
 // The Library page is gone (projects live in the sidebar): "/app/library" opens the reader like any unknown address.
-const isKnown = (pathname) => READER_PATHS.includes(pathname.replace(/\/+$/, "") || "/") || pathname.startsWith("/app/settings");
+const isKnown = (pathname) => READER_PATHS.includes(pathname.replace(/\/+$/, "") || "/") || pathname.startsWith("/app/settings") || pathname.replace(/\/+$/, "") === "/app/trash";
 
 /**
  * URL state is intentionally kept small and native.  It makes settings
@@ -44,14 +45,18 @@ export default function AppRouter({ user = null, onSignOut = null, startGuest = 
 
   // Settings belong to an account; a visitor or guest is told so and offered sign-in.
   const hasAccount = Boolean(user && !user.is_guest);
-  const page = pathname.startsWith("/app/settings") ? "settings" : null;
+  const page = pathname.startsWith("/app/settings") ? "settings" : pathname.replace(/\/+$/, "") === "/app/trash" ? "trash" : null;
   if (page && !hasAccount) {
     return <AccountOnly page={page} user={user} startGuest={startGuest} openSignIn={openSignIn} onNavigate={navigate} />;
   }
   if (page === "settings") {
     const section = pathname.split("/").filter(Boolean)[2] || "profile";
-    return <SettingsScreen section={section} user={user} onSignOut={onSignOut} onNavigate={navigate} onUserChange={onUserChange} />;
+    return <Suspense fallback={<SceneLoading />}><SettingsScreen section={section} user={user} onSignOut={onSignOut} onNavigate={navigate} onUserChange={onUserChange} /></Suspense>;
   }
+
+  if (page === "trash") return <Suspense fallback={<SceneLoading />}><TrashScreen user={user} onSignOut={onSignOut} onNavigate={navigate} /></Suspense>;
 
   return <ReaderApp user={user} onSignOut={onSignOut} onNavigate={navigate} startGuest={startGuest} openSignIn={openSignIn} />;
 }
+
+function SceneLoading() { return <main className="rd-scene-loading" role="status"><span className="rd-spinner" />Đang mở trang…</main>; }

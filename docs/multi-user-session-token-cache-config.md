@@ -175,3 +175,30 @@ Retry cùng `dedup_key` không tạo thêm job. Retry sau crash trước commit 
 
 Đã có: opaque cookie + digest, owner-scoped repository, auth session revoke API, PostgreSQL job lease/retry, R2/AI readiness probe và async answer placeholder. Cần hoàn thiện trước khi gọi production thật: RLS hoặc private DB role được chốt bằng ADR, rate-limit login, purge outbox/delete worker, crash test tự động trong CI và bật `Secure` cookie trên HTTPS.
 
+
+## 11. Bổ sung client runtime ngày 09/12/2026
+
+Các thay đổi này xử lý trạng thái browser, không thay owner predicate, cookie HttpOnly hoặc kiểm quyền PostgreSQL của backend.
+
+| Ranh giới | Quy tắc triển khai hiện tại | Kiểm thử |
+|---|---|---|
+| HTTP request | Chụp identity epoch khi bắt đầu, hủy khi identity đổi; kiểm trước xử lý 401 và sau đọc body | Stale 401 không bật login cho account mới; stale 200 không trả private body cho caller cũ |
+| Deadline | Mặc định 30 s đến hết body JSON, upload multipart 180 s tại call site; timeout option không gửi thành fetch option | Body kẹt vẫn timeout, deliberate abort có tên AbortError và metric CANCELLED |
+| Cache query | Clear tăng epoch; không replay loader cũ sau CancelledError | Clear/force race không repopulate cache bằng account closure cũ |
+| Auth forms | Auth/me/login/reset/change-password có xử lý 401 tại nơi gọi | Sai password không làm mất guest hoặc draft; kiểm tra phiên 401 trở về public |
+| Nhiều tab | BroadcastChannel truyền type/nonce; tab nhận clear + dispatch identity local + GET auth/me; không phát ngược lại | Alice/Bob/logout, echo và kiểm không còn subtree user cũ; component mô phỏng channel |
+| Đăng xuất | Chờ ack server, hoặc 401 vì phiên đã hết; network/5xx hiện lỗi và cho retry | Không báo đã revoke khi chưa xác nhận được; pending/success/error là ba trạng thái riêng |
+| Reader | Giữ đã tải khi lỗi mạng/5xx cùng version; ẩn và clear cache khi mất quyền/xóa tài liệu | Native source 403/document 404 không để lại nội dung/cell cũ |
+
+Giới hạn: không có offline revoke session; đóng tab/clear UI không thay thao tác revoke tại server. Khi BroadcastChannel không được hỗ trợ, các request vẫn chịu kiểm quyền server; đồng bộ UI giữa tab không được coi đã bảo đảm. Còn cần kiểm browser thật với hai tab dùng chung cookie, đổi tài khoản trong lúc upload/chat và môi trường mất mạng. Test component không thay cho kiểm tra cookie, CSRF, CORS hay session persistence live.
+
+Hành vi giao diện và kết quả mới nhất tại [design.md, mục 10](../design.md) và [Plan 28](PLAN/28-latency-conversation-and-interaction.md).
+
+
+## 12. Resource số liệu và tổng quan của reader (09/12/2026)
+
+Frontend dùng QueryClient cho GET /evidences và GET /brief với key account/session/document/version/extraction-run/artifact fingerprint. Fresh 30 giây khi mở lại; focus cửa sổ kiểm lại nếu stale, không phải polling realtime liên tục. Cache tối đa 12 entry và 8 MiB serialized UTF-8; entry trên 4 MiB không giữ. View hiện hành có thể lớn hơn budget này vì phải hiển thị response, nên không gọi đây là giới hạn tổng RAM.
+
+Lưu sửa được server ACK mới patch số đang xem và phát reading-changed theo owner/session/document qua sự kiện tab + BroadcastChannel. Receiver xóa cache mục tiêu và đọc lại; không gửi nội dung tài liệu, số liệu, token hay signed URL trong sự kiện. Cross-tab là tối ưu freshness trong browser, không thay server authorization hoặc expected_revision_id. Identity/deletion làm mất hiệu lực cache và callback, kể cả response về muộn. ACK file cũ chỉ vô hiệu file cũ, không sửa file đang mở.
+
+GET lookup không được tự tạo tổng quan AI. POST tạo tổng quan chỉ do thao tác rõ ràng, khóa double-submit; invalidation giữa POST chờ một request đang chạy rồi GET lại. Nguồn number revision/answer graph vẫn ở PostgreSQL; cache không lưu vào localStorage/JSON/R2 và không phải persistence. Tổng quan server hiện chưa có graph revision số liệu đầy đủ; refresh cache không tự giải quyết giới hạn đó.

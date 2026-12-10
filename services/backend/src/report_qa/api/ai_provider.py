@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from report_qa.infrastructure.observability import timed
+
 import base64
 import hashlib
 import json
@@ -322,6 +324,7 @@ class GeminiProvider:
         if not self.api_key:
             raise ProviderError("AI_NOT_CONFIGURED", "GEMINI_API_KEY is not configured")
 
+    @timed("provider")
     def answer(self, question: str, pages: list[dict[str, Any]]) -> ProviderAnswer:
         allowed_pages = {int(page["page"]) for page in pages}
         context = [{"page": int(page["page"]), "text": str(page.get("text", ""))[:12000]} for page in pages]
@@ -392,6 +395,7 @@ class OpenRouterProvider:
         if not self.api_key:
             raise ProviderError("AI_NOT_CONFIGURED", "OPENROUTER_API_KEY is not configured")
 
+    @timed("provider")
     def answer(self, question: str, pages: list[dict[str, Any]]) -> ProviderAnswer:
         allowed_pages = {int(page["page"]) for page in pages}
         context = [{"page": int(page["page"]), "text": str(page.get("text", ""))[:12000]} for page in pages]
@@ -486,6 +490,7 @@ GEMINI_CHART_SYSTEM = (
 )
 
 
+@timed("provider")
 def predict_chart_with_gemini(png_bytes: bytes, *, timeout: float | None = None) -> str:
     """Read a chart image with Gemini Vision and return a DePlot-compatible table text."""
     _load_local_env()
@@ -586,6 +591,7 @@ class PlannerChatClient:
         if not self.api_key:
             raise ProviderError("AI_NOT_CONFIGURED", f"{key_name} is not configured")
 
+    @timed("provider")
     def complete(self, system: str, user: str, timeout: float | None = None) -> str:
         """One chat completion; a timeout bounds the whole call, retries and their waits included."""
         deadline = time.monotonic() + timeout if timeout is not None else math.inf
@@ -605,7 +611,10 @@ class PlannerChatClient:
             if left <= 0:
                 raise ProviderError("AI_PROVIDER_TIMEOUT", f"{self.mode} planner request ran out of time")
             try:
-                with urlopen(request, timeout=min(self.timeout_seconds, left)) as response:
+                # Reserve a bounded share for a transient-network retry; the first
+                # attempt must not consume the entire answer deadline.
+                attempt_budget = left / (self.max_retries - attempt + 1)
+                with urlopen(request, timeout=min(self.timeout_seconds, attempt_budget)) as response:
                     raw = response.read()
                 break
             except HTTPError as exc:

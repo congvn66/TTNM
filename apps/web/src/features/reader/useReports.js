@@ -4,10 +4,13 @@ import { usePolling } from "./usePolling.js";
 import { queryCache, invalidateQueries } from "../../shared/api/queryCache.js";
 import { directUploadCapability, directUploadPdf } from "../../shared/api/uploads.js";
 
+import { onLibraryChange } from "../../shared/api/libraryEvents.js";
+
 const SELECTED_KEY = "sourcelens-report-v2";
 // Reports this tab uploaded or asked to read again: only their "ready" news is shown here.
 const MINE_KEY = "sourcelens-my-uploads";
 const MAX_BYTES = 100 * 1024 * 1024;
+const SUPPORTED_DOCUMENT = /\.(pdf|md|markdown|docx|xlsx)$/i;
 export const DEFAULT_PROJECT = "Báo cáo của tôi";
 // The names the server gives an account's default project (config.DEFAULT_PROJECT_NAMES).
 const DEFAULT_PROJECT_NAMES = [DEFAULT_PROJECT, "Workspace cá nhân"];
@@ -43,7 +46,7 @@ function flatten(sessions) {
     ...document,
     sessionId: session.id,
     sessionTitle: session.title,
-    projectId: session.project_id ?? null,
+    projectId: document.project_id ?? session.project_id ?? null,
   }))).sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
 }
 
@@ -58,6 +61,18 @@ export function uploadSession(sessions, selected) {
     ?? [...sessions].sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))[0] ?? null;
 }
 
+function discardClientDocument(report) {
+  const deletion = { type: "document-deleted", sessionId: report.sessionId, documentId: report.id };
+  window.dispatchEvent(new CustomEvent("sourcelens:document-deleted", { detail: deletion }));
+  if ("BroadcastChannel" in window) {
+    try {
+      const channel = new BroadcastChannel("sourcelens-session-events");
+      channel.postMessage(deletion);
+      channel.close();
+    } catch { /* cross-tab cache clearing is best-effort */ }
+  }
+}
+
 /**
  * The reports of the person using the app. `startGuest` is given when sign-in is in use:
  * then a visitor without a session has no reports, and the first upload makes them a guest.
@@ -69,6 +84,8 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const [error, setError] = useState("");
   const [selectedId, setSelectedIdState] = useState(() => (syncUrl && readUrl()) || readStored(SELECTED_KEY));
   const [uploading, setUploading] = useState(null);
+  const uploadBusy = useRef(false);
+  const [projectOverrides, setProjectOverrides] = useState({});
   // Uploaded here and not yet in the server's list: { id: { sessionId, document, at } }.
   const [pending, setPending] = useState({});
   // A report that was open and is gone (deleted elsewhere): its name, for one message.
@@ -80,6 +97,7 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const [loads, setLoads] = useState(0);
 
   const accountScope = user?.id ?? "public";
+  useEffect(() => { setProjectOverrides({}); }, [accountScope]);
   const activeAccount = useRef(accountScope);
   activeAccount.current = accountScope;
   const [sessionsOwner, setSessionsOwner] = useState(accountScope);
@@ -87,12 +105,7 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     const seq = ++loadSeq.current;
     let list = await queryCache(["account", accountScope, "sessions"], async (signal) => {
       const result = await request("/api/v1/sessions", { signal });
-      let sessionsList = result.sessions ?? [];
-      if (!sessionsList.length) {
-        const created = await request("/api/v1/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: DEFAULT_PROJECT }) });
-        sessionsList = [created.session];
-      }
-      return sessionsList;
+      return result.sessions ?? [];
     }, { staleTime: 2000, gcTime: 600000, force });
     if (seq === loadSeq.current && activeAccount.current === accountScope) { setSessions(list); setSessionsOwner(accountScope); setLoads((count) => count + 1); }
     return list;
@@ -107,26 +120,30 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     }
     // Becoming a guest during an upload reloads the list behind the upload, not over it.
     if (!uploadingRef.current) setLoading(true);
-    load().then(() => setError("")).catch((reason) => setError(reason.message)).finally(() => setLoading(false));
+    load().then(() => setError("")).catch((reason) => { if (reason?.name !== "AbortError") setError(reason.message); }).finally(() => setLoading(false));
   }, [load, enabled, user?.id]);
+
+  useEffect(() => onLibraryChange(accountScope, () => load({ force: true }).catch(() => {})), [accountScope, load]);
 
   // "Thử lại" after a failed first load: ask again without reloading the page.
   const retry = useCallback(() => {
     setLoading(true);
-    return load({ force: true }).then(() => setError("")).catch((reason) => setError(reason.message)).finally(() => setLoading(false));
+    return load({ force: true }).then(() => setError("")).catch((reason) => { if (reason?.name !== "AbortError") setError(reason.message); }).finally(() => setLoading(false));
   }, [load]);
 
-  const served = useMemo(() => flatten(sessionsOwner === accountScope ? sessions : []), [sessions, sessionsOwner, accountScope]);
+  const served = useMemo(() => flatten(sessionsOwner === accountScope ? sessions : []).map((report) => Object.hasOwn(projectOverrides, report.id)
+    ? { ...report, projectId: projectOverrides[report.id] }
+    : report), [sessions, sessionsOwner, accountScope, projectOverrides]);
   // A fresh upload stays in the list even when a slow or busy server leaves it out of one reply.
   const reports = useMemo(() => {
     const now = Date.now();
     const extra = Object.values(pending).filter((item) => item.accountScope === accountScope && now - item.at < PENDING_MS && !served.some((report) => report.id === item.document.id))
       .map((item) => {
         const session = sessions.find((entry) => entry.id === item.sessionId);
-        return { ...item.document, sessionId: item.sessionId, sessionTitle: session?.title ?? "", projectId: session?.project_id ?? item.projectId ?? null };
+        return { ...item.document, sessionId: item.sessionId, sessionTitle: session?.title ?? "", projectId: projectOverrides[item.document.id] ?? item.document.project_id ?? session?.project_id ?? item.projectId ?? null };
       });
     return extra.length ? [...extra, ...served] : served;
-  }, [served, pending, sessions, accountScope]);
+  }, [served, pending, sessions, accountScope, projectOverrides]);
   useEffect(() => {
     // Forget pending uploads the server now lists.
     if (Object.keys(pending).some((id) => served.some((report) => report.id === id))) {
@@ -184,15 +201,31 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
   const isMine = useCallback((id) => mine.current.has(id), []);
 
   /** `projectId` puts the report in that project (the sidebar's upload button on a project). */
-  const upload = useCallback(async (file, { projectId: chosenProject = null } = {}) => {
+  const upload = useCallback(async (file, { projectId: chosenProject = null, folderId = null } = {}) => {
     if (!file) return null;
-    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name ?? "");
-    if (!isPdf) throw new Error("Chỉ nhận tệp PDF.");
+    if (uploadBusy.current) throw new Error("Một tài liệu đang được tải lên. Hãy chờ hoàn tất trước khi chọn tệp tiếp theo.");
+    if (file.size === 0) throw new Error("Tệp đang trống. Chọn một tài liệu có nội dung.");
+    if (!SUPPORTED_DOCUMENT.test(file.name ?? "")) throw new Error("Chọn tệp PDF, Markdown, Word (.docx) hoặc Excel (.xlsx).");
     if (file.size > MAX_BYTES) throw new Error("Tệp lớn hơn 100 MB.");
-    // Shown at once: sending a PDF to cloud storage takes a few seconds.
+    // Show upload progress immediately; the server validates the actual file bytes.
+    uploadBusy.current = true;
     setUploading({ name: file.name, size: file.size, startedAt: new Date().toISOString(), project: uploadTarget.many ? uploadTarget.title : "" });
     try {
       if (!enabled) await startGuest();
+      const ensureUploadSession = async () => {
+        const current = await load();
+        const existing = uploadSession(current, null);
+        if (existing) return existing.id;
+        const created = await request("/api/v1/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: DEFAULT_PROJECT }),
+        });
+        setSessions((items) => items.some((item) => item.id === created.session.id) ? items : [...items, created.session]);
+        setSessionsOwner(accountScope);
+        invalidateQueries(["account", accountScope, "sessions"]);
+        return created.session.id;
+      };
       let sessionId = enabled && !chosenProject ? uploadTarget.sessionId : null;
       let result = null;
       const capability = await directUploadCapability();
@@ -201,12 +234,12 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
         if (!sessionId && !projectId) {
           const projects = await request("/api/v1/projects").then((body) => body.projects ?? []);
           projectId = projects.find((item) => DEFAULT_PROJECT_NAMES.includes(item.name))?.id ?? null;
-          if (!projectId) sessionId = uploadSession(await load(), null)?.id ?? null;
+          if (!projectId) sessionId = await ensureUploadSession();
         }
         if (!sessionId && !projectId) throw new Error("Chưa có dự án hoặc phiên để lưu tài liệu.");
         const createPath = sessionId ? `/api/v1/sessions/${sessionId}/uploads` : `/api/v1/projects/${projectId}/uploads`;
         result = await directUploadPdf(file, {
-          createPath,
+          createPath, target: folderId ? { folder_id: folderId } : {},
           onProgress: (progress) => setUploading((current) => current && ({ ...current, ...progress })),
         });
         sessionId = result.session_id ?? sessionId;
@@ -218,14 +251,24 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
           const projectId = chosenProject ?? (await request("/api/v1/projects").then((body) => body.projects ?? []).catch(() => []))
             .find((item) => DEFAULT_PROJECT_NAMES.includes(item.name))?.id;
           if (projectId) {
-            try { result = await request(`/api/v1/projects/${projectId}/documents`, { method: "POST", body: form }); } catch (failure) { if (chosenProject || ![404, 405, 503].includes(failure.status)) throw failure; }
+            try { result = await request(`/api/v1/projects/${projectId}/documents`, { method: "POST", body: form, timeoutMs: 180_000 }); } catch (failure) { if (chosenProject || ![404, 405, 503].includes(failure.status)) throw failure; }
           }
-          if (!result) sessionId = uploadSession(await load(), null)?.id;
+          if (!result) sessionId = await ensureUploadSession();
         }
-        if (!result) result = await request(`/api/v1/sessions/${sessionId}/documents`, { method: "POST", body: form });
+        if (!result) result = await request(`/api/v1/sessions/${sessionId}/documents`, { method: "POST", body: form, timeoutMs: 180_000 });
       }
       sessionId = result.session_id ?? sessionId;
-      const document = result.document;
+      const document = { ...result.document };
+      if (folderId && capability?.enabled) document.folder_id = folderId;
+      if (folderId && !capability?.enabled && chosenProject) {
+        try {
+          const placed = await request(`/api/v1/projects/${chosenProject}/documents/${document.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder_id: folderId, expected_version: document.library_version ?? 1 }) });
+          document.folder_id = placed.document.folder_id;
+          document.library_version = placed.document.version;
+        } catch (failure) {
+          document.location_error = failure.message || "Tài liệu đã tải lên, nhưng chưa đưa vào được thư mục. Bạn có thể chọn lại thư mục trong menu tài liệu.";
+        }
+      }
       // A list request sent before this upload finished would come back without it: its reply is dropped.
       loadSeq.current += 1;
       invalidateQueries(["account", accountScope, "sessions"]);
@@ -237,6 +280,7 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
       load({ force: true }).catch(() => {});
       return document;
     } finally {
+      uploadBusy.current = false;
       setUploading(null);
     }
   }, [uploadTarget.sessionId, uploadTarget.many, uploadTarget.title, load, select, enabled, startGuest, remember, accountScope]);
@@ -259,13 +303,52 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     load({ force: true }).catch(() => {});
   }, [load, patchDocument, accountScope]);
 
+  const moveToProject = useCallback(async (report, targetProject) => {
+    if (!report.projectId) throw new Error("Không xác định được dự án hiện tại của tài liệu.");
+    if (report.projectId === targetProject.id) return targetProject;
+    const previousProjectId = report.projectId;
+    // Reorder immediately; keep the override until the server catalog confirms it.
+    setProjectOverrides((current) => ({ ...current, [report.id]: targetProject.id }));
+    try {
+      await request(`/api/v1/projects/${previousProjectId}/documents/${report.id}/project`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: targetProject.id }),
+      });
+      invalidateQueries(["account", accountScope, "sessions"]);
+      load({ force: true }).then((freshSessions) => {
+        const freshReport = flatten(freshSessions).find((item) => item.id === report.id);
+        if (freshReport?.projectId === targetProject.id) {
+          setProjectOverrides((current) => {
+            if (current[report.id] !== targetProject.id) return current;
+            const next = { ...current }; delete next[report.id]; return next;
+          });
+        }
+      }).catch(() => {});
+      return targetProject;
+    } catch (error) {
+      setProjectOverrides((current) => current[report.id] === targetProject.id
+        ? { ...current, [report.id]: previousProjectId }
+        : current);
+      throw error;
+    }
+  }, [accountScope, load]);
+
   const remove = useCallback(async (report) => {
     await request(`/api/v1/sessions/${report.sessionId}/documents/${report.id}`, { method: "DELETE" });
+    discardClientDocument(report);
     if (report.id === selectedId) { lastSelected.current = null; select(null); }
     patchDocument(report, null);
     invalidateQueries(["account", accountScope]);
     load({ force: true }).catch(() => {});
   }, [load, select, selectedId, patchDocument, accountScope]);
+
+  const discardProject = useCallback((projectId) => {
+    reports.filter((report) => report.projectId === projectId).forEach(discardClientDocument);
+    setSessions((current) => current.filter((session) => session.project_id !== projectId));
+    setPending((current) => Object.fromEntries(Object.entries(current).filter(([, item]) => (item.projectId ?? item.document?.project_id) !== projectId)));
+    if (reports.some((report) => report.id === selectedId && report.projectId === projectId)) { lastSelected.current = null; select(null); }
+  }, [reports, selectedId, select]);
 
   const reextract = useCallback(async (report) => {
     const result = await request(`/api/v1/sessions/${report.sessionId}/documents/${report.id}/extraction`, { method: "POST" });
@@ -275,5 +358,5 @@ export function useReports({ user = null, startGuest = null, syncUrl = true } = 
     return result;
   }, [load, remember, accountScope]);
 
-  return { reports, selected, select, loading, error, retry, reload: load, upload, uploading, uploadTarget, rename, remove, reextract, anyProcessing, lost, clearLost: () => setLost(null), isMine };
+  return { reports, selected, select, loading: loading || Boolean(enabled && !loads && !error), error, retry, reload: load, patchDocument, upload, uploading, uploadTarget, rename, remove, discardProject, moveToProject, reextract, anyProcessing, lost, clearLost: () => setLost(null), isMine };
 }

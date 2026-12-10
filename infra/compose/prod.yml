@@ -54,7 +54,7 @@ services:
     command: ["python", "-m", "report_qa.worker.runner"]
     environment:
       SOURCELENS_WORKER_ID: worker-read
-      SOURCELENS_WORKER_KINDS: extract_document,validate_uploaded_object,prefetch_chart,recalculate_answer,purge_resource
+      SOURCELENS_WORKER_KINDS: extract_document,validate_uploaded_object,prefetch_chart
       # Leave a core for the API and the answer worker.
       OMP_NUM_THREADS: "3"
     depends_on:

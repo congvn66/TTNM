@@ -7,15 +7,47 @@ falls back silently when credentials or the bucket are unavailable.
 
 from __future__ import annotations
 
+from report_qa.infrastructure.observability import timed, measure
+
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from report_qa.config import Settings
 
 
 class ObjectStorageError(RuntimeError):
     """Stable storage failure that is safe to expose operationally."""
+
+
+class ObjectNotFoundError(ObjectStorageError):
+    pass
+
+
+class ObjectRangeError(ObjectStorageError):
+    pass
+
+
+@dataclass(slots=True)
+class ObjectDownload:
+    """A bounded S3 body; the HTTP consumer must close it, including on disconnect."""
+    body: Any
+    length: int
+    content_range: str | None = None
+
+    def chunks(self):
+        try:
+            while True:
+                with measure("storage_read"):
+                    chunk = self.body.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.body.close()
 
 
 def validate_object_key(key: str) -> str:
@@ -30,7 +62,12 @@ class ObjectStorage(Protocol):
     backend: str
 
     def upload_file(self, key: str, source: Path, *, content_type: str) -> None: ...
+    def upload_immutable_file(
+        self, key: str, source: Path, *, content_type: str, expected_sha256: str
+    ) -> bool: ...
+
     def download_file(self, key: str, destination: Path) -> None: ...
+    def open_download(self, key: str, *, byte_range: str | None = None) -> ObjectDownload: ...
     def delete_file(self, key: str) -> None: ...
     def list_keys(self, prefix: str) -> list[str]: ...
     def presign_put(self, key: str, *, content_type: str, expires_seconds: int = 300) -> str: ...
@@ -48,8 +85,16 @@ class LocalObjectStorage:
     def upload_file(self, key: str, source: Path, *, content_type: str) -> None:
         del key, source, content_type
 
+    def upload_immutable_file(
+        self, key: str, source: Path, *, content_type: str, expected_sha256: str
+    ) -> bool:
+        raise ObjectStorageError("immutable remote publication requires R2")
+
     def download_file(self, key: str, destination: Path) -> None:
         del key, destination
+
+    def open_download(self, key: str, *, byte_range: str | None = None) -> ObjectDownload:
+        raise ObjectStorageError("local files use FileResponse")
 
     def delete_file(self, key: str) -> None:
         del key  # local files belong to the application's runtime folder (guest_cleanup.LocalCopies deletes them)
@@ -102,6 +147,7 @@ class CloudflareR2ObjectStorage:
             config=Config(signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"}),
         )
 
+    @timed("storage")
     def upload_file(self, key: str, source: Path, *, content_type: str) -> None:
         key = validate_object_key(key)
         if not source.is_file():
@@ -110,6 +156,45 @@ class CloudflareR2ObjectStorage:
             self._client.upload_file(str(source), self.bucket, key, ExtraArgs={"ContentType": content_type})
         except Exception as exc:
             raise ObjectStorageError("Cloudflare R2 upload failed") from exc
+
+    @timed("storage")
+    def upload_immutable_file(
+        self, key: str, source: Path, *, content_type: str, expected_sha256: str
+    ) -> bool:
+        """Create only; False means the key already exists and MUST be hash-verified.
+
+        IfNoneMatch is evaluated atomically by R2. A 412 is not permission to
+        overwrite, even when the caller believes the existing object is stale.
+        """
+        from hashlib import sha256
+
+        key = validate_object_key(key)
+        digest = sha256()
+        with source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha256:
+                raise ObjectStorageError("immutable upload source hash mismatch")
+            handle.seek(0)
+            try:
+                self._client.put_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    Body=handle,
+                    ContentType=content_type,
+                    Metadata={"sha256": expected_sha256},
+                    IfNoneMatch="*",
+                )
+                return True
+            except Exception as exc:
+                code = str(
+                    getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+                )
+                if code in {"PreconditionFailed", "412"}:
+                    return False
+                raise ObjectStorageError(
+                    "Cloudflare R2 immutable upload failed"
+                ) from exc
 
     def download_file(self, key: str, destination: Path) -> None:
         key = validate_object_key(key)
@@ -122,6 +207,21 @@ class CloudflareR2ObjectStorage:
             temporary.unlink(missing_ok=True)
             raise ObjectStorageError("Cloudflare R2 download failed") from exc
 
+    @timed("storage")
+    def open_download(self, key: str, *, byte_range: str | None = None) -> ObjectDownload:
+        key = validate_object_key(key)
+        try:
+            result = self._client.get_object(Bucket=self.bucket, Key=key, **({"Range": byte_range} if byte_range else {}))
+            return ObjectDownload(result["Body"],int(result["ContentLength"]),result.get("ContentRange"))
+        except Exception as exc:
+            code = str(getattr(exc,"response",{}).get("Error",{}).get("Code", ""))
+            if code in {"NoSuchKey", "NotFound", "404"}:
+                raise ObjectNotFoundError("Cloudflare R2 original is missing") from exc
+            if code in {"InvalidRange", "416"}:
+                raise ObjectRangeError("Cloudflare R2 range is unavailable") from exc
+            raise ObjectStorageError("Cloudflare R2 stream could not be opened") from exc
+
+    @timed("storage")
     def delete_file(self, key: str) -> None:
         key = validate_object_key(key)
         try:
@@ -149,6 +249,7 @@ class CloudflareR2ObjectStorage:
         except Exception as exc:
             raise ObjectStorageError("Cloudflare R2 could not sign the upload") from exc
 
+    @timed("storage")
     def head_object(self, key: str) -> dict[str, object]:
         key = validate_object_key(key)
         try:
@@ -161,6 +262,7 @@ class CloudflareR2ObjectStorage:
         except Exception as exc:
             raise ObjectStorageError("Cloudflare R2 object metadata lookup failed") from exc
 
+    @timed("storage")
     def copy_object(self, source_key: str, target_key: str, *, source_etag: str) -> None:
         source_key, target_key = validate_object_key(source_key), validate_object_key(target_key)
         try:
@@ -194,4 +296,4 @@ def build_object_storage(settings: Settings) -> ObjectStorage:
     )
 
 
-__all__ = ["CloudflareR2ObjectStorage", "LocalObjectStorage", "ObjectStorage", "ObjectStorageError", "build_object_storage", "validate_object_key"]
+__all__ = ["CloudflareR2ObjectStorage", "LocalObjectStorage", "ObjectStorage", "ObjectStorageError", "ObjectDownload", "ObjectNotFoundError", "ObjectRangeError", "build_object_storage", "validate_object_key"]

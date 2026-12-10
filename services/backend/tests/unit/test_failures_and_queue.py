@@ -202,7 +202,7 @@ def test_a_failed_answer_ends_its_job_without_a_retry(monkeypatch):
             runner.STOP = True
             return True
 
-    def failing(payload, publish_guard=None, last_try=True):
+    def failing(payload, publish_guard=None, last_try=True, publish_result=None):
         raise runner.AnswerFailed("AI_RATE_LIMITED")
 
     monkeypatch.setattr(runner, "PostgresJobQueue", Queue)

@@ -1,5 +1,15 @@
 # Luong xu ly va ranh gioi giao dich
 
+## Cập nhật lưu trữ hiện hành (05/12/2026)
+
+Các mục upload/extraction cũ bên dưới mô tả lịch sử phát triển; quy tắc hiện hành là:
+
+- File gốc và artifact đọc đầy đủ nằm trong R2. PostgreSQL giữ metadata, version/hash, locator vùng nguồn, evidence có cấu trúc và lịch sử câu trả lời.
+- Migrations `0019–0020` bỏ `source_regions.extracted_text`, `extracted_evidences.raw_text`, text nguồn trong revision `initialize`, payload cell XLSX trong metadata và quote/text payload lồng trong answer result, assessment và response idempotency. Migration `0021` bỏ các cột raw/parsed dẫn xuất khỏi chart cache, giữ một chart record chuẩn cho audit/retry. Citation văn bản được resolve từ artifact/file R2 theo locator; revision có text chỉ lưu nội dung do người dùng sửa. Nội dung câu trả lời hội thoại được giữ nguyên.
+- Worker ghi artifact tại key cuối trong R2 trước khi PostgreSQL publish trạng thái `ready`. Không có bản upload thứ hai sau khi DB commit. Nếu DB commit lỗi, object có thể mồ côi và phải được đối soát/cleanup riêng.
+- Khi dùng R2, `runtime/uploads` và `runtime/extracted` là cache cục bộ có thể tạo lại; không phải persistence hoặc cache dùng chung giữa worker/API instance.
+- File migration trong repository không chứng minh DB Supabase đã chạy migration. Kiểm tra Alembic revision trên đúng môi trường trước khi deploy.
+
 ## 1. Nap tai lieu
 
 1. API xac thuc owner, validate ten/MIME/magic byte/kich thuoc/page limit so bo.
@@ -204,6 +214,44 @@ Migration `0008_drop_legacy_evidence_checks` bỏ hai constraint baseline còn s
 value-shape từ migration 0007 vẫn giữ hiệu lực. Migration 0008 dùng forward fix;
 downgrade không khôi phục các constraint baseline không tương thích.
 
+## 17. Cập nhật audit luồng và hiệu năng ngày 05-12-2026
+
+PostgreSQL là nguồn sự thật khi `PERSISTENCE_BACKEND=postgres`. Nếu database
+không tìm thấy chat/tài liệu trong phạm vi owner thì API trả 404 và loại bỏ
+snapshot RAM cũ của chat đó. Lỗi kết nối PostgreSQL trả `DATABASE_UNAVAILABLE`
+với HTTP 503; API không đọc bản snapshot cache để giả lập thành công.
+
+Đọc PDF qua `/file`, các trang `/source` và cửa sổ `/sheets/{sheet}/range` chỉ
+truy vấn metadata của đúng chat và tài liệu, gồm owner, storage key, content
+type và version. Luồng nhảy tới citation native đã lưu cũng truy vấn source
+region trực tiếp; chỉ fallback sang toàn bộ chat history khi locator chưa có
+trong base artifact hoặc bảng source regions. Các màn hình cần cả lịch sử vẫn dùng
+`load_session`; thao tác dựng session gom revision câu trả lời bằng một truy vấn,
+gom evidence theo chat bằng một truy vấn và gom chart của các version bằng tối đa
+hai truy vấn. Đây là giảm N+1 trong code; chưa có số p50/p95 mới từ Supabase để
+khẳng định thời gian phản hồi thực tế đã đạt mục tiêu.
+
+Worker mặc định được supervisor khởi chạy thành hai process độc lập: lane trả
+lời và lane tài liệu. Nếu heartbeat phát hiện job bị hủy, process sở hữu job đó
+mới thoát bằng mã 75; supervisor khởi động lại lane bị thoát. Hủy tác vụ dài
+không còn gọi `os._exit` trong process đang chứa lane còn lại. Dừng supervisor
+đặt stop event, chờ process thoát tối đa 15 giây rồi mới terminate. Job chỉ được
+quảng bá/nhận khi dispatcher có handler; các kind chưa triển khai như
+`purge_resource` và `recalculate_answer` không được quảng bá như thể đã chạy được.
+Kiểm thử hiện xác minh topology và danh sách kind bằng process giả; cần smoke test
+khởi động supervisor thật trên Windows/Linux trước khi nghiệm thu vận hành.
+
+Đọc XLSX dùng row/column của iterator để tạo địa chỉ ô, nên ô trống trong
+read-only workbook không cần thuộc tính `coordinate`. Fixture kiểm tra ô rỗng,
+ô gộp, số 0, công thức thiếu cached value và ngày tháng. Giới hạn số trang PDF
+được lấy từ một hằng số tại adapter định dạng; khi vượt ngưỡng API trả 413 với
+thông báo có số trang tối đa, không biến lỗi định dạng thành 500.
+
+Trên browser, cache câu hỏi gửi dở/thất bại dùng key có account scope; response
+trễ sau khi đổi danh tính bị bỏ. Khi tải danh sách session rỗng, GET vẫn chỉ đọc;
+session mặc định chỉ được tạo trong thao tác upload nếu chưa có project/session
+đích.
+
 ## 16. Upload trực tiếp từ trình duyệt lên R2
 
 Đây là flow opt-in; migration `0015_upload_intents` phải apply trước khi chạy
@@ -289,7 +337,114 @@ người dùng. Đây là khoảng làm mới giao diện, không phải chính 
 Sau mutation thành công, UI invalidate nhóm query liên quan rồi tải snapshot
 mới từ API. Logout/401 dọn QueryClient; response từ lần tải/account cũ bị loại
 bỏ bằng account/sequence guard. Lỗi mạng khi force refresh không được trình bày
-như mutation thành công. PDF, signed URL, prompt, câu hỏi và dữ liệu evidence
-chưa được lưu vào browser cache này. Không có IndexedDB/service worker/offline
-cache; PDF authenticated response vẫn theo HTTP policy hiện có. Cache phải
-được coi là tăng tốc và có thể mất khi reload, không phải nguồn dữ liệu chuẩn.
+như mutation thành công. PDF dùng cache ArrayBuffer riêng trong RAM tab, tối đa
+4 tệp/tổng 48 MiB và TTL 60 giây; bản sao được chuyển cho mỗi worker PDF.js.
+Identity change/document deletion xóa cache, kể cả event từ tab khác; response
+của identity cũ không được ghi lại. Source page và Excel range có key theo
+version/representation. Chat snapshot tách account được hiển thị ngay khi mở
+lại và refresh ở nền. Không có IndexedDB/service worker/offline cache; response
+authenticated vẫn theo HTTP policy hiện có. Cache có thể mất khi reload và
+không phải nguồn dữ liệu chuẩn. Chi tiết pool, cache và số đo live tại
+[báo cáo reader](PLAN/23-reader-latency-and-multi-format-fixes.md).
+
+
+## 18. Retry, archive và original stream (08/12/2026)
+
+Retry answer khóa chat trước job, kiểm resource/owner, append answer revision `processing`, thay card pointer và requeue job trong cùng transaction. Job chụp `chats.data_revision` hiện tại; revision thất bại cũ không bị sửa. Duplicate retry trả conflict. Không retry lại resource đã archive.
+
+Archive document khóa chat, ghi `deleted_at` và cancel job thuộc owner/document trong cùng transaction. Archive chat cancel job thuộc chat. Job cancellation xóa lease, ghi event và kết thúc card bằng revision cancellation. Worker kiểm quyền publish trước cả nhánh lưu failure để một lỗi provider trả về muộn không ghi đè card đã hủy. Đây chưa phải chứng minh atomic publish trong mọi crash; fence và data commit còn cần kiểm thử tại cổng Plan 22.
+
+API original download trên R2 đi theo `owner check → server-owned key → GetObject(range) → stream 64 KiB → close body`. Đường này không tải bản sao vào cache worker. Cache xử lý của worker giữ contract hiện hành; không gắn quyền tải file với trạng thái Docling hoặc việc cache đã sẵn sàng.
+
+PDF và native answer đều có deadline cho một câu trả lời. Với XLSX, chọn range và sinh câu trả lời chia cùng deadline/client; không nhân timeout riêng cho từng stage. Log `FLOW AI_STEP` phát tại thời điểm gọi/hoàn tất/lỗi, không chờ cả câu trả lời mới phát các stage này.
+
+
+## 19. Atomic answer publication và phục hồi (08/12/2026)
+
+Worker chạy provider/tools trên ScratchSession, không lưu cặp hỏi/đáp tạm. Đường publish answer dùng `postgres/answer_publication.py`, chỉ truy cập PostgreSQL:
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant AI as Provider / tool
+  participant PG as PostgreSQL
+  W->>AI: Tính kết quả ngoài transaction
+  AI-->>W: Câu trả lời có nguồn / lỗi có mã
+  W->>PG: BEGIN; khóa owner, chat, job và document
+  W->>PG: Kiểm lease_token, lease chưa hết hạn, owner/resource live, input_data_revision
+  alt Hợp lệ
+    W->>PG: Thay đúng placeholder + append answer revision
+    W->>PG: Cùng connection: job succeeded hoặc failed + event
+    W->>PG: COMMIT
+  else Cancel / archive / dữ liệu mới / mất lease
+    W->>PG: ROLLBACK, không đổi card đã dừng
+  end
+```
+
+Giữ ID, document ID và `created_at` của assistant placeholder đã nhận câu hỏi; không lấy thời điểm cặp tạm do AI tạo để xếp chat. Lỗi provider cũng kết thúc card và job trong cùng transaction. Không giữ khóa khi gọi model/R2. Owner fence dùng `FOR NO KEY UPDATE`, tiếp đó chat/resource/job; cancel/retry, metadata upload publication, runtime save và lệnh quản lý library dùng cùng thứ tự. Chỉ serialize transaction metadata ngắn trong một account, không serialize thời gian inference.
+
+Integration đã chèn lỗi ngay sau ghi answer và trước queue ACK: cả card, revision mới và ACK rollback; thử lại cùng lease còn hiệu lực commit được. Kiểm thêm cancel đang chờ owner lock, lease expired/replaced, stale data revision, foreign owner và archived document. Bằng chứng này áp dụng đường answer mới; không chứng nhận toàn bộ crash window của extraction/artifact hoặc guest purge.
+
+Archive: khóa owner/tree → kiểm live root → thu manifest active members → đặt cùng deleted_at → cancel pending upload + queued/running jobs, xóa lease và append cancellation card → commit. Project cascade thực hiện bằng một API, không phải vòng lặp xóa từng file phía frontend. Restore kiểm exact membership/CAS/name/parent và phục hồi cùng transaction. Chỉ tạo lại reading chưa completed; không autoresume AI hay upload đã dừng.
+
+Trình duyệt invalidates query theo owner và phát library-change sang các tab cùng account. Response tải danh sách cũ không đưa lại operation đã restore; đổi account không nhận hàng của owner cũ. Settings và Trash được tải bằng scene chunk riêng. Dữ liệu chuẩn vẫn là API/PostgreSQL, không phải optimistic list hoặc localStorage.
+
+Tài liệu nghiệm thu và runbook: [Plan 26](PLAN/26-trash-restore-and-ui-acceptance.md).
+
+
+## Cutover có dữ liệu và correction concurrency — 08/12/2026
+
+Chuỗi bắt buộc: backup hoàn tất/hash → restore PostgreSQL tách biệt → backfill nguồn legacy trên clone → preflight toàn bộ → upgrade populated clone/crash rollback → smoke API/worker → chặn ghi live/backup mới → backfill/preflight live → forward migration → mở lại. File .partial hoặc chỉ empty upgrade qua không đủ để bỏ source columns. Runbook và tình trạng thực tế: [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md).
+
+Correction transaction khóa owner → chat → working copy, kiểm owner/resource active và expected_revision_id trước INSERT, giữ semantic cha, append revision rồi đổi current_revision_id và tăng data_revision. Archive và worker answer publication cùng owner fence; không có external I/O trong fence. Nếu một edit khác đã commit, transaction stale rollback toàn bộ và trả conflict.
+
+## Extraction publish và ACK cùng transaction — cập nhật 08/12/2026
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant R as Cloudflare R2
+    participant P as PostgreSQL
+    W->>P: Nhận job và token/lease; kiểm owner/version
+    W->>W: Đọc đúng document version
+    W->>R: Conditional PUT artifact theo run, If-None-Match: *
+    W->>R: GET committed object; xác minh SHA-256 và size
+    W->>P: BEGIN; khóa owner, chat, job, document/version
+    W->>P: Kiểm lease theo clock_timestamp, input revision và archive
+    alt Mọi fence còn hợp lệ
+        W->>P: Ghi theo lô regions/bindings/facts + revision đầu
+        W->>P: Đặt representation/document ready + ACK đúng lease
+        W->>P: COMMIT
+    else Crash, hủy, hết lease, khác revision hoặc mất quyền
+        W->>P: ROLLBACK; không công bố kết quả SQL
+        Note over W,R: Artifact chưa có tham chiếu được giữ để xử lý theo retention
+    end
+```
+
+`mark_worker_extraction_started` chỉ chuyển trạng thái dưới lease hợp lệ, không gọi storage/provider trong transaction. `publish_worker_extraction` tải session mới dưới fence và chỉ đồng bộ tài liệu đích. Nhánh lỗi công bố trạng thái lỗi và fail/retry queue cùng connection; không ACK lại ở runner khi đã công bố/ACK nguyên tử.
+
+Artifact trùng key bị từ chối ghi đè. Khi nhận HTTP 412, runtime đọc object hiện có và chỉ tiếp tục nếu hash/size đúng; khác bytes thì dừng. Điều kiện PUT được R2 xử lý nguyên tử theo [Cloudflare R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/).
+
+Các test PostgreSQL thực tái hiện: crash trước ACK, hủy/đổi owner/archive, token sai, expiry trước và tại ACK, input revision đổi, retry lỗi, replay ready và lô 1.001 fact. Không thay chúng bằng mock kiểm thứ tự gọi hàm.
+
+
+## Hiển thị lịch sử và điều hướng câu hỏi (09/12/2026)
+
+1. Reader lấy cache theo account/session/document, cold load có skeleton. GET messages recent trả số lượt giới hạn bằng một projection SQL sau kiểm auth.
+2. Poll visible/online lấy forward + watch; merge theo ID/sequence/revision. Còn backlog thì tiếp tục batch giới hạn, không nhảy cursor tới max toàn chat. Revision đổi thì đọc lại phần đã tải để nhận edit/needs_update cũ.
+3. Xem tin nhắn trước dùng before cursor, giữ anchor thẻ theo ID/offset. Lỗi giữ thẻ và cho thử lại; không nhận old messages là new answer.
+4. Dải mốc dùng câu hỏi của timeline đã tải. Hover chỉ đọc state UI, không gọi AI/DB. Bấm/kéo/keyboard cuộn đến đúng data-turn-id, vẫn giữ liên kết question/reply. Source citation tiếp tục kiểm owner/version ở API nguồn riêng.
+5. Đổi report/account cô lập state ngay trước effects; response cũ không ghi vào scope mới. Mobile đổi Tài liệu/Hỏi đáp không unmount viewer hoặc composer. Kết quả AI không tự đổi nguồn đang xem.
+
+Đây là luồng đọc UI, không tạo evidence revision/answer revision mới chỉ vì cuộn hay đổi tab. Dừng job tiếp tục đi qua API cancel và lease fence hiện hành, không chỉ tắt spinner trên browser.
+
+
+## Mở citation native đúng ngữ cảnh (09/12/2026)
+
+1. Word/Markdown dùng source-region đã tải nếu có; ngoài cửa sổ thì một request detail kiểm owner/chat/version và đọc nguồn R2 đã xác minh hash/schema/binding.
+2. API chỉ gắn ordinal từ mảng artifact khi cùng hash với active reading ready. Không lấy vị trí của sidecar/historical run để đánh dấu active source. Nguồn khác vẫn trả nội dung đã xác minh cùng offset null.
+3. Với ordinal hợp lệ, UI lấy cửa sổ 40 vùng quanh đích; nếu byte budget khiến đích chưa có thì lấy thêm đúng một vùng. Chỉ cuộn vào tài liệu khi ID đích có thật. Không có vị trí thì cuộn tới excerpt có nhãn và giải thích, không suy đoán từ quote ở client.
+4. Đổi citation/document/version hoặc mất quyền hủy/bỏ response cũ. Lỗi lookup giữ tài liệu và có thử lại; mất quyền document ẩn nguồn và xóa cache theo protocol hiện hành.
+5. Excel kiểm sheet/address/version được cung cấp trước khi đổi vùng; đọc range có giới hạn. Vùng gộp chỉ xử lý phần giao cửa sổ, giữ locator gốc trong chi tiết và trỏ rõ tới ô anchor. Retry chỉ đọc; không tạo evidence/answer revision hay job AI.
+
+Lượt này không thêm bảng, migration hoặc thay original/artifact. Cửa sổ Excel vẫn dùng locator citation do backend trả về; chưa thêm một detail-lookup bắt buộc cho mọi thao tác chọn ô đang hiển thị. Nghiệm thu browser đa định dạng còn trong Plan 28.

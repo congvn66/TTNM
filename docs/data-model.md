@@ -9,7 +9,7 @@ Mo hinh phai tra loi duoc bon cau hoi o moi thoi diem:
 3. Neu mot can cu thay doi, cau tra loi nao va pham vi nao can tinh lai?
 4. Co the mo lai lich su ma khong bi ket qua moi ghi de khong?
 
-PostgreSQL la source of truth cho metadata/quan he/lich su. PDF, page image va crop lon nam trong object storage qua `storage_key`.
+PostgreSQL là nguồn sự thật cho metadata, quan hệ và lịch sử. Tệp gốc cùng artifact đọc dung lượng lớn nằm trong object storage, được tham chiếu qua storage key và SHA-256.
 
 ## 2. Nhom bang (29 bang sau migration 0015)
 
@@ -322,16 +322,17 @@ Tai file moi luon tao version moi. Khong thay bytes phia sau mot `storage_key` d
 | `page_number` | 1-based, khong vuot page count |
 | `bbox` | Null hoac 4 decimal chuan hoa, goc tren-trai |
 | `region_type` | paragraph/table/table_cell/chart/chart_element/image/other |
-| `extracted_text` | Text cua region neu co; khong dung thay raw file |
+| `extracted_text` | Đã loại bỏ bằng migration `0019_remove_source_text_payload`; toàn văn nguồn nằm trong artifact trên R2 |
 | `meta` | Schema theo region type: row/column index, chart type, parent region... |
 
 Can co `bbox_schema_version` trong `meta` neu sau nay doi quy uoc toa do.
 
 #### `extracted_evidences`
 
-- Mot fact/statement chuan hoa tu mot region chinh.
-- `raw_value` va `raw_text` loai tru nhau theo `value_kind`.
-- `data_status=missing|error` thi ca hai raw value null; diagnostic nam trong `semantic/meta`, khong dat gia tri gia.
+- Một fact/statement có cấu trúc từ một region nguồn.
+- `raw_value` giữ giá trị số gốc để tính toán. Văn bản nguồn được resolve từ artifact qua `source_region_id` và representation; không có cột `raw_text` trong PostgreSQL sau migration `0020`.
+- `evidence_revisions.text_value` chỉ chứa giá trị văn bản do người dùng tạo/sửa; revision `initialize` không sao chép nội dung nguồn.
+- `data_status=missing|error` thì cả giá trị raw đều null; chẩn đoán nằm trong `semantic/meta`, không đặt giá trị giả.
 - `extraction_method` phan biet direct label, axis estimation, table, text, OCR va none.
 - `confidence` chi la metadata cua extractor, khong tu dong bien thanh verified.
 - FK ghep bat buoc evidence va source region cung extraction run.
@@ -799,3 +800,92 @@ Worker đọc object final, tự tính SHA-256 và parse giới hạn trang. Ch�
 - AR1 van mo lai dung ER1=38; raw value van 38; chat khac van dung revision cua chinh no.
 
 Day la acceptance scenario bat buoc cho DB integration va E2E test.
+
+## 25. Bổ sung cho tài liệu đa định dạng (migration 0018–0021)
+
+Phần này mở rộng baseline, không sửa `initial-schema.sql` và không thay lịch sử PDF. Migration `0018_multi_format_representations` bổ sung representation/binding/rendition; `0019` bỏ toàn văn source region; `0020` bỏ text evidence nguồn, text snapshot khởi tạo và nội dung ô XLSX trong metadata; `0021` bỏ các cột chart cache dẫn xuất và snapshot chart trùng nếu đã có bản cache giống hệt. Phải apply các revision còn thiếu lên từng database trước khi deploy code tương ứng. File migration trong repo không chứng minh schema Supabase đã được cập nhật.
+
+### 25.1 `document_versions` và `document_representations`
+
+- `document_versions.source_format` nhận `pdf`, `markdown`, `docx`, `xlsx`; `content_type` phải khớp allowlist. `page_count` chỉ bắt buộc với PDF đã/đang kết thúc extraction theo constraint mới.
+- `active_representation_id` trỏ tới representation cùng document version qua composite FK; khi purge phải gỡ pointer trước khi xóa representation.
+- `document_representations` đóng băng parser/kết quả đọc theo version: `representation_kind`, `parser_name`, `parser_version`, `options_sha256`, `input_sha256`, `generation`, `status`, `manifest`, key/hash artifact, lỗi và timestamps.
+- `ready` yêu cầu artifact key, SHA-256 và `completed_at`. Backfill legacy không có artifact xác minh được được đánh dấu `retired`; không giả rằng có thể mở bản parse lịch sử.
+- Loại hiện tại: `legacy_pdf`, `docling_json`, `indexed_native`. `indexed_native` không được gắn nhãn DoclingDocument.
+
+### 25.2 `source_region_bindings`
+
+Sidecar liên kết `source_regions` cũ với representation cụ thể: `source_region_id`, `extraction_run_id`, `document_version_id`, `representation_id`, `item_ref`, `selector`, `origins`, `schema_version`. Composite FK bảo đảm vùng nguồn, run, version và representation cùng tài liệu. Unique `(representation_id,item_ref)` chặn hai định danh cho cùng item trong một representation.
+
+Binding có trigger append-only dùng chung quy tắc revisions: không update/delete trong tác vụ thường; guest purge được xóa bằng `SET LOCAL app.guest_purge='on'`. Thay parser tạo representation/region mới, không sửa locator lịch sử. `source_regions.page_number` nullable cho nguồn không phải PDF; PDF vẫn có page/bbox thật.
+
+### 25.3 `document_renditions`
+
+Registry cho artifact dựng để xem: `representation_id`, loại rendition, generator/version, options hash, trạng thái, storage key/hash, lỗi và timestamps. Một rendition `ready` phải có key/hash và `completed_at`. Bảng hiện được thiết kế để quản lý lifecycle; viewer chưa tạo HTML snapshot/thumbnail/rendition cho mọi loại.
+
+### 25.4 Nguồn đọc theo câu hỏi và lifecycle
+
+- Migration nới `extraction_runs.scope` thêm `on_demand_source`; trigger phải là object JSON. XLSX chỉ lưu manifest ban đầu; các ô được dùng để trả lời mới được thêm vào `source_regions`/`source_region_bindings` trong run bất biến. Parser không tính lại công thức Excel.
+- Guest-expiry cleanup lưu key original, readings, representations và renditions trước khi xóa row; sau đó xóa binding/rendition, gỡ active pointer, xóa representation, rồi source regions/runs/versions. Đây chưa phải hard-delete chung cho tài khoản thường; worker `purge_resource` chưa có handler.
+- Migration thêm 3 bảng so với schema đầy đủ qua 0015. `domain/schema.py` theo dõi 26 bảng lõi (23 bảng baseline cộng 3 bảng mới); bảng vận hành upload/worker trong migrations riêng không thuộc inventory lõi này.
+
+### 25.5 Ranh giới nội dung sau migration 0019–0021
+
+- R2 là nơi lưu PDF/DOCX/Markdown/XLSX gốc và artifact đọc hoàn chỉnh. Artifact chứa các trang/paragraphs, source regions, manifest và nội dung trích xuất cần thiết để dựng reader hoặc truy hồi lại nguồn.
+- PostgreSQL lưu metadata/version/hash, locator, trạng thái xử lý, giá trị số có cấu trúc và lịch sử chỉnh sửa. Cột `source_regions.extracted_text` và `extracted_evidences.raw_text` bị drop.
+- Giá trị ô XLSX/công thức không được chép vào JSON metadata PostgreSQL; citation đọc lại ô từ workbook R2 theo sheet/cell locator. `evidence_revisions.text_value` chỉ lưu text override do người dùng sửa, không lưu bản khởi tạo trùng nguồn. Citation trong answer assessment chỉ giữ locator và ID, bỏ quote/text/cell payload.
+- Answer/message history vẫn lưu câu hỏi và câu trả lời đã gửi. Citation payload được loại bỏ đệ quy khỏi answer result, assessment và response idempotency; client dùng ID/locator để đọc nguồn theo yêu cầu. Migrations 0019–0020 xóa payload nguồn duplicate khỏi các cột/JSON đã nêu trên database; migration 0021 gộp các chart cache copy trùng. Alembic không xóa bản sao trong backup/PITR của nhà cung cấp.
+- Runtime cache dưới `runtime/uploads` và `runtime/extracted` là bản tải xuống/tái tạo khi dùng R2; không được coi là nơi lưu bền hoặc nguồn sự thật.
+
+
+## Sửa ràng buộc scope tại migration 0022
+
+`0022_native_source_scope` loại bỏ CHECK cũ do SQL baseline tạo tên tự động trên `extraction_runs.scope`, rồi giữ hai CHECK có tên cho `base_document`, `on_demand_chart`, `on_demand_source`. Migration 0018 trước đó thêm CHECK mới nhưng chưa bỏ được CHECK inline cũ, làm câu hỏi XLSX thất bại khi lưu căn cứ dù đọc ô và gọi AI đã thành công. Trigger cho lượt đọc theo yêu cầu vẫn phải là object; ràng buộc trạng thái/thời gian hoàn tất vẫn giữ nguyên. Downgrade giữ hợp đồng scope đã được 0018 thiết kế; không phục hồi ràng buộc lỗi.
+
+
+## 26. Thùng rác — migration 0023
+
+`archive_operations` lưu metadata phục hồi, không chép nội dung nguồn. Các trường:
+
+| Trường | Kiểu/ràng buộc | Ý nghĩa |
+|---|---|---|
+| `id`, `owner_id` | UUID PK; FK users ON DELETE CASCADE | ID thao tác và người có quyền xem/khôi phục; cascade phục vụ guest cleanup |
+| `resource_kind`, `resource_id` | project/session/document/folder; UUID | Mục gốc người dùng xóa |
+| `display_name` | TEXT NOT NULL | Tên tại thời điểm xóa |
+| `archived_at`, `restored_at` | TIMESTAMPTZ; restored >= archived | Mốc CAS để phục hồi đúng lần xóa |
+| `members` | JSONB object | UUID chính xác theo bảng projects/chats/folders/documents; chỉ gồm mục live đã xóa trong transaction |
+| `context` | JSONB object | project/chat/parent folder cần còn hoạt động; không chứa key R2 hoặc nội dung |
+
+Unique index cho `(owner_id,resource_kind,resource_id)` khi chưa restored; index phân trang `(owner_id,archived_at DESC,id DESC)`. Bảng bật RLS và revoke PUBLIC/anon/authenticated; chỉ backend dùng DB role phù hợp, mọi truy vấn vẫn lọc owner.
+
+Khôi phục khóa operation rồi yêu cầu mọi member có cùng owner và `deleted_at=archived_at`. Sai một mục thì rollback toàn bộ. Replay operation đã khôi phục không ảnh hưởng lần xóa mới. Folder restore tăng `version`, không tự chuyển lại các tài liệu đã được đưa ra gốc khi xóa thư mục. Completed source runs, original key/hash, evidence revisions và answer revisions không bị sửa.
+
+Dữ liệu tombstone cũ được backfill thành từng operation riêng; không đoán các mục nào từng bị xóa cùng nhau. Downgrade 0023 chỉ được phép khi bảng chưa có lịch sử; có lịch sử thì từ chối thay vì drop dữ liệu.
+
+Khi guest đăng nhập vào tài khoản có sẵn, `archive_operations.owner_id` cũng được chuyển cùng tài liệu. Nếu hai dự án mặc định được gộp, context project của operation được đổi sang dự án mặc định đích. Chat còn chứa tài liệu trong thùng rác được giữ để phục hồi đúng lịch sử. Member UUID không đổi. Owner FK cascade chỉ phục vụ cleanup thật, không thay thế protocol purge cho tài khoản thường.
+
+Tại snapshot [Plan 26](PLAN/26-trash-restore-and-ui-acceptance.md), 0023 chỉ mới được áp dụng lên QA. Cập nhật live mới nhất tại mục 8 của [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md): Supabase đã commit 0023 sau rehearsal/backfill/đối chiếu nguồn.
+
+
+## 29. Điều kiện cutover và correction — 08/12/2026
+
+Xem [Plan 27](PLAN/27-verified-cutover-and-source-backfill.md). Release yêu cầu schema 0023; kết nối được DB 0018 không chứng minh dữ liệu tương thích. Representation legacy retired chưa có key/hash phải được backfill có kiểm chứng trước khi bỏ source payload. On-demand chart lịch sử thiếu binding cần thêm sidecar, không sửa source/revision cũ.
+
+Migration 0020 cho phép đúng việc compact payload bằng guard hẹp trong cùng DDL transaction, phục hồi nguyên định nghĩa guard trước commit; test crash đã xác minh rollback. Không có bypass runtime hoặc tắt trigger. Correction repository tự kiểm owner/chat/document dưới owner fence, giữ semantic (đơn vị/kỳ) của revision cha, CAS theo expected revision và không nhận edit sau archive.
+
+## 30. Publication bất biến và transaction của extraction — cập nhật 08/12/2026
+
+`extraction_publication.py` bổ sung transaction công bố riêng cho kết quả đọc nền, dùng cùng kết nối với queue ACK. Trước khi ghi, khóa theo thứ tự owner → chat/project → job → document/version; kiểm owner, tombstone, loại job, token, `lease_expires_at > clock_timestamp()` và `input_data_revision`. Kết quả phải khớp đúng version/representation/hash và run nền còn hiện hành. Không dùng snapshot session trong RAM để ghi lại toàn bộ tài khoản.
+
+- Upload/verify artifact R2 hoàn tất ngoài transaction SQL. Công bố metadata, regions/bindings, typed facts, initial chat revisions, trạng thái ready và ACK nằm trong cùng transaction PostgreSQL. Crash hoặc ACK mất lease rollback các thay đổi SQL của lần công bố.
+- Object đã upload nhưng chưa được SQL tham chiếu có thể còn lại khi job bị hủy/mất lease; đây là orphan cần manifest/retention riêng. Không mô tả S3 PUT và SQL commit là một transaction phân tán.
+- Replay của run đã ready dùng lại đúng representation đã công bố, không parse lại rồi ghi lên alias theo version. Bản kết quả thiếu binding/hash không được giả ready để vượt gate.
+- `initialize_chat_evidence` tạo các working copy/revision đầu bằng truy vấn theo tập, chỉ khởi tạo pointer đang NULL; không thay pointer của evidence đã sửa. Nguồn gốc và lịch sử sửa vẫn append-only.
+- Source regions/bindings và numeric facts được ghi theo lô tối đa 1.000 phần tử. Số đi qua JSONB bằng chuỗi thập phân rồi cast `NUMERIC`; SQL NULL cho text gốc, không dùng chuỗi rỗng để thay dữ liệu thiếu. Test bao phủ 0, số dài, 1.001 phần tử và rollback trước ACK.
+- Heartbeat, succeed, fail và supersede đều từ chối lease đã hết hạn ngay cả khi chưa có worker khác reclaim. Không dùng `now()` cố định từ đầu transaction để gia hạn một lease đã hết hạn theo đồng hồ thực.
+
+Đo với 100 fact tự sinh trên PostgreSQL local: từ 925 xuống 33 lần gọi SQL của store, 1.161,26 ms xuống 176,05 ms trong hai mẫu đo. Đây không phải latency Supabase, p95 hoặc thời gian xử lý toàn tài liệu.
+
+### Danh tính nguồn khi đọc lại artifact legacy — 09/12/2026
+
+Canonical run là `extraction_runs.id` trong PostgreSQL. Một số parser cũ tự tạo thêm `evidence_batch.extraction_run_id` trong artifact; hai UUID này có thể khác nhau. Liên kết có thẩm quyền đi qua `document_representations.extraction_run_id` + artifact key/SHA-256 và binding source; không lấy UUID parser để tìm ngược row DB. Tương thích resolver giữ UUID lịch sử, đối chiếu locator và từ chối khác nguồn/version/hash. Thống nhất run context trước khi gọi tất cả parser cho các generation mới vẫn cần làm trong thiết kế retry/re-extraction; không rewrite dữ liệu completed để đạt vẻ thống nhất.
