@@ -210,7 +210,7 @@ it("shows and recovers an evidence error in the real reader inspector", async ()
   localStorage.setItem("sourcelens-report-v2", "doc"); renderApp();
   fireEvent.click(await screen.findByRole("button", { name: "Số liệu" }));
   const inspector = screen.getByRole("region", { name: "Số liệu" });
-  expect(within(inspector).getByRole("alert").textContent).toContain("Chưa tải được số liệu");
+  expect((await within(inspector).findByRole("alert")).textContent).toContain("Chưa tải được số liệu");
   fail = false; fireEvent.click(within(inspector).getByRole("button", { name: "Thử tải số liệu" }));
   await waitFor(() => expect(within(inspector).getAllByRole("button", { name: "Sửa" })).toHaveLength(3));
   expect(within(inspector).queryByRole("alert")).toBeNull();

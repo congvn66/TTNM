@@ -27,7 +27,7 @@ export function readerMemory(owner, report) {
   };
   return { scope, read, patch(value) {
     if (!valid()) return false;
-    const patch = Object.fromEntries(Object.entries(value).filter(([key]) => ["draft", "chat", "pdf", "nativeText", "workbook"].includes(key)));
+    const patch = Object.fromEntries(Object.entries(value).filter(([key]) => ["draft", "chat", "pdf", "nativeText", "wordOriginal", "workbook"].includes(key)));
     const previous = read();
     entries.delete(scope);
     entries.set(scope, { documentId: report.id, at: Date.now(), value: structuredClone({ ...previous, ...patch }) });

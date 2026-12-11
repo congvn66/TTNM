@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
-import { SourceViewer } from "./SourceViewer.jsx";
+// Indexed compatibility reader; original DOCX behavior has its own regression suite.
+import { IndexedSourceViewer as SourceViewer } from "./SourceViewer.jsx";
 import { clearQueryCache } from "../../shared/api/queryCache.js";
 import { readerMemory, clearReaderMemory } from "./readerMemory.js";
 const report = (format) => ({ id: format, sessionId: "chat", version_id: "v1", source_format: format, file_name: `report.${format}`, extraction_status: "ready" });
@@ -28,7 +29,10 @@ it.each(["markdown", "docx"])("reopens %s at an anchor beyond the initial source
   requestMock.mockImplementation(async (path) => page(Number(new URL(path, "http://local").searchParams.get("offset"))));
   const mounted = render(<SourceViewer {...props} report={doc} memory={memory} />);
   await screen.findByText("Paragraph 70");
-  await waitFor(() => expect(document.querySelector(".rd-native-scroll").scrollTop).toBe(2820));
+  // Source text can paint before the lazy Markdown formatter settles. Wait
+  // for its ready state before checking the restored final layout.
+  await waitFor(() => expect(document.querySelector(".rd-native-scroll").getAttribute("aria-busy")).toBe("false"), { timeout: 5000 });
+  expect(document.querySelector(".rd-native-scroll").scrollTop).toBe(2820);
   expect(requestMock.mock.calls.map(([path]) => new URL(path, "http://local").searchParams.get("offset"))).toEqual(["0", "57"]);
   expect(screen.getByText(/Đã lược qua 17 đoạn nguồn/)).toBeTruthy();
   mounted.unmount(); expect(memory.read().nativeText).toMatchObject({ anchorId: "p70", sourceOffset: 70, offset: -20 });
