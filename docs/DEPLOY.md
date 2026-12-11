@@ -57,7 +57,7 @@ cp .env.home.example .env && chmod 600 .env
 openssl rand -hex 24             # dán vào POSTGRES_PASSWORD
 openssl rand -hex 32             # dán vào AUTH_IP_HASH_SALT
 nano .env                        # điền WEB_ORIGINS (địa chỉ ở trên) và GEMINI_API_KEY
-scripts/deploy.sh                # bản đã tích hợp trên main; hoặc truyền ref đã được kiểm thử
+scripts/deploy.sh origin/deploy/live   # khi các PR đã merge: scripts/deploy.sh
 ```
 
 - **Lần build đầu mất khoảng 15–25 phút,** vì phải tải torch, Docling và mô hình.
