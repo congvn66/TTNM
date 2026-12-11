@@ -1,0 +1,264 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "source_format": {
+      "enum": [
+        "pdf",
+        "docx",
+        "markdown",
+        "xlsx"
+      ]
+    },
+    "document_version_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 240
+    },
+    "tables": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "table_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "source_key": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "maxLength": 240
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              ]
+            },
+            "maxItems": 4
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                },
+                "source_kind": {
+                  "enum": [
+                    "source_region",
+                    "evidence"
+                  ]
+                },
+                "row": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                },
+                "column": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                },
+                "row_span": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                },
+                "column_span": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                },
+                "role": {
+                  "enum": [
+                    "column_header",
+                    "value",
+                    "unknown"
+                  ]
+                },
+                "merge_anchor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 30
+                },
+                "header_labels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "maxItems": 2
+                }
+              },
+              "required": [
+                "source_id",
+                "source_kind",
+                "row",
+                "column",
+                "row_span",
+                "column_span",
+                "role",
+                "merge_anchor",
+                "header_labels"
+              ]
+            },
+            "maxItems": 512
+          },
+          "header_edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "parent_source_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                },
+                "child_source_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                }
+              },
+              "required": [
+                "parent_source_id",
+                "child_source_id"
+              ]
+            },
+            "maxItems": 512
+          },
+          "bounds": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "row_start": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              },
+              "row_end": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              },
+              "column_start": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              },
+              "column_end": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              }
+            },
+            "required": [
+              "row_start",
+              "row_end",
+              "column_start",
+              "column_end"
+            ]
+          },
+          "coverage": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "scope": {
+                "enum": [
+                  "numeric_only",
+                  "cell_window",
+                  "whole_table"
+                ]
+              },
+              "provided_cells": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "available_cells": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "complete": {
+                "type": "boolean"
+              },
+              "header_status": {
+                "enum": [
+                  "explicit",
+                  "derived_labels",
+                  "unconfirmed"
+                ]
+              }
+            },
+            "required": [
+              "scope",
+              "provided_cells",
+              "available_cells",
+              "complete",
+              "header_status"
+            ]
+          }
+        },
+        "required": [
+          "table_id",
+          "source_key",
+          "cells",
+          "header_edges",
+          "bounds",
+          "coverage"
+        ]
+      },
+      "maxItems": 32
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provided_cells": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 512
+        },
+        "omitted_structure_cells": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "structure_truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "provided_cells",
+        "omitted_structure_cells",
+        "structure_truncated"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_format",
+    "document_version_id",
+    "tables",
+    "coverage"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sourcelens.local/contracts/table-context-v1.schema.json",
+  "title": "Bounded table geometry referencing immutable source records"
+}

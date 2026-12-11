@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from report_qa.api.ai_provider import MAX_ANSWER_CHARS, ProviderError, planner_client
 from report_qa.application.ai_observability import observed_completion
+from report_qa.application.conversation_context import history_for_document
+from report_qa.application.table_context import build_table_context
 from report_qa.api.number_input import document_number_locale
 from report_qa.api.session_storage import (
     catalog_lock,
@@ -31,7 +33,8 @@ from report_qa.application.document_assistant import (
 )
 from report_qa.application.python_calculator import run_calculation
 from report_qa.application.extraction_contract import validate_extraction_batch
-from report_qa.application.text_evidence import quote_bbox
+from report_qa.application.text_evidence import quote_bbox, quote_boxes
+from report_qa.application.pdf_source_text import broken_text_score, repair_pdf_pages
 from report_qa.application.text_safety import storable
 
 MAX_CONTEXT_CHARS = 300_000
@@ -96,7 +99,8 @@ def fit_context(context: dict, question: str, budget: int = MAX_CONTEXT_CHARS) -
     """
     # Each part is measured once: a 250-page document has tens of thousands of rows.
     data = data_rows(context["evidences"])
-    document_size = _size({"pages": context["pages"], "data": data, "chart_regions": context["chart_regions"], "history": []})
+    tables = build_table_context(context["evidences"], source_format="pdf", document_version_id=context.get("document_version_id"))
+    document_size = _size({"pages": context["pages"], "data": data, "chart_regions": context["chart_regions"], **({"table_context": tables} if tables["tables"] else {}), "history": []})
     history = list(context["history"])
     while history and document_size + _size(history) > budget:
         history.pop(0)
@@ -107,14 +111,20 @@ def fit_context(context: dict, question: str, budget: int = MAX_CONTEXT_CHARS) -
     recent = context["history"][-2:]
     room = budget - _size({"pages": [], "data": [], "chart_regions": [], "history": recent,
                            "omitted_pages": [p["page"] for p in context["pages"]]})
-    rows_by_page, charts_by_page = defaultdict(list), defaultdict(list)
+    rows_by_page, charts_by_page, evidence_by_page = defaultdict(list), defaultdict(list), defaultdict(list)
+    for evidence in context["evidences"]:
+        evidence_by_page[evidence["page_number"]].append(evidence)
+    structure_cost = {}
+    for page, rows in evidence_by_page.items():
+        table_context = build_table_context(rows, source_format="pdf", document_version_id=context.get("document_version_id"))
+        structure_cost[page] = _size({"table_context": table_context}) if table_context["tables"] else 0
     for row in data:
         rows_by_page[row["page"]].append(row)
     for region in context["chart_regions"]:
         charts_by_page[region.get("page_number")].append(region)
     kept = set()
     for page in sorted(context["pages"], key=lambda p: (p["page"] not in named, -scores[p["page"]], p["page"])):
-        cost = _size(page) + _size(rows_by_page[page["page"]]) + _size(charts_by_page[page["page"]]) + 3  # separators between items
+        cost = _size(page) + _size(rows_by_page[page["page"]]) + _size(charts_by_page[page["page"]]) + structure_cost.get(page["page"], 0) + 3  # separators between items
         if cost <= room:
             room -= cost
             kept.add(page["page"])
@@ -160,10 +170,11 @@ def _citation(evidence):
 
 def _quote_citation(pdf_path, source):
     try:
-        bbox = quote_bbox(pdf_path, source["page"], source["quote"])
+        boxes = quote_boxes(pdf_path, source["page"], source["quote"])
+        bbox = [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)] if boxes else None
     except (ImportError, OSError, RuntimeError, ValueError):
-        bbox = None  # the viewer still highlights by matching the quote text
-    return {"kind": "text", "page": source["page"], "bbox": bbox, "quote": source["quote"], "match": source["match"]}
+        boxes, bbox = [], None  # the viewer still highlights by matching the quote text
+    return {"kind": "text", "page": source["page"], "boxes": boxes, "bbox": bbox, "quote": source["quote"], "match": source["match"]}
 
 
 def quoted_rows(sources, evidences, locale=None):
@@ -278,21 +289,7 @@ NO_DATA_WARNING = "Báo cáo để trống (—) ở một số ô được dùn
 
 
 def _history(session, document_id):
-    """Recent finished turns; a queued question and its placeholder are not history."""
-    turns = []
-    for message in session["messages"]:
-        if message.get("status") == "processing" or message.get("mode") == "answer_question_job":
-            if turns and turns[-1]["role"] == "user":
-                turns.pop()
-            continue
-        if message.get("document_id") == document_id:
-            # No stored turn may crowd the document out of the context; an
-            # answer within the answer cap is kept whole.
-            text = message.get("body", "")
-            if len(text) > MAX_ANSWER_CHARS:
-                text = text[:MAX_ANSWER_CHARS] + "…"
-            turns.append({"role": message["role"], "text": text})
-    return turns[-8:]
+    return history_for_document(session, document_id, max_chars=MAX_ANSWER_CHARS)
 
 
 def answer_document(
@@ -331,6 +328,7 @@ def answer_document(
     }
     # Full text, current numeric values and readable chart regions.
     context = {
+        "document_version_id": str(document.get("version_id") or document["id"]),
         "pages": current["pages"],
         "evidences": current["evidence_batch"]["evidences"],
         "chart_regions": [
@@ -341,6 +339,14 @@ def answer_document(
         # Answer numbers are read in the document's number format (not sent to the model).
         "number_locale": document_number_locale(current),
     }
+    pdf_path = None
+    # Decoder quality and answer quality are separate gates. Opt in until
+    # multi-column label/value associations pass live evaluation.
+    if os.getenv("REPORT_QA_PDF_UNICODE_FALLBACK", "0") == "1" and any(broken_text_score(str(page.get("text") or "")) for page in context["pages"]):
+        pdf_path = resolve_pdf(document["storage_name"])
+        context["pages"], text_event = repair_pdf_pages(pdf_path, context["pages"])
+        trace.append(text_event)
+        event_sink(text_event)
     context = fit_context(context, question)
     trace.append({
         "stage": "ai_context",
@@ -414,7 +420,7 @@ def answer_document(
                            drop_untraced_on_last_step=drop_untraced_on_last_step, event_sink=event_sink)
     by_key = {e["evidence_key"]: e for e in context["evidences"]}
     used = [by_key[k] for k in result["evidence_keys"]]
-    pdf_path = resolve_pdf(document["storage_name"])
+    pdf_path = pdf_path or resolve_pdf(document["storage_name"])
     citations = [_quote_citation(pdf_path, source) for source in result["sources"]]
     citations += [_citation(e) for e in used]
     citations += [

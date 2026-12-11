@@ -163,3 +163,55 @@ def test_flow_returns_located_text_and_data_evidence(tmp_path, monkeypatch):
     assert text["kind"] == "text" and text["quote"] == quote and text["bbox"] is not None
     assert data["kind"] == "data" and data["label"] == "Q1 · Doanh thu" and data["value"] == "1250.50"
     assert message["citations"] == message["structured_answer"]["evidence"]
+
+
+
+def test_quote_boxes_preserve_line_fragments_and_rotation_without_unrelated_tail(tmp_path):
+    import pymupdf
+    from report_qa.application.text_evidence import quote_boxes
+    path = tmp_path / "fragments.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=600)
+        page.insert_text((40, 100), "Revenue increased")
+        page.insert_text((40, 115), "by 25 percent.")
+        page.insert_text((250, 450), "unrelated ending")
+        page.set_rotation(90)
+        pdf.save(path)
+    boxes = quote_boxes(path, 1, "Revenue increased by 25 percent.")
+    assert len(boxes) == 2
+    assert all(0 <= b[0] < b[2] <= 1 and 0 <= b[1] < b[3] <= 1 for b in boxes)
+    assert all(b[0] > .75 and b[3] < .4 for b in boxes)
+    assert quote_boxes(path, 1, "Revenue increased by 25 percent. invented words unrelated ending") == []
+
+
+def test_unicode_fallback_repairs_only_ephemeral_context_and_uses_stat_cache(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from report_qa.application import pdf_source_text as decoder
+    path = tmp_path / "source.pdf"
+    path.write_bytes(b"original")
+    pages = [{"page": 1, "text": "Doanh thu t\x03 ng"}, {"page": 2, "text": "Số liệu gốc 0"}]
+    before = deepcopy(pages)
+    read = Mock(return_value="Doanh thu tăng")
+    monkeypatch.setattr(decoder, "_read_page", read)
+    fixed, trace = decoder.repair_pdf_pages(path, pages)
+    assert fixed[0]["text"] == "Doanh thu tăng" and pages == before
+    assert fixed[1] is pages[1] and trace["repaired_pages"] == [1]
+    read.assert_called_once()
+    read.return_value = "Lỗi\x03 khác"
+    assert decoder.repair_pdf_pages(path, pages)[0] == pages
+
+
+def test_pdfium_fallback_locates_first_match_in_pdf_coordinates(tmp_path):
+    import pymupdf
+    from report_qa.application.pdf_source_text import pdfium_quote_rects, _read_page
+    path = tmp_path / "decoder.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=600)
+        page.insert_text((40, 100), "Revenue 507%")
+        page.insert_text((40, 400), "Revenue 507%")
+        pdf.save(path)
+    rects = pdfium_quote_rects(path, 1, "507%")
+    assert len(rects) == 1 and rects[0][1] > 490
+    stat = path.stat()
+    assert _read_page(str(path), stat.st_mtime_ns, stat.st_size, 1).count("507%") == 2
+    assert pdfium_quote_rects(path, 1, "not in source") == []

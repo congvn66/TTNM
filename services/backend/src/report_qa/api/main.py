@@ -40,6 +40,7 @@ from report_qa.application.deplot_reading import DeplotChartReader
 from report_qa.application.file_formats import FileFormatError, MAX_DOCUMENT_BYTES, MAX_PDF_PAGES, inspect_document, verify_declared_format
 from report_qa.application.native_document import build_native_representation, read_xlsx_range
 from report_qa.application.native_answer import answer_native_document
+from report_qa.application.conversation_context import history_for_document
 from report_qa.application.source_contract import validate_document_representation, validate_source_region
 from report_qa.application.p0_pipeline import calculation_answer, execute_calculation, resolve_evidence
 from report_qa.application.question_planner import build_catalog, plan_question
@@ -2628,6 +2629,7 @@ def _ask_session_document(session_id: str, payload: SessionQuestionRequest, requ
                     source_path=cache_document(document["storage_name"]) if source_format == "xlsx" else None,
                     document_version_id=str(document.get("version_id") or document["id"]),
                     trace_id=trace_id,
+                    history=history_for_document(session, document["id"]),
                 )
             except ProviderError as exc:
                 raise ai_failure(exc.code, str(exc), trace_id, exc.http_status) from exc
