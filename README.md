@@ -8,8 +8,8 @@ SourceLens là ứng dụng web hỗ trợ làm việc với báo cáo PDF, Word
 
 ## Chức năng
 
-- **Không gian làm việc:** dự án, thư mục, quản lý tài liệu, tìm kiếm, đổi tên, lưu trữ và khôi phục từ thùng rác.
-- **Trình đọc tài liệu:** xem PDF với phóng to, di chuyển trang và vùng đánh dấu; đọc Word/Markdown; xem sheet, ô và vùng dữ liệu Excel.
+- **Không gian làm việc:** dự án với danh sách file phẳng, sắp xếp file trong dự án, quản lý tài liệu, tìm kiếm, đổi tên, lưu trữ và khôi phục từ thùng rác.
+- **Trình đọc tài liệu:** xem PDF với phóng to, di chuyển trang và vùng đánh dấu; xem Word từ `.docx` gốc với bố cục giấy liên tục và zoom; đọc Markdown dạng artifact; xem Excel với kiểu ô, định dạng số, ô gộp và kích thước hàng/cột của workbook.
 - **Hỏi đáp có nguồn:** câu trả lời có cấu trúc, trích dẫn mở tới vị trí tương ứng; theo dõi câu hỏi đang xử lý, dừng, thử lại và sửa câu hỏi.
 - **Kiểm tra số liệu:** mở căn cứ, xem dữ liệu đầu vào và phép tính; sửa số liệu PDF trong phạm vi hội thoại, giữ giá trị gốc và lịch sử phiên bản.
 - **Tài khoản và cá nhân hóa:** đăng ký, đăng nhập, quản lý phiên đăng nhập, hồ sơ và giao diện sáng/tối.
@@ -20,9 +20,9 @@ SourceLens là ứng dụng web hỗ trợ làm việc với báo cáo PDF, Word
 | Định dạng | Cách đọc và hiển thị | Định vị nguồn |
 |---|---|---|
 | PDF | Văn bản, bảng; OCR khi có dependency tương ứng; đọc biểu đồ theo cấu hình | Trang và bounding box — khung tọa độ chuẩn hóa trên trang |
-| DOCX | Nội dung, đoạn văn và bảng trong trình đọc web | Khối nội dung, đoạn văn hoặc ô bảng |
+| DOCX | Bản xem original có style, bảng, đầu/chân trang và ngắt trang được renderer hỗ trợ | Khối nội dung, đoạn văn hoặc ô bảng |
 | Markdown | Nội dung có heading, danh sách, bảng và khối mã | Đoạn nguồn, dòng và đường dẫn heading |
-| XLSX | Workbook, sheet, ô và vùng bảng; hỗ trợ hiển thị vùng ô gộp | Sheet, địa chỉ ô và range |
+| XLSX | Sheet/range có style, number format, ô gộp, kích thước và hàng/cột ẩn | Sheet, địa chỉ ô và range |
 
 Khả năng xem và dẫn nguồn đã có cho bốn định dạng. Tính toán, chỉnh sửa và cập nhật câu trả lời phụ thuộc trên Word/Markdown/Excel còn cần hoàn thiện; xem [giới hạn hiện tại](#giới-hạn-hiện-tại).
 
@@ -236,6 +236,8 @@ Script PostgreSQL tách biệt tạo container riêng, dùng cổng localhost ng
 | Backend đầy đủ trên PostgreSQL 16 tách biệt | **905 test qua, 6 bỏ qua** |
 | Reference flow | **13 test qua**, kiểm tra **147 liên kết** |
 
+Lượt cập nhật reader ngày 11/12: 59 file / **440 test frontend qua**, build qua; unit/contract backend 756 qua/4 bỏ qua; reference flow 13 qua/150 liên kết. Có test Word bằng renderer thật và HTTP trên dữ liệu mẫu; [Plan 29](docs/PLAN/29-flat-projects-and-native-readers.md) ghi rõ phạm vi và các gate browser còn mở.
+
 Đây là snapshot kiểm thử của nhánh, không phải cam kết mọi môi trường đều đã được nghiệm thu. Sáu test bỏ qua và các tiêu chí browser còn mở được ghi rõ tại [Plan 28, mục 15](docs/PLAN/28-latency-conversation-and-interaction.md#15-kiểm-tra-trước-đóng-gói-pr-ngày-09122026). Các bằng chứng Supabase/R2 live được ghi riêng trong [Plan 27](docs/PLAN/27-verified-cutover-and-source-backfill.md).
 
 ## Triển khai
@@ -260,7 +262,7 @@ Log API/worker có trace ID và timing để nối request với job/provider; x
 ## Giới hạn hiện tại
 
 - Revision graph và calculator cho dữ liệu native Word/Markdown/Excel chưa hoàn chỉnh như luồng số liệu PDF.
-- Trình đọc Word không bảo đảm bố cục giống từng điểm ảnh của Microsoft Word. Bảng/định dạng phức tạp và OCR cần kiểm thử trên tài liệu thực tế.
+- Trình đọc Word dùng tệp gốc và giữ formatting được docx-preview hỗ trợ; chưa bảo đảm giống từng điểm ảnh của Microsoft Word. Font/layout phức tạp, SmartArt và tự phân trang cần kiểm thử thêm. Excel chưa dựng đầy đủ conditional formatting, gradient, ảnh và biểu đồ nhúng. [Chi tiết và bằng chứng](docs/PLAN/29-flat-projects-and-native-readers.md).
 - Excel đọc dữ liệu/cached formula có sẵn; không chạy macro hoặc thay thế bộ máy tính lại công thức của Excel. Không hỗ trợ `.doc`/`.xls` cũ.
 - Chất lượng đọc biểu đồ phụ thuộc adapter, model và hình ảnh nguồn; chi phí, latency và lỗi provider cần theo dõi riêng.
 - Context hội thoại và độ mới của tóm tắt sau chỉnh sửa/re-extraction còn việc cần hoàn thiện.

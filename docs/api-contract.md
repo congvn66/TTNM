@@ -523,3 +523,16 @@ Artifact PDF legacy có run UUID của parser khác canonical run DB. Locator nu
 Response gồm messages (sequence tăng dần), has_more, next_before_sequence, latest_sequence, direction (recent/older/newer), conversation_revision. latest_sequence là sequence lượt đã chọn, không bị watch kéo lên; client phải duyệt tiếp khi has_more=true để tránh bỏ sót burst. next_before_sequence chỉ phục vụ recent/older. Revision token phát hiện nội dung/status/revision/needs_update của cùng message thay đổi dù số lượng message không tăng.
 
 Messages giữ structured_answer và revision hiện hành, thêm sequence_no/updated_at/job_id/processing_stage nếu có. Header private/no-store và Vary theo cookie/authorization; không bỏ kiểm quyền bằng cache. UUID/cursor/watch sai trả 422; chat/document không truy cập được hoặc bị archive trả 404; DB outage trả 503. Projection không gọi provider hoặc object storage. OpenAPI response được sinh từ ConversationPageResponse; serializer full session cũ vẫn giữ hợp đồng tương thích.
+
+
+### Metadata trình bày XLSX — 11/12/2026
+
+`GET /api/v1/sessions/{session_id}/documents/{document_id}/source/range?sheet=...&range=...` trả thêm object tùy chọn `presentation`: map `cell_styles` địa chỉ ô → style ID; map `styles` gồm font/fill/borders/alignment; `rows` chiều cao pt/trạng thái ẩn; `columns` chiều rộng/trạng thái ẩn; `defaults`. Map kích thước chỉ gồm phần giao cửa sổ tối đa 64 hàng × 16 cột như trước. Client cũ có thể bỏ qua trường này.
+
+Các bản ghi trong `cells` giữ schema source-region v1, ID và giá trị/locator hiện có. Presentation không được dùng làm giá trị tính toán. Cửa sổ được padding ô trống tới đúng bounds được yêu cầu; số 0 khác ô trống. Không thay nguyên bản XLSX, không cập nhật dữ liệu nguồn trong database chỉ để render styles. Tham chiếu [Plan 29](PLAN/29-flat-projects-and-native-readers.md).
+
+
+XLSX presentation: `columns[column_index].hidden` và `rows[row_index].hidden` dùng chỉ số 1-based dưới dạng key JSON string. Width theo đơn vị ký tự Excel, height theo point; UI đổi sang pixel để hiển thị. Bỏ ẩn hoặc wrap/density chỉ thay view, không update source. Citation ô ẩn được phép tạm hiển thị kèm thông báo, không đổi metadata workbook. `presentation` là optional để client đọc được response cũ; source-region-v1 vẫn không chứa CSS/style.
+
+
+PDF text citation hiện có thêm `boxes: number[][]` (các fragment chuẩn hóa theo trang đã xoay); `bbox` vẫn là union để tương thích client cũ. Client mới ưu tiên `boxes` khi có. Không có vị trí kiểm chứng được thì `boxes=[]`, `bbox=null`; không tạo khung ước đoán từ đầu/cuối quote. Không thay schema hay sửa quote của answer revision đã lưu trước đó. Xem [báo cáo 31](PLAN/31-reader-and-prompt-regression-review.md).

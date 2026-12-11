@@ -448,3 +448,24 @@ Các test PostgreSQL thực tái hiện: crash trước ACK, hủy/đổi owner/
 5. Excel kiểm sheet/address/version được cung cấp trước khi đổi vùng; đọc range có giới hạn. Vùng gộp chỉ xử lý phần giao cửa sổ, giữ locator gốc trong chi tiết và trỏ rõ tới ô anchor. Retry chỉ đọc; không tạo evidence/answer revision hay job AI.
 
 Lượt này không thêm bảng, migration hoặc thay original/artifact. Cửa sổ Excel vẫn dùng locator citation do backend trả về; chưa thêm một detail-lookup bắt buộc cho mọi thao tác chọn ô đang hiển thị. Nghiệm thu browser đa định dạng còn trong Plan 28.
+
+
+## Bản xem Word/Excel từ định dạng gốc (11/12/2026)
+
+1. Word lấy file đã kiểm quyền bằng `loadDocumentBytes`; cache bytes theo URL/version/hash và bị xóa khi identity/file bị thu hồi. Trình xem không đợi extraction và không lấy source_regions để dựng thẻ đoạn.
+2. Renderer DOCX tải theo nhu cầu, dựng liên tục trong iframe không cho script; CSP chặn kết nối ngoài. Fit/zoom và vị trí đọc là state UI, không ghi original/R2/PostgreSQL. Lỗi có retry/tải original; cleanup chặn late publish và style dở của lần lỗi trước.
+3. Citation Word vẫn đi qua source detail kiểm owner/version. Locator + nội dung phải xác minh được trên DOM gốc; lặp text hoặc không xác định được thì giải thích cùng excerpt, không đoán vùng.
+4. Excel lấy manifest extraction hiện hành rồi gọi range có giới hạn. Server đọc kiểu ô và dimensions vào presentation riêng, giữ các trường raw_value/formula/cached_value/region ID. Client chỉ định dạng hiển thị; thiếu cached formula không thành 0.
+5. Hàng/cột ẩn tuân theo workbook; xem tạm ô bị ẩn do citation có thông báo và không ghi ngược vào file. Chọn/bỏ chọn/wrap/density không phát sinh answer/evidence revision.
+
+Không có migration DB trong thay đổi renderer này. Test actual DOCX dùng OOXML tổng hợp và thư viện thật; HTTP QA đối chiếu hash original và style response. Matrix browser tệp thật còn mở; không dùng test DOM hoặc QA local để chứng nhận Supabase/R2 live.
+
+
+## Context có cấu trúc và prompt version — 11/12/2026
+
+1. PDF/native dùng prompt package có id/version/hash; log chỉ metadata và timing. PDF tiếp tục action loop hiện có, chưa chuyển sang executor task graph mới.
+2. Hội thoại lấy đúng document và bỏ lượt pending/lỗi. Native dùng cùng history cho chọn range/block và trả lời; nguồn số vẫn là file/ref hiện tại, không phải nội dung assistant cũ.
+3. Word/Markdown nhỏ gửi toàn bộ nguồn trong budget; file lớn dùng AI chọn block ID trong catalogue được cấp. Table block kèm nguồn tiêu đề/chú thích gần đó; ID ngoài catalogue hoặc JSON sai được báo lỗi, không rẽ sang token-overlap fallback.
+4. Table context chỉ chứa geometry/header/source refs và coverage, không copy cell text/value. Word/Markdown có thể biết full-table; XLSX là window, PDF là numeric-only. Chưa xác nhận header thì giữ trạng thái unknown.
+5. JSON user context native (nguồn, history, geometry) tối đa 48.000 ký tự; phần bị cắt có cờ partial. PDF page-fitting tính cả geometry. Citation native chỉ khớp đoạn text đã thực gửi model, không nhận tail chưa gửi.
+6. Giữ deadline/provider adapter và job publication fence hiện có. Giai đoạn này chưa bật task executor, native calculator hoặc answer visual v2; xem [Plan 30 mục 12](PLAN/30-multistage-reasoning-and-answer-artifacts.md#12-triển-khai-nền-promptcontext--11122026).

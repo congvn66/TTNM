@@ -1,4 +1,10 @@
+> Cập nhật đóng gói 11/12: [báo cáo 31](PLAN/31-reader-and-prompt-regression-review.md) ghi rollout stable, lỗi citation/format và giới hạn chất lượng/latency còn mở. Plan 30 chưa hoàn tất executor/visual; context PDFium chỉ opt-in.
+
 # Bo tai lieu thiet ke - Report QA co provenance va correction
+
+> Mở rộng mục tiêu 11/12/2026: [Plan 30 — Hỏi đáp nhiều bước và answer artifacts](PLAN/30-multistage-reasoning-and-answer-artifacts.md). Nền prompt/context đã có code và 866 test backend qua/4 skip; executor/native calculator/renderer AI mới chưa hoàn tất. Mục 12 ghi bằng chứng và các gate còn mở.
+
+> UI 11/12/2026: dự án phẳng, sắp xếp file trong cùng dự án và trình đọc Word/Markdown/Excel theo [Plan 29](PLAN/29-flat-projects-and-native-readers.md). Tương tác thư mục con ở các thiết kế trước được thay thế; dữ liệu legacy không bị xóa.
 
 > UI cập nhật 09/12/2026: reader có phân trang hội thoại, phục hồi lỗi, tab Tài liệu/Hỏi đáp trên mobile, dải mốc câu hỏi và giữ ngữ cảnh đọc theo tài liệu. Chrome thật đã hỏi hai câu PDF/citation/rail, có readback Supabase/R2; ma trận browser đa định dạng vẫn còn mở. Cơ sở HCI/acceptance tại [design.md, mục 10](../design.md), triển khai và đo latency tại [Plan 28](PLAN/28-latency-conversation-and-interaction.md). Đã bổ sung progress/retry citation Word/Markdown/Excel và đối chiếu ordinal native qua HTTP Supabase/R2 thật (Plan 28 mục 13); frontend hiện 53 file / 411 test qua; số liệu/tổng quan có cache ngắn theo phiên bản, form sửa có khóa lưu và phục hồi lỗi (mục 14). Test component không thay thế nghiệm thu hình ảnh browser.
 
