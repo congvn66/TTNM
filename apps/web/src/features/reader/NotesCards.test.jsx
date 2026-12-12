@@ -89,3 +89,13 @@ it("does not label a newly retried answer late because its original question is 
   expect(container.textContent).toContain("Đang trả lời…");
   expect(container.textContent).not.toContain("Lâu hơn bình thường");
 });
+
+it("keeps a persisted native citation clickable when its quote lives in the source artifact", () => {
+  const onFocus = vi.fn();
+  const origin = { type: "md_table_cell", table_index: 0, row: 3, column: 2, line_start: 8, line_end: 8 };
+  const locator = { kind: "text", source_region_id: "region-150", label: "Bảng 1 · hàng 3 · cột 2", origins: [origin], selector: { type: "table_cell", row: 3, column: 2 } };
+  render(<AnswerCard {...props} onFocus={onFocus} note={{ id: "native", question: { body: "Doanh thu quý 2?" }, reply: { status: "completed", structured_answer: { answer: "150 triệu đồng", evidence: [locator], formulas: [] } } }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Xem căn cứ trong tài liệu/ }));
+  expect(onFocus).toHaveBeenCalledWith(expect.objectContaining({ source_region_id: "region-150", origins: [origin], selector: locator.selector }));
+  expect(screen.queryByText(/undefined/)).toBeNull();
+});

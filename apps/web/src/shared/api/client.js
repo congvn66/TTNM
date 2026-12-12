@@ -45,11 +45,18 @@ export function sameLoopbackName(base, pageHost = window.location.hostname) {
   }
 }
 
-export const API = sameLoopbackName(
+// Keep API absolute even when Vite proxies same-origin requests. PDF/Word
+// readers also use it as the base argument of new URL(), where "" is invalid.
+export function resolveApiBase(base, page = window.location) {
+  const absolute = new URL(base || page.origin, page.origin).href;
+  return sameLoopbackName(absolute, page.hostname).replace(/\/$/, "");
+}
+
+export const API = resolveApiBase(
   window.SOURCELENS_API
   ?? import.meta.env.VITE_API_URL
   ?? (import.meta.env.DEV ? "http://127.0.0.1:8000" : window.location.origin),
-).replace(/\/$/, "");
+);
 
 // Text for errors the client creates itself. A server error shows the
 // server's own detail.message, the single source of user text for it.

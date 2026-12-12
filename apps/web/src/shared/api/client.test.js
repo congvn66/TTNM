@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLIENT_ERRORS, request, sameLoopbackName } from "./client.js";
+import { CLIENT_ERRORS, request, sameLoopbackName, resolveApiBase } from "./client.js";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
@@ -112,4 +112,18 @@ it("accepts an empty successful DELETE response without attempting to parse JSON
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 204, headers: new Headers(), json })));
   await expect(request("/resource", { method: "DELETE" })).resolves.toEqual({});
   expect(json).not.toHaveBeenCalled();
+});
+
+describe("same-origin local API", () => {
+  const page = { origin: "http://127.0.0.1:4173", hostname: "127.0.0.1" };
+  it("resolves an empty API URL to an absolute reader base", () => {
+    const base = resolveApiBase("", page);
+    expect(base).toBe(page.origin);
+    expect(new URL("/api/v1/sessions/c/documents/d/file", base).href)
+      .toBe("http://127.0.0.1:4173/api/v1/sessions/c/documents/d/file");
+  });
+  it("retains explicit API ports and aligns localhost cookies", () => {
+    expect(resolveApiBase("http://localhost:8100", page)).toBe("http://127.0.0.1:8100");
+    expect(resolveApiBase("https://api.example.com", page)).toBe("https://api.example.com");
+  });
 });

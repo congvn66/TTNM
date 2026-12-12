@@ -281,7 +281,7 @@ function ResultValue({ formula }) {
 function SourcesDetails({ answer, id, activeKey, onFocus, scanned, edited = [], label = "Nguồn" }) {
   const rows = sourceRows(answer);
   // A quote that is only a table row adds nothing to the rows listed above it.
-  const quotes = (answer?.evidence ?? []).filter((item) => item.kind === "text" && item.quote && !(rowLikeQuote(item.quote) && rows.some((row) => row.page === item.page)));
+  const quotes = (answer?.evidence ?? []).filter((item) => item.kind === "text" && (item.quote || item.source_region_id) && !(item.quote && rowLikeQuote(item.quote) && rows.some((row) => row.page === item.page)));
   const formulas = realFormulas(answer);
   const pages = [...new Set([...rows, ...quotes].map((item) => item.page).filter(Boolean))];
   if (!rows.length && !quotes.length && !formulas.length) return null;
@@ -296,7 +296,7 @@ function SourcesDetails({ answer, id, activeKey, onFocus, scanned, edited = [], 
       const location = quote.label || (quote.page ? `Trang ${quote.page}` : "Vị trí trong tài liệu");
       return <button type="button" key={index} className={`rd-quote${activeKey === quote.source_region_id ? " active" : ""}`} onClick={() => onFocus(native
         ? { source_region_id: quote.source_region_id, origins: quote.origins ?? [], selector: quote.selector, quote: quote.quote, label: location, key: quote.source_region_id }
-        : { page: quote.page, boxes: quote.boxes?.length ? quote.boxes : quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>{unreadable ? "Phần chữ trích xuất chưa rõ. Bấm để xem bản gốc." : `“${quote.quote}”`}
+        : { page: quote.page, boxes: quote.boxes?.length ? quote.boxes : quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>{unreadable ? "Phần chữ trích xuất chưa rõ. Bấm để xem bản gốc." : quote.quote ? `“${quote.quote}”` : "Xem căn cứ trong tài liệu"}
         <small>{location}{!native && scanned ? " · bản scan" : ""}{correctedIn(quote.quote).map((item) => ` · ${item.printed} đã sửa thành ${item.value}`).join("")}</small></button>;
     })}
     {formulas.map((formula, index) => <div key={index} className="rd-formula"><span>Cách tính</span>{formula.substitution && <p>{formula.substitution}</p>}<ResultValue formula={formula} /></div>)}
