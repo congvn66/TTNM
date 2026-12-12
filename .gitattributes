@@ -1,0 +1,8 @@
+# Preserve generated documents and image bytes across operating systems.
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.docx binary
+*.xlsx binary

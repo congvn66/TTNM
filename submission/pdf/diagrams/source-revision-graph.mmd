@@ -1,0 +1,10 @@
+flowchart LR
+ D[Document version bất biến] --> P[Representation và source regions]
+ P --> E[Extracted evidence gốc]
+ E --> R1[Evidence revision 1]
+ R1 --> R2[Evidence revision 2: sửa trong chat]
+ R1 --> I1[Answer inputs snapshot]
+ I1 --> A1[Answer revision 1]
+ R2 --> I2[Answer inputs snapshot mới]
+ I2 --> A2[Answer revision 2]
+ A1 -. dữ liệu liên quan thay đổi .-> S[Đánh dấu cần cập nhật]

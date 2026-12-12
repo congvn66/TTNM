@@ -1,0 +1,11 @@
+flowchart TD
+ A[Chọn dự án] --> B[Thêm và mở tài liệu]
+ B --> C[Đặt câu hỏi]
+ C --> D[Pending và nút dừng]
+ D --> E{Kết quả}
+ E -->|thành công| F[Đọc câu trả lời]
+ F --> G[Click citation]
+ G --> H[Đối chiếu vùng hoặc ô nguồn]
+ E -->|lỗi| I[Giữ câu hỏi, thử lại hoặc sửa]
+ I --> C
+ D -->|dừng| J[Hủy tác vụ, không publish trễ]

@@ -1,0 +1,30 @@
+{
+  "allocation": "4 thành viên, chia đều theo yêu cầu",
+  "note": "Phân công chia đều theo yêu cầu của nhóm. Tỷ lệ 25% là phương án phân bổ, chưa phải kết quả đo đóng góp cá nhân. Thay tên, MSSV và đối chiếu công việc thực tế trước khi nộp.",
+  "members": [
+    {
+      "name": "Thành viên 1",
+      "student_id": "Điền MSSV",
+      "share": 25,
+      "work": "Giao diện React, hệ thống thiết kế, luồng tác vụ và đánh giá HCI"
+    },
+    {
+      "name": "Thành viên 2",
+      "student_id": "Điền MSSV",
+      "share": 25,
+      "work": "FastAPI, tài khoản, PostgreSQL/R2, quyền truy cập và persistence"
+    },
+    {
+      "name": "Thành viên 3",
+      "student_id": "Điền MSSV",
+      "share": 25,
+      "work": "Docling, đọc bảng/biểu đồ, locator nguồn và dữ liệu đa định dạng"
+    },
+    {
+      "name": "Thành viên 4",
+      "student_id": "Điền MSSV",
+      "share": 25,
+      "work": "AI context, công cụ tính toán, citation, kiểm thử và tổng hợp kết quả"
+    }
+  ]
+}

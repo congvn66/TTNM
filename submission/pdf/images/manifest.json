@@ -1,0 +1,156 @@
+[
+  {
+    "file": "architecture.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "62bb0df86b8cab8daba2cd20af0be1ffe89cf54e480abb808793e69b0f849cfe"
+  },
+  {
+    "file": "evidence.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "9e60091d7d136bf04a506b3dab57294e68aa00933b64ebbf673a8efdcd3a5057"
+  },
+  {
+    "file": "flow.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "c6a63638d03cee9c845fdb43a80a727399d786c5f3a3937bf85bb9e2238c7264"
+  },
+  {
+    "file": "formats.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "58c3731ae9b550c9a0d7e82f90d94e66062d2c0fdd0b110b349cf1632d90e251"
+  },
+  {
+    "file": "information.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "dac133161b39b1de0f7888ce3d08161ce9979ee7c4754bab21620c1f502bcfbb"
+  },
+  {
+    "file": "journey.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "357b7822a4e2ab7358dbb1cdf460edbc0d53e96cf07aada0eb51c1d8b68b49b6"
+  },
+  {
+    "file": "layout.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "7c3a3e124c4e46faa03c069e73967b914104042e462edef7049e72b387191416"
+  },
+  {
+    "file": "metrics.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "07fa1253301ab51c8d295e4603536fd707e5f7f6814f9d27e1cf90f7ef348d72"
+  },
+  {
+    "file": "overview.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "3efa504cc232251be2faaceabd7f84c44bbb6ffa3f432b155dc4ef097d6f397c"
+  },
+  {
+    "file": "personas.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "0e82345ea214dacc3385a72ef5a1992b16dd19ebf196a12a32c5dd84c34013a6"
+  },
+  {
+    "file": "results.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "f3570c82d4def33817a24c6d48959621f751d3ebc0e92c8521b4b1f0c5f7f8f4"
+  },
+  {
+    "file": "revision.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "2f486e21446f641c1969fc195c03cc1c1a894a123a4933cddffa6a883f29c66c"
+  },
+  {
+    "file": "states.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "9f9d42e427bdaeaf070cea8226819183d7149a3d53a9c233b7076ba307ed4965"
+  },
+  {
+    "file": "storage.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "db84500c85ee80b50db583d124c65b2a4f7349796bd978e434747035f0395a2a"
+  },
+  {
+    "file": "tokens.png",
+    "kind": "authored_design_diagram",
+    "date": "2026-12-12",
+    "scope": "design illustration, not a user-study result",
+    "sha256": "bf51588488fa608af7fad24424329d71478d7493b8c61a05901e37659c555d64"
+  },
+  {
+    "file": "ui-edit-observed.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "0fa0322dc29690383b129168eaf51e78881e8154ad71e6b6d1f1d4b9c0c16fd9"
+  },
+  {
+    "file": "ui-evidence.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "c734586d7cfc8b41fe44ef62be57e34cb76ed65348494450f5e6de74992fa35d"
+  },
+  {
+    "file": "ui-excel.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "5d2c41211d9aed6b1502bfb61281b6561f874fa8ddf23a5411661d4ea1c0371a"
+  },
+  {
+    "file": "ui-home.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "74e547aa908e3076a6511b0448a7b248cd196a4559850c4db1a2a79b716bfa2d"
+  },
+  {
+    "file": "ui-markdown.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "afe061c753ac91b3f7d8022fbe75519de6f3f20579983bd8736195967a218986"
+  },
+  {
+    "file": "ui-word.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "468c2342530131383fb023860a540d8c04b17da22dfc72cf89b9c239f93e8548"
+  },
+  {
+    "file": "ui-workspace.png",
+    "kind": "actual_app_screenshot",
+    "date": "2026-12-12",
+    "scope": "local offline, mock file, no live AI/cloud",
+    "sha256": "568a0b2b7f96af43b1fe7e690dc538a7fea34ee566229655e5be10bc5be7090b"
+  }
+]

@@ -1,0 +1,20 @@
+sequenceDiagram
+ participant U as Người dùng
+ participant W as React UI
+ participant A as FastAPI
+ participant D as PostgreSQL jobs
+ participant K as Worker
+ participant T as Tool/provider
+ U->>W: Enter câu hỏi
+ W-->>U: Giữ câu hỏi và pending
+ W->>A: POST message + idempotency key
+ A->>D: Transaction message + placeholder + job
+ D-->>A: Commit
+ A-->>W: 202 Accepted
+ K->>D: Claim job và lease
+ K->>T: Context có scope, gọi tool cần thiết
+ T-->>K: Dữ liệu hoặc lỗi có cấu trúc
+ K->>D: Publish nếu owner/lease/revision hợp lệ
+ W->>A: Lấy trạng thái/kết quả
+ A-->>W: Cập nhật đúng placeholder
+ W-->>U: Câu trả lời hoặc lỗi có hành động

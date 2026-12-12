@@ -1,0 +1,34 @@
+{
+  "date": "2026-12-12",
+  "profile": "isolated local demo (json/local/legacy/no AI)",
+  "performed": [
+    "API startup and /health 200",
+    "public mock PDF upload 200 and native PDF render",
+    "DOCX, Markdown and XLSX mock uploads 200",
+    "Chrome original Word, Markdown table and Excel number format inspected",
+    "HTML slide next and contribution slide inspected in Chrome",
+    "HTML demo submit, source highlighting and explicit stop inspected in Chrome",
+    "jsdom navigation/notes/stop/retry/source/unprepared-question checks passed",
+    "2 launcher isolation tests passed"
+  ],
+  "not_claimed": [
+    "live cloud/provider verification in this turn",
+    "formal usability results",
+    "recorded video MP4",
+    "all browser sizes or file formats fully accepted"
+  ],
+  "observed_issues": [
+    "PDF number-edit popover can extend below viewport",
+    "legacy numeric labels are imperfect",
+    "Word header spacing and Markdown abbreviation can improve"
+  ],
+  "final_checks": {
+    "reference_flow": "13 passed; generated fixtures restored byte-for-byte",
+    "backend_skeleton": "817 passed, 4 skipped; includes 2 new launcher tests",
+    "launcher_unit": "2 passed",
+    "html_interaction": "passed",
+    "document_validator": "24 report pages, 14 slides, 530 seconds, 99 local links, no errors",
+    "visual_review": "24 report pages and 14 slide PDF renders inspected; Chrome slide controls and contribution slide verified",
+    "scope": "Historical full frontend/backend results in report remain labelled snapshot 2026-12-11; no new live cloud or user study result."
+  }
+}
