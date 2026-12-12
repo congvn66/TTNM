@@ -41,8 +41,8 @@ object-storage = [
 ]
 pdf-extraction = [
   "pdfplumber>=0.11,<1",
-  "PyMuPDF>=1.24,<2",
-  "Pillow>=10,<12",
+  "PyMuPDF>=1.24,<3",
+  "Pillow>=10,<13",
   "pytesseract>=0.3.10,<1",
 ]
 
