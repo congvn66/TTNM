@@ -1607,3 +1607,12 @@ Lịch sử sửa có loading, lỗi và Thử tải lịch sử ngay tại hàn
 Backend hiện báo queued/processing/ready/failed, chưa cung cấp tổng đơn vị đã làm/tổng đơn vị cần làm. Reader dùng spinner và tên giai đoạn tương ứng; khi processing có thời gian đã xử lý, không dùng thời gian/số trang để dựng phần trăm 0–95%. Đồng hồ không phải countdown hoặc cam kết thời gian xong, có nhãn “Chưa có ước tính thời gian hoàn tất”. Queued không hiển thị đồng hồ thực thi. Thông báo live không đọc lại mỗi giây; elapsed có aria-live=off. Người dùng vẫn đọc file, soạn câu hỏi và chuyển tài liệu.
 
 Nghiệm thu: không có aria-valuenow hoặc progressbar mang giá trị ước đoán, không báo ready khi chỉ hết thời gian ước tính. Trạng thái upload có bytes thật vẫn theo luồng upload hiện hành. Các yêu cầu cơ sở và bằng chứng mới tại [Plan 28 mục 14](docs/PLAN/28-latency-conversation-and-interaction.md#14-đổi-tài-liệu-và-sửa-số-liệu-đợt-triển-khai-tiếp).
+
+
+## 11. Dự án phẳng và reader Word/Markdown/Excel — 11/12/2026
+
+Yêu cầu hiện hành thay thế các tương tác thư mục con ở các mục Library/Workspace trước đây. Sidebar hiển thị trực tiếp tất cả tài liệu trong dự án, không có menu tạo/chọn thư mục. Thứ tự file là tùy chọn hiển thị theo tài khoản/dự án/trình duyệt; hỗ trợ kéo hàng file, menu và Alt+↑/↓, giữ đúng membership và hội thoại.
+
+Word dựng trực tiếp `.docx` gốc trong iframe an toàn, giữ kiểu chữ, bảng, lề, đầu/chân trang và ngắt trang mà renderer hỗ trợ; các trang giấy cuộn liên tục, có fit/zoom. Không dựng bản xem từ thẻ “Đoạn 1/2”. Markdown là artifact có mục lục, typography, cỡ chữ/vị trí nguồn và tải thêm theo viewport. Excel giữ style/kích thước/number format/ô gộp/hàng-cột ẩn; thanh địa chỉ/giá trị/công thức phục vụ đối chiếu. Giá trị nguồn và tệp gốc bất biến; không tạo tọa độ PDF giả.
+
+Thông số, tương tác, edge cases và ma trận nghiệm thu F01–F05/R01–R05: [Plan 29](docs/PLAN/29-flat-projects-and-native-readers.md). Đây là chuẩn dùng để triển khai UI mới; thông tin folder trước đó là lịch sử thiết kế.

@@ -1022,3 +1022,93 @@ body:has(.rd-app) { background: #f6f6f3; }
 .rd-edit > [role="status"] { display: flex; align-items: center; gap: 8px; }
 
 .rd-reading-elapsed { color: var(--rd-muted); font-variant-numeric: tabular-nums; line-height: 1.6; }
+
+/* Flat project documents and comfortable native reading (Plan 29). */
+.rd-document-list { padding-bottom: 12px; }
+.rd-document-row { position: relative; border-radius: 7px; }
+.rd-document-row .rd-side-item { cursor: grab; gap: 8px; padding-right: 35px; }
+.rd-document-row .rd-side-item:active { cursor: grabbing; }
+.rd-document-row .rd-dot { flex: 0 0 5px; width: 5px; height: 5px; margin-left: auto; }
+.rd-document-type { flex: 0 0 27px; display: grid; place-items: center; height: 24px; border-radius: 5px; background: var(--rd-subtle); color: var(--rd-muted); font-size: 8px; font-weight: 750; letter-spacing: .02em; }
+.rd-document-type.word { background: var(--rd-accent-soft); color: var(--rd-accent-ink); font-size: 12px; }
+.rd-document-type.excel { background: var(--rd-good-soft); color: var(--rd-good); font-size: 12px; }
+.rd-document-row.is-dragging { opacity: .4; }
+.rd-document-row.drop-before::before, .rd-document-row.drop-after::after { content: ""; position: absolute; z-index: 2; left: 4px; right: 4px; height: 2px; border-radius: 2px; background: var(--rd-accent); pointer-events: none; }
+.rd-document-row.drop-before::before { top: -2px; }
+.rd-document-row.drop-after::after { bottom: -2px; }
+.rd-text-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; padding: 8px 16px; border-bottom: 1px solid var(--rd-border); background: var(--rd-surface); }
+.rd-text-controls label { display: flex; align-items: center; gap: 7px; color: var(--rd-muted); font-size: 12px; }
+.rd-text-controls select { padding: 5px 7px; min-height: 32px; border: 1px solid var(--rd-border-strong); border-radius: 7px; background: var(--rd-surface); color: var(--rd-ink); font: inherit; }
+.rd-text-controls .rd-button { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.rd-button[aria-pressed="true"] { background: var(--rd-accent-soft); color: var(--rd-accent-ink); border-color: var(--rd-accent-line); }
+.rd-source-location-toggle { margin-left: auto; }
+.rd-document-outline { flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px; max-height: 190px; overflow: auto; padding: 12px 18px; border-bottom: 1px solid var(--rd-border); background: var(--rd-surface); }
+.rd-document-outline p { margin: 0 0 6px; color: var(--rd-muted); font-size: 11px; }
+.rd-document-outline > span { color: var(--rd-muted); font-size: 12px; }
+.rd-document-outline button { flex-shrink: 0; border: 0; background: transparent; color: var(--rd-ink-soft); padding: 6px 8px 6px calc(8px + var(--heading-depth, 0) * 12px); border-radius: 5px; text-align: left; font: inherit; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }
+.rd-document-outline button:hover { background: var(--rd-accent-soft); color: var(--rd-accent-ink); }
+.rd-native-paper { --reading-size: 16px; font-size: var(--reading-size); line-height: 1.8; }
+.rd-native-paper .rd-native-heading { font-size: calc(var(--reading-size) * 1.35); color: var(--rd-ink); line-height: 1.45; }
+.rd-native-paper .rd-native-region-content { padding: 10px 12px; font-size: inherit; line-height: inherit; }
+.rd-native-region-content small { display: none; }
+.show-source-locations .rd-native-region-content small { display: block; }
+.rd-native-prose-region { position: relative; padding: 10px 12px; }
+.rd-native-source-pick { float: right; display: flex; gap: 5px; align-items: center; justify-content: center; min-width: 30px; min-height: 30px; margin: 0 -7px 0 8px; padding: 5px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--rd-muted); opacity: .35; cursor: pointer; }
+.rd-native-source-pick small { display: none; font-size: 10px; }
+.rd-native-prose-region:hover .rd-native-source-pick, .rd-native-source-pick:focus-visible { opacity: 1; background: var(--rd-subtle); border-color: var(--rd-border); }
+.show-source-locations .rd-native-source-pick { opacity: 1; }
+.show-source-locations .rd-native-source-pick small { display: inline; }
+.rd-markdown-prose { color: var(--rd-ink); overflow-wrap: anywhere; }
+.rd-markdown-prose > :first-child { margin-top: 0; }
+.rd-markdown-prose > :last-child { margin-bottom: 0; }
+.rd-markdown-prose p { margin: .65em 0; line-height: 1.8; }
+.rd-markdown-prose ul, .rd-markdown-prose ol { padding-left: 1.5em; margin: .6em 0; }
+.rd-markdown-prose li { margin: .3em 0; }
+.rd-markdown-prose blockquote { margin: 1em 0; padding: .5em 1em; border-left: 3px solid var(--rd-accent-line); background: var(--rd-subtle); color: var(--rd-ink-soft); }
+.rd-markdown-prose a { color: var(--rd-accent-ink); text-decoration: underline; text-underline-offset: 3px; }
+.rd-markdown-prose code { padding: 2px 5px; border-radius: 4px; background: var(--rd-subtle); font-size: .88em; font-family: ui-monospace, Consolas, monospace; }
+.rd-markdown-prose pre { max-width: 100%; overflow: auto; padding: 16px; border: 1px solid var(--rd-border); border-radius: 8px; background: var(--rd-subtle); font-size: .85em; line-height: 1.7; }
+.rd-markdown-prose pre code { padding: 0; background: none; white-space: pre; }
+.rd-markdown-prose table { width: 100%; border-collapse: collapse; font-size: .88em; }
+.rd-markdown-prose th, .rd-markdown-prose td { padding: 9px 12px; border: 1px solid var(--rd-border); text-align: left; }
+.rd-markdown-image { display: inline-block; padding: 6px 10px; border: 1px dashed var(--rd-border-strong); border-radius: 6px; color: var(--rd-muted); font-size: .85em; }
+.rd-native-table { font-size: calc(var(--reading-size) * .83); }
+.rd-native-table tbody tr:nth-child(even) { background: var(--rd-subtle); }
+.rd-native-table th[scope="row"] { min-width: 28px; width: 28px; text-align: center; color: var(--rd-muted); font-size: 10px; font-weight: 500; }
+.rd-xlsx-view-options { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.rd-xlsx-view-options .rd-button { min-height: 32px; padding: 5px 9px; font-size: 11px; }
+.rd-xlsx-formula-bar { display: flex; align-items: center; flex: 0 0 auto; min-height: 42px; gap: 12px; border-bottom: 1px solid var(--rd-border); padding: 6px 16px; background: var(--rd-surface); font-size: 12px; }
+.rd-xlsx-formula-bar b { flex: 0 0 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; color: var(--rd-ink); font-family: ui-monospace, Consolas, monospace; }
+.rd-xlsx-formula-bar > span { padding-left: 12px; border-left: 1px solid var(--rd-border); color: var(--rd-muted); font-family: Georgia, serif; font-style: italic; }
+.rd-xlsx-formula-bar output { min-width: 0; overflow: auto; max-height: 80px; color: var(--rd-ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-xlsx-grid td.numeric button { text-align: right; font-variant-numeric: tabular-nums; }
+.rd-native-xlsx.wrap-cells .rd-xlsx-grid td span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-native-xlsx.compact-rows .rd-xlsx-grid td button { min-height: 28px; padding-top: 3px; padding-bottom: 3px; }
+@media (max-width: 700px) {
+  .rd-text-controls, .rd-xlsx-toolbar { padding: 8px 10px; gap: 6px; }
+  .rd-text-controls .rd-source-location-toggle { margin-left: 0; }
+  .rd-native-scroll { padding: 12px; }
+  .rd-native-paper { padding: 22px 14px; border-radius: 8px; }
+  .rd-native-source-pick { opacity: .8; }
+  .rd-xlsx-toolbar form { width: 100%; }
+  .rd-xlsx-view-options { margin-left: 0; }
+  .rd-xlsx-formula-bar { padding: 6px 10px; gap: 8px; }
+}
+
+.rd-word-scroll { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; background: #e9e9e7; }
+.rd-word-frame { display: block; border: 0; width: 100%; min-height: 100px; background: #e9e9e7; }
+.rd-word-scroll:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -3px; }
+.rd-word-original .rd-native-file > div { min-width: 0; }
+.rd-word-original .rd-native-tools a { text-decoration: none; }
+.rd-word-original .rd-native-refresh q { display: block; margin-top: 6px; max-height: 100px; overflow: auto; }
+
+/* Original workbook styles apply only to document cells, never the application shell. */
+.rd-native-xlsx.original-format .rd-xlsx-grid { table-layout: fixed; background: #fff; color: #000; }
+.rd-native-xlsx.original-format .rd-xlsx-grid td { min-width: 0; max-width: none; line-height: 1.15; }
+.rd-native-xlsx.original-format .rd-xlsx-grid th { min-width: 0; }
+.rd-native-xlsx.original-format .rd-xlsx-grid td button { display: block; min-height: 0; height: 100%; padding: 1px 3px; color: inherit; font: inherit; text-align: inherit; white-space: inherit; }
+.rd-native-xlsx.original-format .rd-xlsx-grid td span { display: block; color: inherit; white-space: inherit; text-decoration: inherit; }
+.rd-native-xlsx.original-format .rd-xlsx-grid td.numeric:not([style*="text-align"]) { text-align: right; }
+.rd-native-xlsx.original-format.wrap-cells .rd-xlsx-grid td { white-space: pre-wrap !important; }
+.rd-native-xlsx.original-format.compact-rows .rd-xlsx-grid tr { height: auto !important; }
+.rd-native-xlsx.original-format .rd-xlsx-grid td.focused { outline: 2px solid #d89e00; outline-offset: -2px; box-shadow: inset 0 0 0 1px #fff; }

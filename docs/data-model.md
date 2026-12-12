@@ -889,3 +889,10 @@ Migration 0020 cho phép đúng việc compact payload bằng guard hẹp trong 
 ### Danh tính nguồn khi đọc lại artifact legacy — 09/12/2026
 
 Canonical run là `extraction_runs.id` trong PostgreSQL. Một số parser cũ tự tạo thêm `evidence_batch.extraction_run_id` trong artifact; hai UUID này có thể khác nhau. Liên kết có thẩm quyền đi qua `document_representations.extraction_run_id` + artifact key/SHA-256 và binding source; không lấy UUID parser để tìm ngược row DB. Tương thích resolver giữ UUID lịch sử, đối chiếu locator và từ chối khác nguồn/version/hash. Thống nhất run context trước khi gọi tất cả parser cho các generation mới vẫn cần làm trong thiết kế retry/re-extraction; không rewrite dữ liệu completed để đạt vẻ thống nhất.
+
+
+### Hợp đồng AI/context bổ sung ngày 11/12/2026
+
+Các file canonical trong `report_qa.resources` gồm `reasoning-task-plan-v1.schema.json`, `native-source-selection-v1.schema.json`, `table-context-v1.schema.json` và `answer-artifacts-v2.schema.json`. Đây là hợp đồng kế hoạch/provider/context, không phải thay đổi table PostgreSQL. Task validator không cấp quyền từ owner do model gửi; scope/version được caller xác minh. Table context tham chiếu source ID hiện hữu, không tạo fact, sửa raw value hoặc lưu thêm bản toàn văn.
+
+Answer artifacts v2 chưa được publisher/renderer sử dụng. Khi nối chúng phải kiểm codec `strip_source_citation_payload`, input snapshots, JSONB readback, source binding và revision fences; không bỏ lineage chỉ vì giá trị có trong block chart. Trạng thái triển khai và phần còn thiếu: [Plan 30 mục 12](PLAN/30-multistage-reasoning-and-answer-artifacts.md#12-triển-khai-nền-promptcontext--11122026).

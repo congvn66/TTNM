@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sourcelens.local/contracts/native-source-selection-v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "block_ids",
+    "reason"
+  ],
+  "properties": {
+    "block_ids": {
+      "type": "array",
+      "maxItems": 12,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^block-[0-9]+$",
+        "maxLength": 30
+      }
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 1000
+    }
+  }
+}

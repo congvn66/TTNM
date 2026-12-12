@@ -21,3 +21,24 @@ it("renders bold and lists as elements and never runs markup from the text", () 
   expect(view.container.querySelector("img")).toBeNull();
   expect(view.container.textContent).toContain("<img src=x onerror=alert(1)>");
 });
+
+
+it("renders a real table with aligned columns, escaped pipes and code, then preserves following paragraphs",()=>{
+  const {container}=render(<div><AnswerText text={"| Method | Path | Giá trị |\n| :--- | :--- | ---: |\n| GET | `/demo/v1/items` | **0** |\n| POST | `a|b` | x\\|y |\n\nSau bảng."}/></div>);
+  expect(container.querySelectorAll("table")).toHaveLength(1);
+  expect(container.querySelectorAll("thead th")).toHaveLength(3);
+  expect(container.querySelectorAll("tbody tr")).toHaveLength(2);
+  expect(container.querySelector("tbody td:last-child").style.textAlign).toBe("right");
+  expect(container.querySelector("td code").textContent).toBe("/demo/v1/items");
+  expect(container.textContent).toContain("a|b");expect(container.textContent).toContain("x|y");
+  expect(container.querySelector("table strong").textContent).toBe("0");
+  expect(container.querySelector("p").textContent).toBe("Sau bảng.");
+});
+
+it("does not interpret fenced code as table markup or execute HTML in a cell",()=>{
+ const {container}=render(<div><AnswerText text={"```text\n| a | b |\n| --- | --- |\n```\n\n| A | B |\n| --- | --- |\n| <img src=x onerror=alert(1)> | `<script>x</script>` |"}/></div>);
+ expect(container.querySelectorAll("table")).toHaveLength(1);
+ expect(container.querySelector("pre").textContent).toContain("| --- | --- |");
+ expect(container.querySelector("img,script")).toBeNull();
+ expect(container.textContent).toContain("<img src=x onerror=alert(1)>");
+});

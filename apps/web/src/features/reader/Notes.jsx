@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { answerBlocks } from "./AnswerText.jsx";
+import { AnswerTable, answerBlocks } from "./AnswerText.jsx";
 import { differsFromReading, distinctFormulas, formatNumber as formatDecimal, readableLabel, scriptResultRows, scrollBehavior } from "./format.js";
 import { readableFormula } from "./formulaView.js";
 import { chipFromFormula, formatNumber, linkNumbers, readNumberCandidates, resultNumbers } from "./reportChecks.js";
@@ -114,14 +114,18 @@ function Linked({ text, answer, activeKey, onFocus }) {
 
 /** One line of answer text: **bold** stays bold, numbers stay tappable. */
 function Line({ text, ...rest }) {
-  return text.split(/(\*\*[^*]+\*\*)/g).map((part, index) => /^\*\*[^*]+\*\*$/.test(part)
-    ? <strong key={index}><Linked text={part.slice(2, -2)} {...rest} /></strong>
-    : <Linked key={index} text={part} {...rest} />);
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, index) => /^`[^`]+`$/.test(part)
+    ? <code key={index}>{part.slice(1, -1)}</code>
+    : /^\*\*[^*]+\*\*$/.test(part)
+      ? <strong key={index}><Linked text={part.slice(2, -2)} {...rest} /></strong>
+      : <Linked key={index} text={part} {...rest} />);
 }
 
 /** The answer as paragraphs and lists, never as raw markup. */
 function AnswerSentence({ text, ...rest }) {
   return <div className="rd-answer">{answerBlocks(text).map((block, index) => {
+    if (block.type === "table") return <AnswerTable key={index} block={block} renderInline={(value) => <Line text={value} {...rest} />} />;
+    if (block.type === "code") return <pre key={index} className="rd-answer-code"><code>{block.lines.join("\n")}</code></pre>;
     if (block.type === "p") return <p key={index}>{block.lines.map((line, lineIndex) => <span key={lineIndex}>{lineIndex > 0 && <br />}<Line text={line} {...rest} /></span>)}</p>;
     const List = block.type;
     return <List key={index}>{block.lines.map((line, lineIndex) => <li key={lineIndex}><Line text={line} {...rest} /></li>)}</List>;
@@ -288,10 +292,11 @@ function SourcesDetails({ answer, id, activeKey, onFocus, scanned, edited = [], 
     {rows.length > 0 && <ul className="rd-source-list">{rows.map((row) => <li key={row.key}><button type="button" className={activeKey === row.key ? "active" : ""} onClick={() => onFocus(row)}><span>Trang {row.page} · {row.label || "số trong bảng"}</span><b>{row.value}</b></button></li>)}</ul>}
     {quotes.map((quote, index) => {
       const native = Boolean(quote.source_region_id);
+      const unreadable = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(quote.quote);
       const location = quote.label || (quote.page ? `Trang ${quote.page}` : "Vị trí trong tài liệu");
       return <button type="button" key={index} className={`rd-quote${activeKey === quote.source_region_id ? " active" : ""}`} onClick={() => onFocus(native
         ? { source_region_id: quote.source_region_id, origins: quote.origins ?? [], selector: quote.selector, quote: quote.quote, label: location, key: quote.source_region_id }
-        : { page: quote.page, boxes: quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>“{quote.quote}”
+        : { page: quote.page, boxes: quote.boxes?.length ? quote.boxes : quote.bbox ? [quote.bbox] : [], quote: quote.quote, label: `Đoạn văn ở trang ${quote.page}`, key: `quote-${id}-${index}` })}>{unreadable ? "Phần chữ trích xuất chưa rõ. Bấm để xem bản gốc." : `“${quote.quote}”`}
         <small>{location}{!native && scanned ? " · bản scan" : ""}{correctedIn(quote.quote).map((item) => ` · ${item.printed} đã sửa thành ${item.value}`).join("")}</small></button>;
     })}
     {formulas.map((formula, index) => <div key={index} className="rd-formula"><span>Cách tính</span>{formula.substitution && <p>{formula.substitution}</p>}<ResultValue formula={formula} /></div>)}

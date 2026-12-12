@@ -19,9 +19,13 @@ from zipfile import ZipFile
 from xml.etree import ElementTree
 
 from report_qa.application.file_formats import FileFormatError, MAX_XLSX_CELLS
+from report_qa.application.xlsx_presentation import dimension_number
 
-
-PARSER_VERSIONS = {"markdown": "markdown-native-v1", "docx": "docx-ooxml-v1", "xlsx": "xlsx-native-v1"}
+PARSER_VERSIONS = {
+    "markdown": "markdown-native-v1",
+    "docx": "docx-ooxml-v1",
+    "xlsx": "xlsx-native-v1",
+}
 REGION_NAMESPACE = UUID("4138a12a-141f-46c7-924a-18003e325d53")
 XLSX_MAX_ROWS = 64
 XLSX_MAX_COLUMNS = 16
@@ -289,7 +293,9 @@ def _range_contains_cell(cell_range: str, address: str) -> bool:
         return False
 
 
-def read_xlsx_range(path: Path, document_version_id: str, sheet_name: str, cell_range: str) -> dict[str, Any]:
+def read_xlsx_range(
+    path: Path, document_version_id: str, sheet_name: str, cell_range: str
+) -> dict[str, Any]:
     """Read a bounded workbook window, preserving exact numeric XML lexemes.
 
     Window reads are intentionally small and never enumerate the whole workbook.
@@ -298,28 +304,56 @@ def read_xlsx_range(path: Path, document_version_id: str, sheet_name: str, cell_
     from openpyxl.utils.cell import range_boundaries
 
     try:
-        min_col, min_row, max_col, max_row = range_boundaries(cell_range.replace("$", ""))
+        min_col, min_row, max_col, max_row = range_boundaries(
+            cell_range.replace("$", "")
+        )
     except Exception as exc:
         raise FileFormatError("INVALID_CELL_RANGE") from exc
     rows, columns = max_row - min_row + 1, max_col - min_col + 1
-    if min_row <= 0 or min_col <= 0 or rows > 64 or columns > 16 or rows * columns > XLSX_MAX_CELLS_PER_READ:
+    if (
+        min_row <= 0
+        or min_col <= 0
+        or rows > 64
+        or columns > 16
+        or rows * columns > XLSX_MAX_CELLS_PER_READ
+    ):
         raise FileFormatError("XLSX_RANGE_LIMIT")
 
     ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with ZipFile(path) as archive:
         sheet_refs = _xlsx_sheet_paths(archive)
-        selected = next((item for item in sheet_refs if item["name"] == sheet_name), None)
+        selected = next(
+            (item for item in sheet_refs if item["name"] == sheet_name), None
+        )
         if selected is None:
             raise FileFormatError("XLSX_SHEET_NOT_FOUND")
         xml_values: dict[str, dict[str, Any]] = {}
         merged_ranges: list[str] = []
+        presentation = {"columns": {}, "rows": {}, "defaults": {}}
         with archive.open(selected["path"]) as stream:
             events = ElementTree.iterparse(stream, events=("end",))
             root = None
             for _event, element in events:
                 if root is None:
                     root = events.root
-                if element.tag.endswith("}c"):
+                if element.tag.endswith("}sheetFormatPr"):
+                    presentation["defaults"] = {
+                        "row_height_pt": dimension_number(
+                            element.get("defaultRowHeight"), 15
+                        ),
+                        "column_width": dimension_number(
+                            element.get("defaultColWidth"), 8.43, 255
+                        ),
+                    }
+                elif element.tag.endswith("}col"):
+                    first = max(min_col, int(element.get("min", "1")))
+                    last = min(max_col, int(element.get("max", "1")))
+                    for column_index in range(first, last + 1):
+                        presentation["columns"][str(column_index)] = {
+                            "width": dimension_number(element.get("width"), 8.43, 255),
+                            "hidden": element.get("hidden") == "1",
+                        }
+                elif element.tag.endswith("}c"):
                     address = element.attrib.get("r", "")
                     match = re.match(r"^\$?([A-Z]+)\$?(\d+)$", address.upper())
                     if match:
@@ -330,7 +364,11 @@ def read_xlsx_range(path: Path, document_version_id: str, sheet_name: str, cell_
                             value = element.find("m:v", ns)
                             cell_type = element.attrib.get("t", "n")
                             xml_values[address.replace("$", "")] = {
-                                "formula": ("=" + formula.text) if formula is not None and formula.text else None,
+                                "formula": (
+                                    ("=" + formula.text)
+                                    if formula is not None and formula.text
+                                    else None
+                                ),
                                 "raw_value": value.text if value is not None else None,
                                 "cell_type": cell_type,
                             }
@@ -338,12 +376,28 @@ def read_xlsx_range(path: Path, document_version_id: str, sheet_name: str, cell_
                 elif element.tag.endswith("}mergeCell"):
                     reference = element.attrib.get("ref", "")
                     try:
-                        merge_min_col, merge_min_row, merge_max_col, merge_max_row = range_boundaries(reference.replace("$", ""))
+                        merge_min_col, merge_min_row, merge_max_col, merge_max_row = (
+                            range_boundaries(reference.replace("$", ""))
+                        )
                     except Exception:
                         continue
-                    if merge_min_row <= max_row and merge_max_row >= min_row and merge_min_col <= max_col and merge_max_col >= min_col:
+                    if (
+                        merge_min_row <= max_row
+                        and merge_max_row >= min_row
+                        and merge_min_col <= max_col
+                        and merge_max_col >= min_col
+                    ):
                         merged_ranges.append(reference.replace("$", ""))
                 elif element.tag.endswith("}row"):
+                    row_index = int(element.get("r", "0"))
+                    if min_row <= row_index <= max_row:
+                        presentation["rows"][str(row_index)] = {
+                            "height_pt": dimension_number(
+                                element.get("ht"),
+                                presentation["defaults"].get("row_height_pt", 15),
+                            ),
+                            "hidden": element.get("hidden") == "1",
+                        }
                     element.clear()
                     if root is not None:
                         root.clear()
@@ -355,12 +409,25 @@ def read_xlsx_range(path: Path, document_version_id: str, sheet_name: str, cell_
     workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
     cached_workbook = None
     try:
-        cached_workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
-        return _read_xlsx_range_loaded(
-            path, document_version_id, sheet_name, cell_range,
-            min_col, min_row, max_col, max_row, xml_values, merged_ranges,
-            workbook, cached_workbook,
+        cached_workbook = load_workbook(
+            path, read_only=True, data_only=True, keep_links=False
         )
+        result = _read_xlsx_range_loaded(
+            path,
+            document_version_id,
+            sheet_name,
+            cell_range,
+            min_col,
+            min_row,
+            max_col,
+            max_row,
+            xml_values,
+            merged_ranges,
+            workbook,
+            cached_workbook,
+        )
+        result["presentation"].update(presentation)
+        return result
     finally:
         workbook.close()
         if cached_workbook is not None:
@@ -388,26 +455,58 @@ def _read_xlsx_range_loaded(
     date_system = "1904" if getattr(workbook.epoch, "year", 1900) == 1904 else "1900"
     rep_id = _representation_id(document_version_id, "xlsx")
     cells: list[dict[str, Any]] = []
-    value_rows = sheet.iter_rows(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col)
-    cached_rows = cached_sheet.iter_rows(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col)
+    value_rows = sheet.iter_rows(
+        min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col
+    )
+    cached_rows = cached_sheet.iter_rows(
+        min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col
+    )
     from openpyxl.utils import get_column_letter
+    from openpyxl.cell.cell import Cell
+    from report_qa.application.xlsx_presentation import cell_presentation, theme_palette
 
-    for row_offset, (row_cells, cached_cells) in enumerate(zip(value_rows, cached_rows, strict=True)):
-        row = min_row + row_offset
-        for column_offset, (cell, cached) in enumerate(zip(row_cells, cached_cells, strict=True)):
-            column = min_col + column_offset
+    palette = theme_palette(workbook)
+    styles = {"0": cell_presentation(Cell(sheet, row=1, column=1), palette)}
+    cell_styles = {}
+
+    from openpyxl.cell.read_only import EmptyCell
+
+    empty_cell = EmptyCell()
+    for row in range(min_row, max_row + 1):
+        row_cells = next(value_rows, ())
+        cached_cells = next(cached_rows, ())
+        for column in range(min_col, max_col + 1):
+            offset = column - min_col
+            cell = row_cells[offset] if offset < len(row_cells) else empty_cell
+            cached = cached_cells[offset] if offset < len(cached_cells) else empty_cell
             # Read-only mode represents empty cells with EmptyCell, which has no
             # ``coordinate`` attribute. The iterator bounds are authoritative.
             address = f"{get_column_letter(column)}{row}"
+            style_id = str(getattr(cell, "style_id", getattr(cell, "_style_id", 0)))
+            cell_styles[address] = style_id
+            if style_id not in styles:
+                styles[style_id] = cell_presentation(cell, palette)
             xml = xml_values.get(address, {})
             raw = xml.get("raw_value")
-            formula = xml.get("formula") or (str(cell.value) if cell.data_type == "f" and isinstance(cell.value, str) else None)
+            formula = xml.get("formula") or (
+                str(cell.value)
+                if cell.data_type == "f" and isinstance(cell.value, str)
+                else None
+            )
             if formula:
-                cached_value = raw if raw is not None else str(cached.value) if cached.value is not None else None
+                cached_value = (
+                    raw
+                    if raw is not None
+                    else str(cached.value) if cached.value is not None else None
+                )
                 value = cached.value
                 value_status = "cached" if cached_value is not None else "missing_cache"
                 value_kind = "formula"
-            elif xml.get("cell_type") == "n" and raw is not None and not getattr(cell, "is_date", False):
+            elif (
+                xml.get("cell_type") == "n"
+                and raw is not None
+                and not getattr(cell, "is_date", False)
+            ):
                 value = raw
                 cached_value = None
                 value_status = "valid"
@@ -416,54 +515,104 @@ def _read_xlsx_range_loaded(
                 value = cell.value
                 cached_value = None
                 value_status = "valid" if value is not None else "empty"
-                value_kind = "error" if cell.data_type == "e" else "date" if isinstance(value, (date, datetime, time)) else "boolean" if isinstance(value, bool) else "text" if value is not None else "empty"
+                value_kind = (
+                    "error"
+                    if cell.data_type == "e"
+                    else (
+                        "date"
+                        if isinstance(value, (date, datetime, time))
+                        else (
+                            "boolean"
+                            if isinstance(value, bool)
+                            else "text" if value is not None else "empty"
+                        )
+                    )
+                )
             display_value: str | None
             if isinstance(value, (date, datetime, time)):
                 display_value = value.isoformat()
             elif value is None:
                 display_value = None
-            elif value_kind in {"number", "formula"} and "%" in str(cell.number_format or ""):
+            elif value_kind in {"number", "formula"} and "%" in str(
+                cell.number_format or ""
+            ):
                 numeric_source = cached_value if value_kind == "formula" else raw
                 try:
                     percent_value = Decimal(str(numeric_source)) * Decimal(100)
-                    precision = len(re.search(r"\.(0+)\s*%", str(cell.number_format)).group(1)) if re.search(r"\.(0+)\s*%", str(cell.number_format)) else 0
+                    precision = (
+                        len(re.search(r"\.(0+)\s*%", str(cell.number_format)).group(1))
+                        if re.search(r"\.(0+)\s*%", str(cell.number_format))
+                        else 0
+                    )
                     display_value = f"{percent_value:.{precision}f}%"
                 except (InvalidOperation, ValueError, AttributeError):
                     display_value = str(value)
             else:
                 display_value = str(value)
             item_ref = f"#/sheets/{sheet_name}/cells/{address}"
-            merge_range = next((reference for reference in merged_ranges if _range_contains_cell(reference, address)), None)
+            merge_range = next(
+                (
+                    reference
+                    for reference in merged_ranges
+                    if _range_contains_cell(reference, address)
+                ),
+                None,
+            )
             merge_anchor = merge_range.split(":", 1)[0] if merge_range else None
             cell_type = xml.get("cell_type", "")
-            cells.append({
-                "schema_version": 1,
-                "id": str(uuid5(REGION_NAMESPACE, f"{rep_id}:{item_ref}")),
-                "document_version_id": str(document_version_id),
-                "representation_id": rep_id,
-                "source_format": "xlsx",
-                "item_ref": item_ref,
-                "kind": "table_cell",
-                "selector": {"type": "table_cell", "row": row, "column": column},
-                "origins": [{"type": "xlsx_cell", "sheet_id": None, "sheet_name": sheet_name, "cell": address}],
-                "text": display_value or "",
-                "label": f"{sheet_name}!{address}",
-                "value": display_value,
-                "display_value": display_value,
-                "raw_value": raw if cell_type == "n" or formula else str(cell.value) if cell.value is not None else None,
-                "formula": formula,
-                "cached_value": cached_value if formula else None,
-                "number_format": cell.number_format,
-                "date_system": date_system,
-                "merge_range": merge_range,
-                "merge_anchor": merge_anchor,
-                "value_status": value_status,
-                "value_kind": value_kind,
-            })
-    return {"schema_version": 1, "document_version_id": str(document_version_id), "representation_id": rep_id,
-            "sheet_name": sheet_name, "cell_range": cell_range, "cells": cells,
-            "merged_ranges": merged_ranges,
-            "range": {"row_start": min_row, "row_end": max_row, "column_start": min_col, "column_end": max_col}}
+            cells.append(
+                {
+                    "schema_version": 1,
+                    "id": str(uuid5(REGION_NAMESPACE, f"{rep_id}:{item_ref}")),
+                    "document_version_id": str(document_version_id),
+                    "representation_id": rep_id,
+                    "source_format": "xlsx",
+                    "item_ref": item_ref,
+                    "kind": "table_cell",
+                    "selector": {"type": "table_cell", "row": row, "column": column},
+                    "origins": [
+                        {
+                            "type": "xlsx_cell",
+                            "sheet_id": None,
+                            "sheet_name": sheet_name,
+                            "cell": address,
+                        }
+                    ],
+                    "text": display_value or "",
+                    "label": f"{sheet_name}!{address}",
+                    "value": display_value,
+                    "display_value": display_value,
+                    "raw_value": (
+                        raw
+                        if cell_type == "n" or formula
+                        else str(cell.value) if cell.value is not None else None
+                    ),
+                    "formula": formula,
+                    "cached_value": cached_value if formula else None,
+                    "number_format": cell.number_format,
+                    "date_system": date_system,
+                    "merge_range": merge_range,
+                    "merge_anchor": merge_anchor,
+                    "value_status": value_status,
+                    "value_kind": value_kind,
+                }
+            )
+    return {
+        "schema_version": 1,
+        "document_version_id": str(document_version_id),
+        "representation_id": rep_id,
+        "sheet_name": sheet_name,
+        "cell_range": cell_range,
+        "cells": cells,
+        "merged_ranges": merged_ranges,
+        "presentation": {"styles": styles, "cell_styles": cell_styles},
+        "range": {
+            "row_start": min_row,
+            "row_end": max_row,
+            "column_start": min_col,
+            "column_end": max_col,
+        },
+    }
 
 
 def build_native_representation(path: Path, source_format: str, document_version_id: str) -> dict[str, Any]:
@@ -488,4 +637,10 @@ def build_native_representation(path: Path, source_format: str, document_version
     raise FileFormatError("UNSUPPORTED_FILE_TYPE")
 
 
-__all__ = ["PARSER_VERSIONS", "build_native_representation", "parse_docx", "parse_markdown", "read_xlsx_range"]
+__all__ = [
+    "PARSER_VERSIONS",
+    "build_native_representation",
+    "parse_docx",
+    "parse_markdown",
+    "read_xlsx_range",
+]

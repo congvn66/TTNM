@@ -1,0 +1,763 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "paragraph"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "source_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                },
+                "minItems": 0,
+                "maxItems": 80
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "text",
+              "source_refs"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "table"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "label": {
+                      "type": "string",
+                      "maxLength": 240
+                    },
+                    "type": {
+                      "enum": [
+                        "text",
+                        "number",
+                        "date"
+                      ]
+                    },
+                    "unit_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 240
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "type",
+                    "unit_ref"
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 30
+              },
+              "rows": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "text": {
+                            "type": "string",
+                            "maxLength": 2000
+                          }
+                        },
+                        "required": [
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "value_ref": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                  "type": {
+                                    "const": "evidence"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 240
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "id"
+                                ]
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                  "type": {
+                                    "const": "calculation"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 240
+                                  },
+                                  "path": {
+                                    "type": "array",
+                                    "items": {
+                                      "oneOf": [
+                                        {
+                                          "type": "string",
+                                          "maxLength": 100
+                                        },
+                                        {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        }
+                                      ]
+                                    },
+                                    "minItems": 0,
+                                    "maxItems": 8
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "id",
+                                  "path"
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "value_ref"
+                        ]
+                      }
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 30
+                },
+                "minItems": 1,
+                "maxItems": 500
+              },
+              "source_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                },
+                "minItems": 0,
+                "maxItems": 2000
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "title",
+              "columns",
+              "rows",
+              "source_refs"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "chart"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "kind": {
+                "enum": [
+                  "bar",
+                  "line",
+                  "area",
+                  "combo",
+                  "scatter",
+                  "heatmap",
+                  "waterfall"
+                ]
+              },
+              "series": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "label": {
+                      "type": "string",
+                      "maxLength": 240
+                    },
+                    "mark": {
+                      "enum": [
+                        "bar",
+                        "line",
+                        "area",
+                        "scatter",
+                        "heatmap",
+                        "waterfall"
+                      ]
+                    },
+                    "axis": {
+                      "enum": [
+                        "left",
+                        "right"
+                      ]
+                    },
+                    "unit_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 240
+                    },
+                    "points": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "category": {
+                                "type": "string",
+                                "maxLength": 240
+                              },
+                              "value_ref": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "evidence"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id"
+                                    ]
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "calculation"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      },
+                                      "path": {
+                                        "type": "array",
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string",
+                                              "maxLength": 100
+                                            },
+                                            {
+                                              "type": "integer",
+                                              "minimum": 0
+                                            }
+                                          ]
+                                        },
+                                        "minItems": 0,
+                                        "maxItems": 8
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id",
+                                      "path"
+                                    ]
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "category",
+                              "value_ref"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 240
+                              },
+                              "x_ref": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "evidence"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id"
+                                    ]
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "calculation"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      },
+                                      "path": {
+                                        "type": "array",
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string",
+                                              "maxLength": 100
+                                            },
+                                            {
+                                              "type": "integer",
+                                              "minimum": 0
+                                            }
+                                          ]
+                                        },
+                                        "minItems": 0,
+                                        "maxItems": 8
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id",
+                                      "path"
+                                    ]
+                                  }
+                                ]
+                              },
+                              "y_ref": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "evidence"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id"
+                                    ]
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "calculation"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      },
+                                      "path": {
+                                        "type": "array",
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string",
+                                              "maxLength": 100
+                                            },
+                                            {
+                                              "type": "integer",
+                                              "minimum": 0
+                                            }
+                                          ]
+                                        },
+                                        "minItems": 0,
+                                        "maxItems": 8
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id",
+                                      "path"
+                                    ]
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "label",
+                              "x_ref",
+                              "y_ref"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "category": {
+                                "type": "string",
+                                "maxLength": 240
+                              },
+                              "group": {
+                                "type": "string",
+                                "maxLength": 240
+                              },
+                              "value_ref": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "evidence"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id"
+                                    ]
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "type": {
+                                        "const": "calculation"
+                                      },
+                                      "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 240
+                                      },
+                                      "path": {
+                                        "type": "array",
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string",
+                                              "maxLength": 100
+                                            },
+                                            {
+                                              "type": "integer",
+                                              "minimum": 0
+                                            }
+                                          ]
+                                        },
+                                        "minItems": 0,
+                                        "maxItems": 8
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "id",
+                                      "path"
+                                    ]
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "category",
+                              "group",
+                              "value_ref"
+                            ]
+                          }
+                        ]
+                      },
+                      "minItems": 0,
+                      "maxItems": 2000
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "mark",
+                    "axis",
+                    "unit_ref",
+                    "points"
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 20
+              },
+              "source_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
+                },
+                "minItems": 0,
+                "maxItems": 2000
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "title",
+              "kind",
+              "series",
+              "source_refs"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "diagram"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "kind": {
+                "enum": [
+                  "flowchart",
+                  "sequence",
+                  "relationship"
+                ]
+              },
+              "nodes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 240
+                    },
+                    "kind": {
+                      "enum": [
+                        "start",
+                        "process",
+                        "decision",
+                        "end",
+                        "entity"
+                      ]
+                    },
+                    "source_refs": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240
+                      },
+                      "minItems": 0,
+                      "maxItems": 40
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "kind",
+                    "source_refs"
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 100
+              },
+              "edges": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "to": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "label": {
+                      "type": "string",
+                      "maxLength": 240
+                    },
+                    "relation": {
+                      "enum": [
+                        "sequence",
+                        "dependency",
+                        "association",
+                        "inference"
+                      ]
+                    },
+                    "source_refs": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240
+                      },
+                      "minItems": 0,
+                      "maxItems": 40
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to",
+                    "label",
+                    "relation",
+                    "source_refs"
+                  ]
+                },
+                "minItems": 0,
+                "maxItems": 200
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "title",
+              "kind",
+              "nodes",
+              "edges"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "calculation"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "calculation_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "calculation_ref"
+            ]
+          }
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 24
+    }
+  },
+  "required": [
+    "schema_version",
+    "blocks"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sourcelens.local/contracts/answer-artifacts-v2.schema.json",
+  "title": "Proposed answer artifacts v2: values must bind to verified refs"
+}

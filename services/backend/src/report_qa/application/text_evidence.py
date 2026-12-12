@@ -18,15 +18,29 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 
-_FOLD = str.maketrans({
-    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "−": "-",
-    "“": '"', "”": '"', "„": '"', "‘": "'", "’": "'", "…": "...",
-})
+_FOLD = str.maketrans(
+    {
+        "‐": "-",
+        "‑": "-",
+        "‒": "-",
+        "–": "-",
+        "—": "-",
+        "−": "-",
+        "“": '"',
+        "”": '"',
+        "„": '"',
+        "‘": "'",
+        "’": "'",
+        "…": "...",
+    }
+)
 _SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+|\n\s*\n")
 _WORD = re.compile(r"\w+")
 _TRAILING_PUNCTUATION = re.compile(r"[.,;:!?%)\]”\"']*")
 # Words that flip what a sentence claims: direction of change and negation.
-POLARITY_WORDS = frozenset({"tăng", "giảm", "sụt", "lãi", "lỗ", "cao", "thấp", "không", "chưa", "chẳng", "chả"})
+POLARITY_WORDS = frozenset(
+    {"tăng", "giảm", "sụt", "lãi", "lỗ", "cao", "thấp", "không", "chưa", "chẳng", "chả"}
+)
 
 
 def _fold(text: str) -> tuple[str, list[int]]:
@@ -72,7 +86,11 @@ def _candidates(text: str):
 
 def _plain(word: str) -> str:
     """A word without diacritics or case: "Thuế" -> "thue"."""
-    return "".join(c for c in unicodedata.normalize("NFD", word.casefold()) if not unicodedata.combining(c)).replace("đ", "d")
+    return "".join(
+        c
+        for c in unicodedata.normalize("NFD", word.casefold())
+        if not unicodedata.combining(c)
+    ).replace("đ", "d")
 
 
 _POLARITY_PLAIN = frozenset(map(_plain, POLARITY_WORDS))
@@ -87,7 +105,7 @@ def _one_slip(a: str, b: str) -> bool:
     if len(a) == len(b):
         return sum(x != y for x, y in zip(a, b)) == 1
     short, long = sorted((a, b), key=len)
-    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+    return any(long[:i] + long[i + 1 :] == short for i in range(len(long)))
 
 
 def _slip(quoted: str, printed: str) -> bool:
@@ -106,10 +124,10 @@ def _snap(page_text: str, quote: str) -> str | None:
     quoted = _WORD.findall(unicodedata.normalize("NFKC", quote))
     printed = list(_WORD.finditer(page_text))
     for i in range(len(printed) - len(quoted) + 1):
-        window = printed[i:i + len(quoted)]
+        window = printed[i : i + len(quoted)]
         if quoted and all(_slip(q, p.group()) for q, p in zip(quoted, window)):
             end = _TRAILING_PUNCTUATION.match(page_text, window[-1].end()).end()
-            return _display(page_text[window[0].start():end])
+            return _display(page_text[window[0].start() : end])
     return None
 
 
@@ -119,11 +137,13 @@ def _closest(page_text: str, folded_quote: str, min_score: float):
         folded_candidate, _ = _fold(page_text[start:end])
         if not folded_candidate or len(folded_candidate) > 3 * len(folded_quote):
             continue
-        blocks = SequenceMatcher(None, folded_quote, folded_candidate, autojunk=False).get_matching_blocks()
+        blocks = SequenceMatcher(
+            None, folded_quote, folded_candidate, autojunk=False
+        ).get_matching_blocks()
         score = sum(block.size for block in blocks) / len(folded_quote)
         if score >= min_score and (best is None or (score, start - end) > best[0]):
             best = ((score, start - end), start, end)
-    return None if best is None else _display(page_text[best[1]:best[2]])
+    return None if best is None else _display(page_text[best[1] : best[2]])
 
 
 def _folded_quote(quote) -> str | None:
@@ -156,33 +176,68 @@ def _first_hit(page, rects, quote: str) -> list:
     """Rects of the first hit only: search_for returns every hit's line rects in one flat list."""
     wanted = len(_fold(quote)[0].replace(" ", ""))
     found = 0
+    words = page.get_text("words")
     for count, rect in enumerate(rects, 1):
-        found += len(_fold(page.get_textbox(rect))[0].replace(" ", ""))
+        # get_textbox may include adjacent baselines whose glyph rectangles
+        # overlap. Count word centers, so the first line cannot consume the
+        # following line and prematurely cut a multi-line quote.
+        line = " ".join(
+            word[4]
+            for word in words
+            if rect.x0 <= (word[0] + word[2]) / 2 <= rect.x1
+            and rect.y0 <= (word[1] + word[3]) / 2 <= rect.y1
+        )
+        found += len(_fold(line)[0].replace(" ", ""))
         if found >= wanted:
             return rects[:count]
     return rects
 
 
-def quote_bbox(pdf_path, page_number: int, quote: str) -> list[float] | None:
-    """Normalized [x0, y0, x1, y1] around the quote's first occurrence, if found."""
+def quote_boxes(pdf_path, page_number: int, quote: str) -> list[list[float]]:
+    """Exact fragments of the first hit, normalized in the rotated viewer page.
+
+    A union across columns obscures unrelated content. Keep fragment rectangles
+    and never invent a region from unrelated beginning/end search hits.
+    """
     import pymupdf
+    from report_qa.application.pdf_source_text import pdfium_quote_rects
 
     with pymupdf.open(pdf_path) as pdf:
         if not 1 <= page_number <= pdf.page_count:
-            return None
+            return []
         page = pdf[page_number - 1]
-        rects = _first_hit(page, page.search_for(quote), quote)
-        words = quote.split()
-        if not rects and len(words) > 8:
-            head = page.search_for(" ".join(words[:5]))
-            tail = page.search_for(" ".join(words[-5:]))
-            rects = [head[0], next((r for r in tail if r.y0 >= head[0].y0), tail[-1])] if head and tail else []
+        try:
+            rects = [
+                pymupdf.Rect(*rect) * page.transformation_matrix
+                for rect in pdfium_quote_rects(pdf_path, page_number, quote)
+            ]
+        except (ImportError, OSError, RuntimeError, ValueError):
+            rects = []
         if not rects:
-            return None
+            rects = _first_hit(page, page.search_for(quote), quote)
         width, height = page.rect.width, page.rect.height
-        x0 = min(r.x0 for r in rects)
-        y0 = min(r.y0 for r in rects)
-        x1 = max(r.x1 for r in rects)
-        y1 = max(r.y1 for r in rects)
-        return [round(max(0, x0 / width), 6), round(max(0, y0 / height), 6),
-                round(min(1, x1 / width), 6), round(min(1, y1 / height), 6)]
+        boxes = []
+        for rect in rects:
+            rect = rect * page.rotation_matrix
+            box = [
+                round(max(0, min(1, rect.x0 / width)), 6),
+                round(max(0, min(1, rect.y0 / height)), 6),
+                round(max(0, min(1, rect.x1 / width)), 6),
+                round(max(0, min(1, rect.y1 / height)), 6),
+            ]
+            if box[0] < box[2] and box[1] < box[3] and box not in boxes:
+                boxes.append(box)
+        return boxes
+
+
+def quote_bbox(pdf_path, page_number: int, quote: str) -> list[float] | None:
+    """Compatibility bounding rectangle; new viewers should use quote_boxes."""
+    boxes = quote_boxes(pdf_path, page_number, quote)
+    if not boxes:
+        return None
+    return [
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    ]

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("../../shared/api/client.js", () => ({ API: "http://localhost:8000", request: requestMock }));
-import { SourceViewer } from "./SourceViewer.jsx";
+// Indexed compatibility reader; original DOCX behavior has its own regression suite.
+import { IndexedSourceViewer as SourceViewer } from "./SourceViewer.jsx";
 import { clearQueryCache } from "../../shared/api/queryCache.js";
 
 const props = { onFocus: vi.fn(), onClearFocus: vi.fn() };

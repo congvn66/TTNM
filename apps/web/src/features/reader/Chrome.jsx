@@ -5,6 +5,7 @@ import { Icon } from "./Icon.jsx";
 import { reportMeta, StatusDot } from "./Home.jsx";
 import { matchesQuery } from "./search.js";
 import { groupReports, isDefaultProject } from "./useProjects.js";
+import { ProjectDocuments } from "./ProjectDocuments.jsx";
 import { PROJECT_DRAG_TYPE, useProjectLayout } from "./useProjectLayout.js";
 
 function useDismiss(open, close, refs) {
@@ -120,69 +121,9 @@ function readClosed() {
   try { return new Set(JSON.parse(localStorage.getItem(CLOSED_KEY) || "[]")); } catch { return new Set(); }
 }
 
-function ReportRow({ report, selected, onOpen, actions }) {
-  const active = report.id === selected?.id;
-  return <li className="rd-side-row">
-    <button type="button" className={`rd-side-item${active ? " active" : ""}`} aria-current={active ? "page" : undefined} aria-label={report.file_name.replace(/\.pdf$/i, "")} onClick={() => onOpen(report.id)} title={report.file_name}>
-      <StatusDot report={report} /><span className="rd-side-label">{report.file_name.replace(/\.pdf$/i, "")}</span>
-    </button>
-    {actions && <Menu floating className="rd-side-row-menu" label={`Tùy chọn ${report.file_name}`} items={[
-      { label: "Đổi tên", onClick: () => actions.renameReport(report) },
-      actions.chooseFolder && report.projectId && { label: "Chọn thư mục…", onClick: () => actions.chooseFolder(report) },
-      { label: "Xóa", danger: true, onClick: () => actions.deleteReport(report) },
-    ]} />}
-  </li>;
-}
-
-function flattenFolders(folders, projectId) {
-  const children = new Map();
-  for (const folder of folders ?? []) {
-    const key = folder.parent_id ?? null;
-    children.set(key, [...(children.get(key) ?? []), folder]);
-  }
-  const result = [];
-  const visit = (parentId, depth) => {
-    for (const folder of children.get(parentId) ?? []) {
-      result.push({ ...folder, project_id: projectId, depth });
-      visit(folder.id, depth + 1);
-    }
-  };
-  visit(null, 0);
-  return result;
-}
-
-function FolderRow({ folder, folders, reports, project, selected, onOpen, actions, depth = 0, ancestors = [], searching = false }) {
-  const [open, setOpen] = useState(true);
-  if (ancestors.includes(folder.id)) return null;
-  const nested = folders.filter((item) => item.parent_id === folder.id);
-  const files = reports.filter((item) => item.folder_id === folder.id);
-  return <li className="rd-folder-branch" data-folder-id={folder.id}>
-    <div className="rd-side-row rd-side-folder-row" style={{ "--folder-depth": depth }}>
-      <button type="button" className="rd-side-item rd-side-folder" aria-label={`Thư mục ${folder.name}`} aria-expanded={searching || open} title={folder.name} onClick={() => setOpen((value) => !value)}>
-        <span className={`rd-side-chevron${searching || open ? " open" : ""}`}><Icon name="chevron" size={12} /></span><Icon name="folder" size={15} /><span className="rd-side-label">{folder.name}</span><small className="rd-folder-count">{files.length}</small>
-      </button>
-      {actions?.createFolder && <Menu floating className="rd-side-row-menu" label={`Tùy chọn thư mục ${folder.name}`} items={[
-        { label: "Tải lên vào thư mục", onClick: () => actions.uploadTo({ ...project, folderId: folder.id }) },
-        { label: "Thư mục con mới", onClick: () => actions.createFolder(project, folder) },
-        { label: "Sửa thư mục", onClick: () => actions.editFolder(project, folder) },
-        { label: "Xóa thư mục", danger: true, onClick: () => actions.deleteFolder(project, folder) },
-      ]} />}
-    </div>
-    {(searching || open) && <ul className="rd-folder-children">
-      {nested.map((child) => <FolderRow key={child.id} folder={child} folders={folders} reports={reports} project={project} selected={selected} onOpen={onOpen} actions={actions} depth={depth + 1} ancestors={[...ancestors, folder.id]} searching={searching} />)}
-      {files.map((report) => <ReportRow key={report.id} report={report} selected={selected} onOpen={onOpen} actions={actions} />)}
-      {!nested.length && !files.length && <li className="rd-folder-empty">Chưa có tài liệu</li>}
-    </ul>}
-  </li>;
-}
-
 /** One project with its reports, folded or open, like a folder in Claude Code's session list. */
-function ProjectGroup({ project, reports, folders, open, onToggle, selected, onOpen, actions, pinned, onPin, onMoveUp, onMoveDown, dragging, dropSide, onProjectDragStart, onProjectDragEnd, folderState, searching = false }) {
+function ProjectGroup({ project, reports, scope, visibleIds, open, onToggle, selected, onOpen, actions, pinned, onPin, onMoveUp, onMoveDown, dragging, dropSide, onProjectDragStart, onProjectDragEnd }) {
   const name = project.name;
-  const flatFolders = flattenFolders(folders, project.id);
-  const folderIds = new Set((folders ?? []).map((item) => item.id));
-  const rootFolders = (folders ?? []).filter((item) => !item.parent_id || !folderIds.has(item.parent_id));
-  const rootReports = reports.filter((report) => !report.folder_id || !folderIds.has(report.folder_id));
   const suppressClickUntil = useRef(0);
   const startDrag = (event) => {
     event.dataTransfer.effectAllowed = "move";
@@ -207,12 +148,11 @@ function ProjectGroup({ project, reports, folders, open, onToggle, selected, onO
         <span className={`rd-side-chevron${open ? " open" : ""}`} aria-hidden="true"><Icon name="chevron" size={14} /></span>
         <span className="rd-side-label">{name}</span>
         {pinned && <span className="rd-project-pin" title="Đã ghim"><Icon name="pin" size={13} /></span>}
-        {!open && (reports.length > 0 || folders?.length > 0) && <span className="rd-side-count">{reports.length + (folders?.length ?? 0)}</span>}
+        {!open && reports.length > 0 && <span className="rd-side-count">{reports.length}</span>}
       </button>
       <span className="rd-side-row-actions">
         {actions && <button type="button" className="rd-icon-button" aria-label={"Tải lên vào " + name} title={"Tải lên vào " + name} onClick={() => actions.uploadTo(project)}><Icon name="upload" size={15} /></button>}
         <Menu floating className="rd-side-row-menu" label={"Tùy chọn dự án " + name} items={[
-          actions?.createFolder && { label: "Thư mục mới", onClick: () => actions.createFolder(project) },
           { label: pinned ? "Bỏ ghim dự án" : "Ghim dự án", onClick: onPin },
           { label: "Đưa lên", disabled: !onMoveUp, onClick: onMoveUp },
           { label: "Đưa xuống", disabled: !onMoveDown, onClick: onMoveDown },
@@ -223,13 +163,7 @@ function ProjectGroup({ project, reports, folders, open, onToggle, selected, onO
         ]} />
       </span>
     </div>
-    {open && <ul className="rd-side-group-list">
-      {folderState?.loading && !folders && <li className="rd-folder-empty" role="status">Đang mở thư mục…</li>}
-      {folderState?.error && <li className="rd-folder-error"><span>Chưa tải được thư mục.</span><button type="button" className="rd-link" onClick={() => actions?.loadFolders?.(project, { force: true }).catch(() => {})}>Thử lại</button></li>}
-      {rootFolders.map((folder) => <FolderRow key={folder.id} folder={folder} folders={folders ?? []} reports={reports} project={project} selected={selected} onOpen={onOpen} actions={actions} searching={searching} />)}
-      {rootReports.map((report) => <ReportRow key={report.id} report={report} selected={selected} onOpen={onOpen} actions={actions} />)}
-      {!reports.length && !flatFolders.length && <li><p className="rd-side-empty rd-side-group-empty">Dự án đang trống</p></li>}
-    </ul>}
+    {open && <ProjectDocuments reports={reports} selected={selected} onOpen={onOpen} actions={actions} Menu={Menu} scope={scope} projectId={project.id} visibleIds={visibleIds} />}
   </li>;
 }
 
@@ -257,7 +191,7 @@ function NewProjectField({ onCreate, onDone }) {
  * projects: the reports are then one plain list. `actions` adds the ⋯ menus, the upload
  * button on each project and "Dự án mới"; without it the list only opens reports.
  */
-export function Sidebar({ open, onClose, reports, selected, uploading = null, projects = null, projectFolders = {}, folderStatus = {}, projectError = "", onRetryProjects = null, actions = null, onOpen, onHome, onNew, user, guest = false, onSignIn, onSettings, onTrash, activeScene, onSignOut, theme, onTheme, sound, onSound }) {
+export function Sidebar({ open, onClose, reports, selected, uploading = null, projects = null, projectError = "", onRetryProjects = null, actions = null, onOpen, onHome, onNew, user, guest = false, onSignIn, onSettings, onTrash, activeScene, onSignOut, theme, onTheme, sound, onSound }) {
   const [query, setQuery] = useState("");
   const [closed, setClosed] = useState(readClosed);
   const [creating, setCreating] = useState(false);
@@ -265,11 +199,12 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
   const [dropTarget, setDropTarget] = useState(null);
   const navRef = useRef(null);
   const projectListRef = useRef(null);
-  const shown = reports.filter((report) => matchesQuery(report.file_name, query) || matchesQuery(projects?.find((project) => project.id === report.projectId)?.name ?? "", query) || matchesQuery(projectFolders[report.projectId]?.find((folder) => folder.id === report.folder_id)?.name ?? "", query));
+  const shown = reports.filter((report) => matchesQuery(report.file_name, query) || matchesQuery(projects?.find((project) => project.id === report.projectId)?.name ?? "", query));
+  const visibleIds = new Set(shown.map((report) => report.id));
   const searching = Boolean(query.trim());
-  const groups = projects?.length ? groupReports(shown, projects) : null;
+  const groups = projects?.length ? groupReports(reports, projects) : null;
   const projectLayout = useProjectLayout(groups, user?.id ?? "guest", projectListRef);
-  const visibleGroups = projectLayout.ordered.filter((group) => !searching || group.reports.length || matchesQuery(group.project.name, query));
+  const visibleGroups = projectLayout.ordered.filter((group) => !searching || group.reports.some((report) => visibleIds.has(report.id)) || matchesQuery(group.project.name, query));
   const endDrag = () => { setDraggedProject(null); setDropTarget(null); };
   const acceptsProject = (event) => draggedProject && [...(event.dataTransfer?.types ?? [])].includes(PROJECT_DRAG_TYPE);
   // Hit-test the full list, including gaps and the space after the last project.
@@ -284,11 +219,6 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
     const last = peers.at(-1);
     return last ? { id: last.dataset.projectId, side: "after" } : null;
   };
-  useEffect(() => {
-    for (const project of projects ?? []) {
-      if (!closed.has(project.id) && projectFolders[project.id] == null && !folderStatus[project.id]?.loading && !folderStatus[project.id]?.error) actions?.loadFolders?.(project).catch(() => {});
-    }
-  }, [projects, closed, projectFolders, folderStatus, actions?.loadFolders]);
   const saveClosed = (change) => setClosed((current) => {
     const next = change(new Set(current));
     if (next === null) return current;
@@ -353,7 +283,7 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
               const pinned = projectLayout.pinned.includes(project.id);
               const peers = projectLayout.ordered.filter((item) => projectLayout.pinned.includes(item.project.id) === pinned);
               const index = peers.findIndex((item) => item.project.id === project.id);
-              return <ProjectGroup key={project.id} project={project} reports={items} folders={projectFolders[project.id]} folderState={folderStatus[project.id]} searching={searching} selected={selected} onOpen={onOpen} actions={actions}
+              return <ProjectGroup key={project.id} project={project} reports={items} scope={user?.id ?? "guest"} visibleIds={searching ? visibleIds : null} selected={selected} onOpen={onOpen} actions={actions}
                 pinned={pinned} onPin={() => projectLayout.pin(project.id)}
                 onMoveUp={index > 0 ? () => projectLayout.move(project.id, peers[index - 1].project.id) : null}
                 onMoveDown={index < peers.length - 1 ? () => projectLayout.move(project.id, peers[index + 1].project.id, true) : null}
@@ -361,11 +291,10 @@ export function Sidebar({ open, onClose, reports, selected, uploading = null, pr
                 onProjectDragStart={setDraggedProject} onProjectDragEnd={endDrag}
                 open={searching || !closed.has(project.id)} onToggle={() => {
                   if (searching) return;
-                  if (closed.has(project.id) && projectFolders[project.id] == null) actions?.loadFolders?.(project).catch(() => {});
                   toggle(project.id);
                 }} />;
             })
-            : shown.map((report) => <ReportRow key={report.id} report={report} selected={selected} onOpen={onOpen} actions={actions} />)}
+            : <li><ProjectDocuments reports={reports} selected={selected} onOpen={onOpen} actions={actions} Menu={Menu} scope={user?.id ?? "guest"} projectId="unfiled" visibleIds={searching ? visibleIds : null} /></li>}
         </ul>
         {reports.length > 0 && !shown.length && <p className="rd-side-empty">Không có kết quả</p>}
         {!reports.length && !groups && <p className="rd-side-empty rd-side-intro">Tài liệu bạn tải lên sẽ xuất hiện ở đây.</p>}

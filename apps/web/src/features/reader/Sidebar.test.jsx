@@ -68,10 +68,10 @@ describe("Sidebar with projects", () => {
     expect(projectOrder()).toEqual(["p3", "p1", "p2"]);
   });
 
-  it("does not expose document or folder drag and move actions", () => {
+  it("flattens legacy folders, allows document ordering and does not expose membership moves", () => {
     renderSidebar({ projectFolders: { p2: [{ id: "f1", parent_id: null, name: "Tài chính" }] } });
-    expect(screen.getByRole("button", { name: "vcb-q3" }).draggable).toBe(false);
-    expect(screen.getByLabelText("Thư mục Tài chính").draggable).toBe(false);
+    expect(screen.getByRole("button", { name: "vcb-q3" }).getAttribute("aria-description")).toContain("Kéo để sắp xếp");
+    expect(screen.queryByLabelText("Thư mục Tài chính")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Tùy chọn vcb-q3.pdf" }));
     expect(screen.queryByRole("menuitem", { name: /Chuyển/ })).toBeNull();
   });

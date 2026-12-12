@@ -7,7 +7,6 @@ import { Icon } from "./Icon.jsx";
 import { ConfirmDialog, DropOverlay, HelpDialog, RenameDialog, Sidebar, Toasts, TopBar } from "./Chrome.jsx";
 import { DataPanel, withSavedRevision } from "./DataPanel.jsx";
 import { Home, SAMPLE_URL } from "./Home.jsx";
-import { DocumentFolderDialog, FolderDialog } from "./LibraryDialogs.jsx";
 import { AnswerCard, BriefCard, FailedCard, PendingCard, ReadingCard } from "./Notes.jsx";
 import { CellCard } from "./CellCard.jsx";
 import { ChartCard } from "./ChartCard.jsx";
@@ -61,8 +60,6 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   const [selection, setSelection] = useState([]);
   const [askingSelection, setAskingSelection] = useState(false);
   const { question, setQuestion, memory: readerUi, scope: draftKey } = useReaderDraft(selected, user?.id ?? "anonymous");
-  const [folderDialog, setFolderDialog] = useState(null);
-  const [locating, setLocating] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [helpOpen, setHelpOpen] = useState(false);
   const [dataOpen, setDataOpen] = useScopedState(draftKey, false);
@@ -172,11 +169,10 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     const target = project ? { many: true, title: project.name } : reports.uploadTarget;
     const busy = toast({ busy: true, group: "upload", text: `Đang tải lên ${file.name}${target?.many ? ` vào ${target.title}` : ""}…` });
     try {
-      const document = await reports.upload(file, { projectId: project?.id ?? null, folderId: project?.folderId ?? null });
+      const document = await reports.upload(file, { projectId: project?.id ?? null, folderId: null });
       if (document) {
         toast({ group: `report-${document.id}`, text: `Đã tải lên ${document.file_name}. Bạn có thể mở tài liệu ngay.` });
         if (document.location_error) toast({ kind: "error", text: document.location_error });
-        if (project) projects.loadFolders(project).catch(() => {});
       }
     } catch (error) {
       // A guest at the daily limit can sign in to upload more: the toast offers it and stays longer.
@@ -184,7 +180,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     } finally {
       if (busy) window.setTimeout(() => closeToast(busy), 0);
     }
-  }, [reports, toast, closeToast, openSignIn, projects.loadFolders]);
+  }, [reports, toast, closeToast, openSignIn]);
 
   const useSample = useCallback(async () => {
     unlockSound();
@@ -307,16 +303,6 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
     uploadTo: (project) => pickFile(project),
     renameProject: setRenamingProject,
     deleteProject: confirmDeleteProject,
-    loadFolders: projects.loadFolders,
-    createFolder: (project, parent = null) => setFolderDialog({ project, parent }),
-    editFolder: (project, folder) => setFolderDialog({ project, folder }),
-    deleteFolder: (project, folder) => setConfirm({
-      title: `Xóa thư mục ${folder.name}?`,
-      text: "Các thư mục con cũng được đưa khỏi danh sách. Tài liệu và cuộc trò chuyện được giữ lại tại gốc dự án.",
-      confirmLabel: "Xóa thư mục", busyLabel: "Đang xóa…", danger: true,
-      onConfirm: async () => { await projects.removeFolder(folder); await reports.reload({ force: true }); toast({ text: "Đã xóa thư mục; tài liệu vẫn được giữ lại" }); },
-    }),
-    chooseFolder: (report) => setLocating(report),
     createProject: account ? (name) => projects.create(name).then((project) => { toast({ text: `Đã tạo dự án ${project.name}` }); return project; }) : null,
   };
   const menuItems = [
@@ -426,7 +412,7 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
   return <div className={`rd-app${sidebarOpen ? " side-open" : ""}`}>
     <a className="rd-skip" href="#main-content">Bỏ qua điều hướng</a>
     <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} reports={reports.reports} uploading={reports.uploading} selected={selected} onOpen={pickReport} onHome={() => pickReport(null)} onNew={() => pickFile()}
-      projects={projects.available ? projects.projects : null} projectFolders={projects.foldersByProject} folderStatus={projects.folderStatus} projectError={projects.error} onRetryProjects={projects.reload} actions={user ? sidebarActions : null}
+      projects={projects.available ? projects.projects : null} projectError={projects.error} onRetryProjects={projects.reload} actions={user ? sidebarActions : null}
       user={account} guest={isGuest} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onTrash={() => onNavigate?.("/app/trash")} onSignOut={onSignOut}
       theme={preference} onTheme={setPreference} sound={sound} onSound={() => { setSoundEnabled(!sound); setSound(!sound); }} />
     <TopBar selected={selected} sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen(true)} onHelp={() => setHelpOpen(true)} menuItems={menuItems} onHome={() => pickReport(null)} user={account} onSignIn={openSignIn} onSettings={() => onNavigate?.("/app/settings/profile")} onSignOut={onSignOut} />
@@ -458,10 +444,6 @@ export default function ReaderApp({ user = null, onSignOut = null, onNavigate, s
             suggestions={selectionSuggestions} suggestionsLabel="Gợi ý" />
         </>} /></div>}
     {pdfReady && <DataPanel key={evidence.scope} open={dataOpen} data={evidence.data} loading={evidence.loading} error={evidence.error} basePath={selected ? "/api/v1/sessions/" + selected.sessionId + "/documents/" + selected.id : ""} onClose={() => setDataOpen(false)} onFocus={focusOn} onSaved={onEvidenceSaved} onReload={() => evidence.load({ force: true })} />}
-    {folderDialog && <FolderDialog key={folderDialog.folder?.id ?? `${folderDialog.project.id}:${folderDialog.parent?.id ?? "root"}`} {...folderDialog} folders={projects.foldersByProject[folderDialog.project.id] ?? []}
-      onClose={() => setFolderDialog(null)} onSave={async (value) => { await projects.saveFolder(folderDialog.project, value); toast({ text: folderDialog.folder ? "Đã cập nhật thư mục" : "Đã tạo thư mục" }); }} />}
-    {locating && projects.projects.find((project) => project.id === locating.projectId) && <DocumentFolderDialog report={locating} project={projects.projects.find((project) => project.id === locating.projectId)} loadFolders={projects.loadFolders}
-      onClose={() => setLocating(null)} onSave={async (folderId) => { const updated = await projects.placeDocument(locating, folderId); reports.patchDocument(locating, { folder_id: updated.folder_id, library_version: updated.version }); reports.reload({ force: true }).catch(() => {}); toast({ text: "Đã lưu vị trí tài liệu" }); }} />}
     {renamingProject && <RenameDialog report={renamingProject} title="Đổi tên dự án" suffix="" maxLength={120} initial={renamingProject.name} onClose={() => setRenamingProject(null)} onSave={async (project, name) => { await projects.rename(project, name); toast({ text: "Đã đổi tên dự án" }); }} />}
     {renaming && <RenameDialog report={renaming} onClose={() => setRenaming(null)} onSave={async (report, name) => { await reports.rename(report, name); toast({ text: "Đã đổi tên" }); }} />}
     <ConfirmDialog dialog={confirm} onClose={() => setConfirm(null)} />
