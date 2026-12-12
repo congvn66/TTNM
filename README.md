@@ -140,7 +140,3 @@ npm --prefix apps/web run build
 ```
 
 Trên Linux/macOS, dùng `.venv/bin/python` thay cho `.venv/Scripts/python.exe`.
-
-## Tài liệu
-
-[Thiết kế giao diện](design.md) · [Kiến trúc](docs/architecture.md) · [Mô hình dữ liệu](docs/data-model.md) · [API](docs/api-contract.md) · [Luồng xử lý](docs/processing-flows.md) · [Hướng dẫn vận hành local](docs/local-development.md)
